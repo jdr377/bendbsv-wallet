@@ -1,0 +1,31 @@
+{
+  "name": "@bendbsv/wallet-kit",
+  "version": "0.1.0",
+  "description": "Zero-third-party-dependency Wallet Runtime, atomic CAS stores, BRC-42/43 KeyProviders, and reference shells built on @bendbsv/core and libbendbsv.",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    },
+    "./runtime": {
+      "types": "./src/interfaces.d.ts",
+      "import": "./src/runtime/wallet_runtime.mjs"
+    },
+    "./recipes/node-desktop": "./src/recipes/node_desktop.mjs",
+    "./recipes/browser-extension": "./src/recipes/browser_extension.mjs",
+    "./recipes/companion-signer": "./src/recipes/companion_signer.mjs"
+  },
+  "scripts": {
+    "test": "node test/run_all.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@bendbsv/core": "^2.0.0"
+  },
+  "sideEffects": false
+}

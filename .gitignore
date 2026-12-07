@@ -1,0 +1,8 @@
+node_modules/
+vendor/
+.scratch/
+native-c/wallet_shell
+native-c/build/
+*.o
+*.tgz
+*.tar.gz

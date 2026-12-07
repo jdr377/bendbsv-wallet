@@ -1,0 +1,33 @@
+/**
+ * Originator-scoped ApprovalPolicy adapter (default deny for unknown origins).
+ */
+export function createApprovalPolicy({
+  allowedOrigins = ['wallet://local'],
+  maxAutoSpendSatoshis = 100000n,
+  deniedBaskets = [],
+  onPrompt = null,
+} = {}) {
+  const allowed = new Set(allowedOrigins);
+  const blockedBaskets = new Set(deniedBaskets);
+
+  return {
+    async authorize(req) {
+      if (!req || !allowed.has(req.origin)) {
+        if (typeof onPrompt === 'function') {
+          return await onPrompt(req);
+        }
+        return 'denied';
+      }
+      if (req.basket && blockedBaskets.has(req.basket)) {
+        return 'denied';
+      }
+      if (req.action === 'createPayment' && typeof req.satoshis === 'bigint' && req.satoshis > maxAutoSpendSatoshis) {
+        if (typeof onPrompt === 'function') {
+          return await onPrompt(req);
+        }
+        return 'prompt-required';
+      }
+      return 'authorized';
+    },
+  };
+}

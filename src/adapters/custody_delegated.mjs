@@ -1,0 +1,147 @@
+import * as consumer from '@bendbsv/core/consumer';
+import * as wallet from '@bendbsv/core/wallet';
+import { WalletError } from '../runtime/wallet_runtime.mjs';
+
+function mustOk(res, label) {
+  if (!res || res.status !== 'ok') throw new WalletError(res?.status ?? 'runtime-failed', label);
+  return res;
+}
+
+function bytesEq(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; ++i) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function parseRawOutputs(rawTx) {
+  const dv = new DataView(rawTx.buffer, rawTx.byteOffset, rawTx.byteLength);
+  let pos = 4;
+  const varint = () => {
+    const b = rawTx[pos++];
+    if (b < 0xfd) return b;
+    if (b === 0xfd) { const v = dv.getUint16(pos, true); pos += 2; return v; }
+    if (b === 0xfe) { const v = dv.getUint32(pos, true); pos += 4; return v; }
+    throw new Error('unsupported varint');
+  };
+  const vin = varint();
+  for (let i = 0; i < vin; ++i) {
+    pos += 36;
+    const slen = varint();
+    pos += slen + 4;
+  }
+  const vout = varint();
+  const outs = [];
+  for (let i = 0; i < vout; ++i) {
+    const satoshis = dv.getBigUint64(pos, true);
+    pos += 8;
+    const slen = varint();
+    const script = rawTx.slice(pos, pos + slen);
+    pos += slen;
+    outs.push({ satoshis, script });
+  }
+  return outs;
+}
+
+/**
+ * Isolated companion / hardware signer device model.
+ * Private keys stay strictly inside this closure; exportPrivateKey() always throws.
+ * Every spend is independently verified on-device (wire structure, recipient output,
+ * and fee ceiling) before computing sighashDigest + ecdsaSign.
+ */
+export function createCompanionSignerDevice({
+  identityPriv,
+  fundingPriv = identityPriv,
+  maxFeeSatoshis = 2000n,
+  confirmSpend = null,
+}) {
+  const idPriv = identityPriv.slice();
+  const fundPriv = fundingPriv.slice();
+  const identityPub = mustOk(consumer.publicKeyFromPrivate(idPriv), 'device identityPub').publicKey;
+  const fundingPub = mustOk(consumer.publicKeyFromPrivate(fundPriv), 'device fundingPub').publicKey;
+
+  return {
+    identityPub,
+    fundingPub,
+
+    exportPrivateKey() {
+      throw new Error('private key export forbidden by companion signer boundary');
+    },
+
+    derivePublicKey({ securityLevel, protocolName, keyId, counterparty = 'self', forSelf = false }) {
+      return mustOk(wallet.brc43Derive({
+        securityLevel, protocolName, keyId, counterparty, forSelf, wantPrivate: false, privateKey: idPriv,
+      }), 'device brc43Derive').publicKey;
+    },
+
+    signInput({
+      draftTx, inputIndex, sourceSatoshis, sourceLockingScript,
+      expectedRecipientScript = null, expectedRecipientSatoshis = null,
+    }) {
+      const inspected = consumer.inspectRawTx(draftTx);
+      if (inspected.status !== 'ok') return { status: 'signer-invalid-tx' };
+
+      const outputs = parseRawOutputs(draftTx);
+      const outputSum = outputs.reduce((acc, o) => acc + o.satoshis, 0n);
+      const fee = sourceSatoshis - outputSum;
+      if (fee < 0n || fee > maxFeeSatoshis) {
+        return { status: 'signer-fee-policy-exceeded' };
+      }
+      if (expectedRecipientScript && expectedRecipientSatoshis != null) {
+        const matched = outputs.some(
+          (o) => o.satoshis === expectedRecipientSatoshis && bytesEq(o.script, expectedRecipientScript),
+        );
+        if (!matched) return { status: 'signer-recipient-mismatch' };
+      }
+      if (typeof confirmSpend === 'function' && !confirmSpend({ outputs, fee })) {
+        return { status: 'signer-user-rejected' };
+      }
+
+      const dig = consumer.sighashDigest(draftTx, {
+        inputIndex,
+        sourceSatoshis,
+        subscript: sourceLockingScript,
+        sighashScope: consumer.sighashFlags.all | consumer.sighashFlags.forkId,
+      });
+      if (dig.status !== 'ok') return { status: dig.status };
+      const sig = consumer.ecdsaSign(dig.digest, fundPriv, { lowS: true });
+      if (sig.status !== 'ok') return { status: sig.status };
+      const ulk = consumer.p2pkhUnlockScript(sig.signature, 0x41, fundingPub);
+      if (ulk.status !== 'ok') return { status: ulk.status };
+      return { status: 'ok', unlockingScript: ulk.script };
+    },
+
+    signMessage({ message, verifierPub = null, keyId }) {
+      return mustOk(wallet.brc77Sign({ signerPriv: idPriv, verifierPub, keyId, message }), 'device brc77Sign').envelope;
+    },
+
+    verifyMessage({ envelope, message }) {
+      return mustOk(wallet.brc77Verify(envelope, message, idPriv), 'device brc77Verify').signerPub;
+    },
+
+    encryptMessage({ recipientPub, keyId, iv, plaintext }) {
+      return mustOk(wallet.brc78Encrypt({ senderPriv: idPriv, recipientPub, keyId, iv, plaintext }), 'device brc78Encrypt').envelope;
+    },
+
+    decryptMessage(envelope) {
+      const d = mustOk(wallet.brc78Decrypt(envelope, idPriv), 'device brc78Decrypt');
+      return { senderPub: d.senderPub, plaintext: d.plaintext };
+    },
+  };
+}
+
+/**
+ * Host-side KeyProvider wrapping an isolated companion signer transport.
+ */
+export function createDelegatedKeyProvider(device) {
+  return {
+    kind: 'delegated-companion',
+    identityPub: device.identityPub.slice(),
+    fundingPub: device.fundingPub.slice(),
+    derivePublicKey: (opts) => device.derivePublicKey(opts),
+    signInput: (req) => device.signInput(req),
+    signMessage: (opts) => device.signMessage(opts),
+    verifyMessage: (opts) => device.verifyMessage(opts),
+    encryptMessage: (opts) => device.encryptMessage(opts),
+    decryptMessage: (env) => device.decryptMessage(env),
+  };
+}
