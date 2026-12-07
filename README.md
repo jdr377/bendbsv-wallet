@@ -24,6 +24,16 @@ npm install /path/to/bendbsv-core-2.0.0.tgz
 npm test
 ```
 
+### Live Browser Wallet Workbench (0 Bundler, 0 Third-Party Deps)
+
+Experience BendBSV running 100% client-side in your browser with real `IndexedDB` persistence, `WebCrypto` CSPRNG, live BIP-39/BRC-75 key generation, two-wallet BRC-29 payments with Atomic BEEF SPV + Script verification, companion hardware signer modal, and BRC-77/78 messaging:
+
+```sh
+npm run demo
+# or: bun demo/server.mjs
+# open http://127.0.0.1:4173/
+```
+
 ### Pick a Recipe
 
 - **Node / Linux Desktop:** `createNodeDesktopWallet({ dataDir, identityPriv, chain })`

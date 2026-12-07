@@ -10,6 +10,10 @@
       "types": "./index.d.ts",
       "import": "./index.mjs"
     },
+    "./browser": {
+      "types": "./index.d.ts",
+      "import": "./browser.mjs"
+    },
     "./runtime": {
       "types": "./src/interfaces.d.ts",
       "import": "./src/runtime/wallet_runtime.mjs"
@@ -19,7 +23,8 @@
     "./recipes/companion-signer": "./src/recipes/companion_signer.mjs"
   },
   "scripts": {
-    "test": "node test/run_all.mjs"
+    "test": "node test/run_all.mjs",
+    "demo": "node demo/server.mjs"
   },
   "engines": {
     "node": ">=20.0.0"
