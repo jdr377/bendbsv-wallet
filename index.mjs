@@ -27,6 +27,11 @@ export { createCompanionSignerDevice, createDelegatedKeyProvider } from './src/a
 export { MemoryChainProvider } from './src/adapters/chain_memory.mjs';
 export { ArcHttpChainProvider } from './src/adapters/chain_arc_http.mjs';
 
+export { PeerHttpError, normalizeVendorStatus, connectSseStream } from './src/adapters/net_http.mjs';
+export { create1SatStackPeer } from './src/adapters/peer_1sat_stack.mjs';
+export { createDirectArcPeer } from './src/adapters/peer_direct_arc.mjs';
+export { createCompositePeer } from './src/adapters/peer_composite.mjs';
+
 export { createApprovalPolicy } from './src/adapters/approval_policy.mjs';
 export { webCryptoEntropy, deterministicEntropy } from './src/adapters/entropy.mjs';
 

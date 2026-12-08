@@ -23,7 +23,7 @@
     "./recipes/companion-signer": "./src/recipes/companion_signer.mjs"
   },
   "scripts": {
-    "test": "node test/run_all.mjs && node test/test_header_store.mjs && node test/test_reconciler.mjs",
+    "test": "node test/run_all.mjs && node test/test_header_store.mjs && node test/test_reconciler.mjs && node test/test_peer_adapters.mjs",
     "demo": "node demo/server.mjs"
   },
   "engines": {

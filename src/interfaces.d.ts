@@ -455,6 +455,67 @@ export declare class WalletReconciler {
   reconcileOnce(options?: { syncHeaders?: boolean; broadcast?: boolean; pollProofs?: boolean }): Promise<ReconcileReport>;
 }
 
+/* ============================================================================
+ * Independent Peer Adapters & Composite Peer (Wave 5 — bsv-net-adapters)
+ * ============================================================================ */
+
+export declare class PeerHttpError extends Error {
+  readonly statusCode: number;
+  readonly code: string;
+  readonly url: string;
+  readonly bodyText: string;
+  readonly retryable: boolean;
+}
+
+export declare function normalizeVendorStatus(
+  rawStatus: string,
+  httpStatus?: number,
+): { status: TxLifecycleStatus; accepted: boolean };
+
+export declare function create1SatStackPeer(options: {
+  baseUrl: string;
+  apiKey?: string | null;
+  callbackToken?: string | null;
+  callbackUrl?: string | null;
+  broadcastPath?: string;
+  fetchImpl?: typeof fetch;
+  sseOptions?: { initialReconnectMs?: number; maxReconnectMs?: number; maxReconnects?: number };
+  onSseError?: (err: unknown) => void;
+}): Required<Pick<WalletNetworkPeer, 'headerSync' | 'broadcaster' | 'proofSource' | 'chainIndexer'>>;
+
+export declare function createDirectArcPeer(options: {
+  arcUrl: string;
+  apiKey?: string | null;
+  callbackUrl?: string | null;
+  callbackToken?: string | null;
+  statusStreamUrl?: string | null;
+  rawTxBaseUrl?: string | null;
+  headerSync?: HeaderSync | null;
+  headerServiceUrl?: string | null;
+  headerServiceMode?: 'bhs' | 'woc';
+  headerApiKey?: string | null;
+  broadcastContentType?: 'application/json' | 'application/octet-stream';
+  fetchImpl?: typeof fetch;
+  sseOptions?: { initialReconnectMs?: number; maxReconnectMs?: number; maxReconnects?: number };
+  onSseError?: (err: unknown) => void;
+}): WalletNetworkPeer & Required<Pick<WalletNetworkPeer, 'broadcaster' | 'proofSource'>>;
+
+export interface CompositePeer extends WalletNetworkPeer {
+  syncBestHeaders(
+    headerStore: HeaderStore,
+    options?: { batchSize?: number; maxBatches?: number; reorgSearchWindow?: number },
+  ): Promise<{
+    tip: ChainTip;
+    reports: Array<{ peerIndex: number; report: HeaderSyncReport }>;
+    errors: Array<{ peerIndex: number; error: unknown }>;
+  }>;
+}
+
+export declare function createCompositePeer(options: {
+  peers: WalletNetworkPeer[];
+  broadcastStrategy?: 'fallback' | 'fanout';
+}): CompositePeer;
+
 export interface ApprovalRequest {
   origin: string;
   action: 'listOutputs' | 'createPayment' | 'abortAction' | 'internalize' | 'signMessage' | 'encryptMessage';
