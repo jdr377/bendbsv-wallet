@@ -73,7 +73,9 @@ const BAD_POW_1 = fromHex(
 );
 
 const SAMPLE_TX = fromHex('0100000001' + '00'.repeat(32) + 'ffffffff020101ffffffff010001000000000000015100000000');
-const SAMPLE_TXID_HEX = toHex(consumer.hash256(SAMPLE_TX).digest);
+const SAMPLE_TXID_BYTES = consumer.hash256(SAMPLE_TX).digest;
+const SAMPLE_TXID_HEX = toHex(SAMPLE_TXID_BYTES);
+const SAMPLE_TXID_DISPLAY = toHex(Uint8Array.from([...SAMPLE_TXID_BYTES].reverse()));
 const SAMPLE_BUMP = fromHex('fde80301020002' + SAMPLE_TXID_HEX + '0100' + '11'.repeat(32));
 
 function startStubServer(handler) {
@@ -154,10 +156,10 @@ function readReqBody(req) {
       await readReqBody(req);
       if (broadcastMode === 'ok') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ txid: SAMPLE_TXID_HEX, status: 'ACCEPTED' }));
+        res.end(JSON.stringify({ txid: SAMPLE_TXID_DISPLAY, status: 'ACCEPTED' }));
       } else if (broadcastMode === 'double-spend') {
         res.writeHead(462, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ txid: SAMPLE_TXID_HEX, status: 'DOUBLE_SPEND_ATTEMPTED', competingTxs: ['aa'.repeat(32)] }));
+        res.end(JSON.stringify({ txid: SAMPLE_TXID_DISPLAY, status: 'DOUBLE_SPEND_ATTEMPTED', competingTxs: ['aa'.repeat(32)] }));
       } else if (broadcastMode === '503') {
         res.writeHead(503, { 'content-type': 'text/plain' });
         res.end('service unavailable');
@@ -167,38 +169,38 @@ function readReqBody(req) {
       }
       return;
     }
-    if (u.pathname === `/1sat/arcade/tx/${SAMPLE_TXID_HEX}`) {
+    if (u.pathname === `/1sat/arcade/tx/${SAMPLE_TXID_DISPLAY}`) {
       if (statusMode === '404') {
         res.writeHead(404);
         res.end();
       } else if (statusMode === 'mined') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ txid: SAMPLE_TXID_HEX, txStatus: 'MINED', blockHeight: 1000, merklePath: toHex(SAMPLE_BUMP) }));
+        res.end(JSON.stringify({ txid: SAMPLE_TXID_DISPLAY, txStatus: 'MINED', blockHeight: 1000, merklePath: toHex(SAMPLE_BUMP) }));
       } else {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ txid: SAMPLE_TXID_HEX, txStatus: 'SEEN_ON_NETWORK' }));
+        res.end(JSON.stringify({ txid: SAMPLE_TXID_DISPLAY, txStatus: 'SEEN_ON_NETWORK' }));
       }
       return;
     }
     if (u.pathname === '/1sat/arcade/events/cb-tok-1') {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
-      res.write(`data: ${JSON.stringify({ txid: SAMPLE_TXID_HEX, txStatus: 'MINED', blockHeight: 1000 })}\n\n`);
+      res.write(`data: ${JSON.stringify({ txid: SAMPLE_TXID_DISPLAY, txStatus: 'MINED', blockHeight: 1000 })}\n\n`);
       res.end();
       return;
     }
-    if (u.pathname === `/1sat/beef/${SAMPLE_TXID_HEX}/proof`) {
+    if (u.pathname === `/1sat/beef/${SAMPLE_TXID_DISPLAY}/proof`) {
       res.writeHead(200, { 'content-type': 'application/octet-stream' });
       res.end(Buffer.from(SAMPLE_BUMP));
       return;
     }
-    if (u.pathname === `/1sat/beef/${SAMPLE_TXID_HEX}/tx`) {
+    if (u.pathname === `/1sat/beef/${SAMPLE_TXID_DISPLAY}/tx`) {
       res.writeHead(200, { 'content-type': 'application/octet-stream' });
       res.end(Buffer.from(SAMPLE_TX));
       return;
     }
     if (u.pathname === '/1sat/owner/1TestAddr/txos') {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
-      res.write(`event: txo\ndata: {"outpoint":"${SAMPLE_TXID_HEX}.0","satoshis":5000,"height":1000}\n\n`);
+      res.write(`event: txo\ndata: {"outpoint":"${SAMPLE_TXID_DISPLAY}.0","satoshis":5000,"height":1000}\n\n`);
       res.write(`event: done\ndata: {}\n\n`);
       res.end();
       return;
@@ -329,10 +331,10 @@ function readReqBody(req) {
       assert.equal(parsed.rawTx, toHex(SAMPLE_TX));
       if (arcMode === 'ok') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ txid: SAMPLE_TXID_HEX, txStatus: 'SEEN_ON_NETWORK' }));
+        res.end(JSON.stringify({ txid: SAMPLE_TXID_DISPLAY, txStatus: 'SEEN_ON_NETWORK' }));
       } else if (arcMode === '465') {
         res.writeHead(465, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ txid: SAMPLE_TXID_HEX, status: 465, title: 'REJECTED', detail: 'fee too low' }));
+        res.end(JSON.stringify({ txid: SAMPLE_TXID_DISPLAY, status: 465, title: 'REJECTED', detail: 'fee too low' }));
       } else if (arcMode === '500') {
         res.writeHead(500, { 'content-type': 'text/plain' });
         res.end('internal error');
@@ -342,10 +344,10 @@ function readReqBody(req) {
       }
       return;
     }
-    if (u.pathname === `/v1/tx/${SAMPLE_TXID_HEX}`) {
+    if (u.pathname === `/v1/tx/${SAMPLE_TXID_DISPLAY}`) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
-        txid: SAMPLE_TXID_HEX,
+        txid: SAMPLE_TXID_DISPLAY,
         txStatus: 'MINED',
         blockHeight: 1000,
         blockHash: 'aa'.repeat(32),

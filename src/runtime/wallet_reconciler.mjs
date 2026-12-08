@@ -798,12 +798,41 @@ export class WalletReconciler {
         for (const rec of this._actions.values()) {
           if (rec.status !== 'unproven') continue;
 
-          // Optional broadcaster status poll (catches double-spends/invalids or piggybacked BUMP)
+          // 1. Cryptographic ProofSource + Bend SPV ALWAYS takes precedence over untrusted broadcaster gossip
+          //    (a miner may have mined the tx even if a specific broadcaster/Arcade node rejected or forgot it).
+          if (this.peer.proofSource?.getMerklePath) {
+            let mp = null;
+            try {
+              mp = await this.peer.proofSource.getMerklePath(rec.txidHex);
+            } catch {
+              mp = null;
+            }
+            if (mp && mp.bumpBytes instanceof Uint8Array && mp.bumpBytes.length > 0) {
+              const pr = await this._tryPromoteWithBumpLocked(rec, mp.bumpBytes);
+              if (pr.promoted) {
+                promoted.push(rec.txidHex);
+                continue;
+              }
+              proofsRejected.push({ txidHex: rec.txidHex, reason: pr.reason ?? 'invalid-receipt' });
+              continue;
+            }
+          }
+
+          // 2. No verified inclusion proof yet: poll broadcaster status (double-spend/invalid or piggybacked BUMP).
           if (this.peer.broadcaster?.getStatus) {
             try {
               const st = await this.peer.broadcaster.getStatus(rec.txidHex);
               if (st) {
                 rec.lastBroadcastStatus = st.rawStatus ?? st.status;
+                if (st.merklePathBytes instanceof Uint8Array && st.merklePathBytes.length > 0) {
+                  const pr = await this._tryPromoteWithBumpLocked(rec, st.merklePathBytes);
+                  if (pr.promoted) {
+                    promoted.push(rec.txidHex);
+                    continue;
+                  }
+                  proofsRejected.push({ txidHex: rec.txidHex, reason: pr.reason ?? 'invalid-receipt' });
+                  continue;
+                }
                 if (st.status === 'double-spent' || st.status === 'invalid' || st.status === 'rejected') {
                   const prev = rec.status;
                   rec.status = 'failed';
@@ -818,38 +847,10 @@ export class WalletReconciler {
                     status: 'failed',
                     detail: st.detail ?? st.status,
                   });
-                  continue;
-                }
-                if (st.merklePathBytes instanceof Uint8Array && st.merklePathBytes.length > 0) {
-                  const pr = await this._tryPromoteWithBumpLocked(rec, st.merklePathBytes);
-                  if (pr.promoted) {
-                    promoted.push(rec.txidHex);
-                    continue;
-                  }
-                  proofsRejected.push({ txidHex: rec.txidHex, reason: pr.reason ?? 'invalid-receipt' });
-                  continue;
                 }
               }
             } catch {
-              // Transient status poll error: proceed to ProofSource if available.
-            }
-          }
-
-          // ProofSource BRC-74 BUMP fetch + Bend SPV verification
-          if (this.peer.proofSource?.getMerklePath) {
-            let mp = null;
-            try {
-              mp = await this.peer.proofSource.getMerklePath(rec.txidHex);
-            } catch {
-              continue;
-            }
-            if (mp && mp.bumpBytes instanceof Uint8Array && mp.bumpBytes.length > 0) {
-              const pr = await this._tryPromoteWithBumpLocked(rec, mp.bumpBytes);
-              if (pr.promoted) {
-                promoted.push(rec.txidHex);
-              } else {
-                proofsRejected.push({ txidHex: rec.txidHex, reason: pr.reason ?? 'invalid-receipt' });
-              }
+              // Transient status poll error: stay unproven for next poll.
             }
           }
         }

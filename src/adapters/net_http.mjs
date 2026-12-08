@@ -40,6 +40,20 @@ export function reverseBytes(bytes) {
   return out;
 }
 
+export function reverseHex(hex) {
+  return bytesToHex(reverseBytes(hexToBytes(String(hex).trim())));
+}
+
+export function toWireHex(internalHex, order = 'display') {
+  const clean = String(internalHex).trim().toLowerCase();
+  return order === 'display' && clean.length === 64 ? reverseHex(clean) : clean;
+}
+
+export function fromWireHex(wireHex, order = 'display') {
+  const clean = String(wireHex).trim().toLowerCase();
+  return order === 'display' && clean.length === 64 ? reverseHex(clean) : clean;
+}
+
 export function stripTrailingSlash(url) {
   return String(url).replace(/\/+$/, '');
 }

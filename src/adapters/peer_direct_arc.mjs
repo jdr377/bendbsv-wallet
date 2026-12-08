@@ -2,7 +2,8 @@ import * as consumer from '@bendbsv/core/consumer';
 import {
   PeerHttpError,
   bytesToHex,
-  hexToBytes,
+  toWireHex,
+  fromWireHex,
   stripTrailingSlash,
   safeParseJson,
   isRetryableHttpStatus,
@@ -20,16 +21,18 @@ function makeAuthHeaders(apiKey, extra = {}) {
   return h;
 }
 
-function parseArcStatus(json, fallbackTxidHex, httpStatus) {
+function parseArcStatus(json, fallbackTxidHex, httpStatus, txidOrder = 'display') {
   const rawStatus = json?.txStatus ?? json?.status ?? json?.title ?? '';
   const { status, accepted } = normalizeVendorStatus(rawStatus, httpStatus);
   const txidHex = typeof json?.txid === 'string' && json.txid.length === 64
-    ? json.txid.toLowerCase()
+    ? fromWireHex(json.txid, txidOrder)
     : fallbackTxidHex;
   const blockHeight = json?.blockHeight != null ? BigInt(json.blockHeight) : null;
-  const blockHashHex = typeof json?.blockHash === 'string' ? json.blockHash.toLowerCase() : null;
+  const blockHashHex = typeof json?.blockHash === 'string' && json.blockHash.length === 64
+    ? fromWireHex(json.blockHash, txidOrder)
+    : null;
   const merklePathBytes = extractOptionalBump(json);
-  const competingTxs = extractCompetingTxs(json);
+  const competingTxs = extractCompetingTxs(json).map((x) => (x.length === 64 ? fromWireHex(x, txidOrder) : x));
   const detail = json?.extraInfo ?? json?.detail ?? undefined;
 
   return {
@@ -83,7 +86,9 @@ function createHttpHeaderSync({
         }
         return {
           height: BigInt(json.blocks),
-          headerIdHex: typeof json.bestblockhash === 'string' ? json.bestblockhash.toLowerCase() : undefined,
+          headerIdHex: typeof json.bestblockhash === 'string' && json.bestblockhash.length === 64
+            ? fromWireHex(json.bestblockhash, 'display')
+            : undefined,
         };
       },
 
@@ -129,9 +134,17 @@ function createHttpHeaderSync({
         header = undefined;
       }
       const hash = json?.header?.hash ?? json?.hash;
+      let headerIdHex;
+      if (header) {
+        const hashed = consumer.hash256(header);
+        if (hashed.status === 'ok') headerIdHex = bytesToHex(hashed.digest);
+      }
+      if (!headerIdHex && typeof hash === 'string' && hash.length === 64) {
+        headerIdHex = fromWireHex(hash, 'display');
+      }
       return {
         height: BigInt(heightRaw),
-        headerIdHex: typeof hash === 'string' ? hash.toLowerCase() : undefined,
+        headerIdHex,
         header,
       };
     },
@@ -192,6 +205,7 @@ export function createDirectArcPeer({
   headerServiceMode = 'bhs',
   headerApiKey = null,
   broadcastContentType = 'application/json',
+  httpTxidOrder = 'display',
   fetchImpl = globalThis.fetch,
   sseOptions = {},
   onSseError = () => {},
@@ -238,12 +252,13 @@ export function createDirectArcPeer({
       }
 
       const json = text.trim() ? safeParseJson(text, url) : {};
-      return parseArcStatus(json, fallbackTxidHex, res.status);
+      return parseArcStatus(json, fallbackTxidHex, res.status, httpTxidOrder);
     },
 
     async getStatus(txidHex) {
       const norm = String(txidHex).toLowerCase();
-      const url = `${root}/v1/tx/${norm}`;
+      const wireId = toWireHex(norm, httpTxidOrder);
+      const url = `${root}/v1/tx/${wireId}`;
       const res = await fetchImpl(url, { headers: makeAuthHeaders(apiKey) });
       if (res.status === 404) {
         return { txidHex: norm, status: 'unknown', detail: 'not found' };
@@ -259,7 +274,7 @@ export function createDirectArcPeer({
         });
       }
       const json = safeParseJson(text, url);
-      const parsed = parseArcStatus(json, norm, res.status);
+      const parsed = parseArcStatus(json, norm, res.status, httpTxidOrder);
       return {
         txidHex: parsed.txidHex,
         status: parsed.status,
@@ -284,7 +299,7 @@ export function createDirectArcPeer({
               onEvent(ev) {
                 try {
                   const json = safeParseJson(ev.data, statusStreamUrl);
-                  const parsed = parseArcStatus(json, '', 200);
+                  const parsed = parseArcStatus(json, '', 200, httpTxidOrder);
                   if (parsed.txidHex) {
                     onStatus({
                       txidHex: parsed.txidHex,
@@ -322,8 +337,8 @@ export function createDirectArcPeer({
 
     async getRawTx(txidHex) {
       if (!rawTxBaseUrl) return null;
-      const norm = String(txidHex).toLowerCase();
-      const url = `${stripTrailingSlash(rawTxBaseUrl)}/tx/${norm}/hex`;
+      const wireId = toWireHex(txidHex, httpTxidOrder);
+      const url = `${stripTrailingSlash(rawTxBaseUrl)}/tx/${wireId}/hex`;
       const res = await fetchImpl(url, { headers: makeAuthHeaders(headerApiKey) });
       if (res.status === 404) return null;
       if (!res.ok) {

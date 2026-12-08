@@ -3,6 +3,8 @@ import {
   PeerHttpError,
   bytesToHex,
   hexToBytes,
+  toWireHex,
+  fromWireHex,
   stripTrailingSlash,
   safeParseJson,
   isRetryableHttpStatus,
@@ -20,7 +22,7 @@ function makeAuthHeaders(apiKey, extra = {}) {
   return h;
 }
 
-function parseTipPayload(json, url) {
+function parseTipPayload(json, url, hashOrder = 'display') {
   if (!json || typeof json !== 'object') {
     throw new PeerHttpError(`Invalid tip JSON from ${url}`, { code: 'MALFORMED_JSON', url });
   }
@@ -37,24 +39,36 @@ function parseTipPayload(json, url) {
   } catch {
     header = null;
   }
-  const hashStr = json.hash ?? json.headerId ?? json.headerIdHex ?? json.blockHash;
+  let headerIdHex;
+  if (header) {
+    const hashed = consumer.hash256(header);
+    if (hashed.status === 'ok') headerIdHex = bytesToHex(hashed.digest);
+  }
+  if (!headerIdHex) {
+    const hashStr = json.hash ?? json.headerId ?? json.headerIdHex ?? json.blockHash;
+    if (typeof hashStr === 'string' && hashStr.length === 64) {
+      headerIdHex = fromWireHex(hashStr, hashOrder);
+    }
+  }
   return {
     height,
-    headerIdHex: typeof hashStr === 'string' ? hashStr.toLowerCase() : undefined,
+    headerIdHex,
     header: header ?? undefined,
   };
 }
 
-function parseBroadcastPayload(json, fallbackTxidHex, httpStatus) {
+function parseBroadcastPayload(json, fallbackTxidHex, httpStatus, txidOrder = 'display') {
   const rawStatus = json?.txStatus ?? json?.status ?? json?.title ?? '';
   const { status, accepted } = normalizeVendorStatus(rawStatus, httpStatus);
   const txidHex = typeof json?.txid === 'string' && json.txid.length === 64
-    ? json.txid.toLowerCase()
+    ? fromWireHex(json.txid, txidOrder)
     : fallbackTxidHex;
   const blockHeight = json?.blockHeight != null ? BigInt(json.blockHeight) : null;
-  const blockHashHex = typeof json?.blockHash === 'string' ? json.blockHash.toLowerCase() : null;
+  const blockHashHex = typeof json?.blockHash === 'string' && json.blockHash.length === 64
+    ? fromWireHex(json.blockHash, txidOrder)
+    : null;
   const merklePathBytes = extractOptionalBump(json);
-  const competingTxs = extractCompetingTxs(json);
+  const competingTxs = extractCompetingTxs(json).map((x) => (x.length === 64 ? fromWireHex(x, txidOrder) : x));
   const detail = json?.extraInfo ?? json?.detail ?? json?.error?.message ?? undefined;
 
   return {
@@ -85,6 +99,7 @@ export function create1SatStackPeer({
   callbackToken = null,
   callbackUrl = null,
   broadcastPath = '/arcade/tx',
+  httpTxidOrder = 'display',
   fetchImpl = globalThis.fetch,
   sseOptions = {},
   onSseError = () => {},
@@ -117,7 +132,7 @@ export function create1SatStackPeer({
     async getTip() {
       const url = `${root}/chaintracks/tip`;
       const json = await fetchJson(url);
-      return parseTipPayload(json, url);
+      return parseTipPayload(json, url, httpTxidOrder);
     },
 
     async getHeaders(fromHeight, count) {
@@ -183,7 +198,7 @@ export function create1SatStackPeer({
         onEvent(ev) {
           try {
             const parsed = safeParseJson(ev.data, url);
-            onTip(parseTipPayload(parsed, url));
+            onTip(parseTipPayload(parsed, url, httpTxidOrder));
           } catch (err) {
             onSseError(err);
           }
@@ -226,12 +241,13 @@ export function create1SatStackPeer({
       }
 
       const json = text.trim() ? safeParseJson(text, url) : {};
-      return parseBroadcastPayload(json, fallbackTxidHex, res.status);
+      return parseBroadcastPayload(json, fallbackTxidHex, res.status, httpTxidOrder);
     },
 
     async getStatus(txidHex) {
       const norm = String(txidHex).toLowerCase();
-      const url = `${root}/arcade/tx/${norm}`;
+      const wireId = toWireHex(norm, httpTxidOrder);
+      const url = `${root}/arcade/tx/${wireId}`;
       const res = await fetchImpl(url, { headers: makeAuthHeaders(apiKey) });
       if (res.status === 404) {
         return { txidHex: norm, status: 'unknown', detail: 'not found' };
@@ -247,7 +263,7 @@ export function create1SatStackPeer({
         });
       }
       const json = safeParseJson(text, url);
-      const parsed = parseBroadcastPayload(json, norm, res.status);
+      const parsed = parseBroadcastPayload(json, norm, res.status, httpTxidOrder);
       return {
         txidHex: parsed.txidHex,
         status: parsed.status,
@@ -273,7 +289,7 @@ export function create1SatStackPeer({
               onEvent(ev) {
                 try {
                   const json = safeParseJson(ev.data, url);
-                  const parsed = parseBroadcastPayload(json, '', 200);
+                  const parsed = parseBroadcastPayload(json, '', 200, httpTxidOrder);
                   if (parsed.txidHex) {
                     onStatus({
                       txidHex: parsed.txidHex,
@@ -298,8 +314,8 @@ export function create1SatStackPeer({
 
   const proofSource = {
     async getMerklePath(txidHex) {
-      const norm = String(txidHex).toLowerCase();
-      const url = `${root}/beef/${norm}/proof`;
+      const wireId = toWireHex(txidHex, httpTxidOrder);
+      const url = `${root}/beef/${wireId}/proof`;
       const res = await fetchImpl(url, { headers: makeAuthHeaders(apiKey) });
       if (res.status === 404) return null;
       if (!res.ok) {
@@ -317,8 +333,8 @@ export function create1SatStackPeer({
     },
 
     async getRawTx(txidHex) {
-      const norm = String(txidHex).toLowerCase();
-      const url = `${root}/beef/${norm}/tx`;
+      const wireId = toWireHex(txidHex, httpTxidOrder);
+      const url = `${root}/beef/${wireId}/tx`;
       const res = await fetchImpl(url, { headers: makeAuthHeaders(apiKey) });
       if (res.status === 404) return null;
       if (!res.ok) {
@@ -357,7 +373,7 @@ export function create1SatStackPeer({
         const sep = op.includes('.') ? '.' : '_';
         const [opTxid, opVout] = op.includes(sep) ? op.split(sep) : [row.txid ?? '', row.vout ?? 0];
         return {
-          txidHex: String(opTxid).toLowerCase(),
+          txidHex: fromWireHex(opTxid, httpTxidOrder),
           vout: Number(opVout),
           satoshis: BigInt(row.satoshis ?? row.sats ?? 0),
           blockHeight: row.height != null ? BigInt(row.height) : null,
@@ -392,7 +408,7 @@ export function create1SatStackPeer({
     async getSpends(outpoints) {
       if (!Array.isArray(outpoints) || outpoints.length === 0) return [];
       const url = `${root}/txo/spends`;
-      const keys = outpoints.map((o) => `${String(o.txidHex).toLowerCase()}.${o.vout}`);
+      const keys = outpoints.map((o) => `${toWireHex(o.txidHex, httpTxidOrder)}.${o.vout}`);
       const json = await fetchJson(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -404,7 +420,7 @@ export function create1SatStackPeer({
           txidHex: String(o.txidHex).toLowerCase(),
           vout: o.vout,
           spent: Boolean(spendTxid),
-          spendingTxidHex: spendTxid ? String(spendTxid).toLowerCase() : null,
+          spendingTxidHex: spendTxid ? fromWireHex(spendTxid, httpTxidOrder) : null,
           spendingHeight: null,
         };
       });

@@ -37,6 +37,11 @@
       border: 1px solid var(--border); color: var(--accent); font-family: var(--mono);
     }
     .badge.ok { color: var(--ok); }
+    .badge.warn { color: var(--warn); }
+    .badge.err { color: var(--err); }
+    table.tx-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; font-family: var(--mono); }
+    table.tx-table th, table.tx-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    table.tx-table th { color: var(--muted); font-family: inherit; font-weight: 600; }
     main { max-width: 1260px; margin: 0 auto; padding: 20px 24px 48px; display: grid; gap: 18px; }
     .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 18px; }
     .card {
@@ -99,6 +104,42 @@
   </header>
 
   <main>
+    <!-- 0. Live Network Peer, Bend-Verified Mainnet Header Chain & BRC-100 Lifecycle -->
+    <section class="card">
+      <h2>
+        <span>0. Peer-Agnostic Network &amp; Bend-Verified Mainnet SPV (HeaderStore + WalletReconciler)</span>
+        <span id="net-badge" class="badge">idle</span>
+      </h2>
+      <div class="row">
+        <label>Active Peer:
+          <select id="peer-mode">
+            <option value="1sat-stack">1sat-stack (Live Mainnet via /proxy/1sat)</option>
+            <option value="direct-arc">Direct ARC + WOC Headers (/proxy/arc + /proxy/headers)</option>
+            <option value="mock">Offline Mock (Regtest Anchor 1000)</option>
+          </select>
+        </label>
+        <button id="btn-sync-tip" class="primary">Sync Live Mainnet Tip (16 blks)</button>
+        <button id="btn-sync-170" class="ok">Sync Genesis → 170 &amp; Verify Satoshi Tx</button>
+      </div>
+      <div class="kv">
+        <div class="k">Canonical Height</div><div id="net-height" class="mono">—</div>
+        <div class="k">Tip Hash (BE)</div><div id="net-hash" class="mono">—</div>
+        <div class="k">Bend Chainwork</div><div id="net-work" class="mono">—</div>
+        <div class="k">Upstream Proxy</div><div id="net-upstream" class="mono sub">—</div>
+      </div>
+      <div class="row">
+        <input id="spv-txid" type="text" value="f4184fc596403b9d638783cf57adfe4c75c605f6356fbc91338530e9831e9e16" style="flex:1; min-width:260px; font-family:var(--mono); font-size:0.78rem" />
+        <button id="btn-verify-tx" class="primary">Verify Mainnet Tx (BUMP + Bend SPV)</button>
+      </div>
+      <div>
+        <div class="sub" style="margin-bottom:6px">Tracked BRC-100 Transaction Lifecycle (<code>WalletReconciler</code> — promotion gated strictly by pure Bend SPV):</div>
+        <table class="tx-table">
+          <thead><tr><th>Status</th><th>Height</th><th>Txid (Display)</th><th>SPV Proof / Detail</th></tr></thead>
+          <tbody id="tx-lifecycle"><tr><td colspan="4" class="sub">No tracked network transactions yet.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
     <!-- 1. Fresh BIP-39 / BRC-75 Keygen Playground -->
     <section class="card">
       <h2>

@@ -3,10 +3,18 @@ import * as walletCore from '@bendbsv/core/wallet';
 import caps from '@bendbsv/core/capabilities.json' with { type: 'json' };
 import {
   IndexedDbCasStore,
+  IndexedDbHeaderStore,
+  IndexedDbReconcilerStore,
+  MemoryHeaderStore,
+  MAINNET_GENESIS_CHECKPOINT,
+  WalletReconciler,
   MemoryChainProvider,
   createCompanionSignerDevice,
   createDelegatedKeyProvider,
   createBrowserExtensionWallet,
+  create1SatStackPeer,
+  createDirectArcPeer,
+  reverseHex,
   webCryptoEntropy,
 } from '/browser.mjs';
 
@@ -43,6 +51,8 @@ const BLOCK_HEADER = fromHex(
 const INPUT_BEEF = concat(fromHex('0200beef01'), BUMP_BYTES, new Uint8Array([0x01, 0x01, 0x00]), PARENT_RAW_TX);
 
 const DB_NAME = 'bendbsv-live-demo-v1';
+const HDR_DB_NAME = 'bendbsv-live-headers-v1';
+const REC_DB_NAME = 'bendbsv-live-reconciler-v1';
 const REMIT_KEY = 'bendbsv-demo-remittances';
 
 function log(msg, cls = 'log-info') {
@@ -76,7 +86,234 @@ const chain = new MemoryChainProvider({
 
 let alice = null;
 let bob = null;
+let headerStore = null;
+let reconciler = null;
 let lastMsgMode = null; // 'brc77' | 'brc78'
+
+function getActivePeer() {
+  const mode = $('peer-mode').value;
+  if (mode === '1sat-stack') {
+    return create1SatStackPeer({ baseUrl: '/proxy/1sat' });
+  }
+  if (mode === 'direct-arc') {
+    return createDirectArcPeer({
+      arcUrl: '/proxy/arc',
+      headerServiceUrl: '/proxy/headers',
+      headerServiceMode: 'woc',
+    });
+  }
+  return {
+    headerSync: {
+      async getTip() { return { height: 1000n, header: BLOCK_HEADER }; },
+      async getHeaders(h) { return h === 1000n ? [BLOCK_HEADER] : []; },
+    },
+    broadcaster: {
+      async broadcast(signedTx) {
+        const id = consumer.hash256(signedTx);
+        return { accepted: true, txidHex: toHex(id.digest), status: 'unproven', rawStatus: 'MOCK_ACCEPTED' };
+      },
+      async getStatus(txidHex) { return { txidHex, status: 'unproven' }; },
+    },
+    proofSource: {
+      async getMerklePath(txidHex) {
+        return txidHex === toHex(PARENT_TXID) ? { bumpBytes: BUMP_BYTES } : null;
+      },
+      async getRawTx(txidHex) {
+        return txidHex === toHex(PARENT_TXID) ? PARENT_RAW_TX : null;
+      },
+    },
+  };
+}
+
+function buildNetworkEngines(checkpoint = MAINNET_GENESIS_CHECKPOINT, headerKey = 'mainnet-genesis') {
+  if (reconciler) reconciler.close();
+  headerStore = new IndexedDbHeaderStore({
+    dbName: HDR_DB_NAME,
+    key: headerKey,
+    indexedDB: window.indexedDB,
+    checkpoint,
+  });
+  const recStore = new IndexedDbReconcilerStore({
+    dbName: REC_DB_NAME,
+    key: 'demo-actions',
+    indexedDB: window.indexedDB,
+  });
+  reconciler = new WalletReconciler({
+    runtime: alice.runtime,
+    headerStore,
+    store: recStore,
+    peer: getActivePeer(),
+  });
+  reconciler.onUpdate((ev) => {
+    log(`Reconciler [${ev.type}] ${reverseHex(ev.txidHex).slice(0, 16)}… ${ev.previousStatus ?? 'new'} → ${ev.status}${ev.detail ? ` (${ev.detail})` : ''}`,
+      ev.status === 'completed' ? 'log-ok' : ev.type === 'proof-rejected' ? 'log-err' : 'log-warn');
+  });
+}
+
+async function refreshNetworkUI() {
+  if (!headerStore || !reconciler) return;
+  try {
+    const tip = await headerStore.getTip();
+    $('net-height').textContent = tip.height.toString();
+    $('net-hash').textContent = reverseHex(toHex(tip.headerId));
+    $('net-work').textContent = '0x' + toHex(tip.cumulativeWork).replace(/^0+/, '') || '0x0';
+  } catch (err) {
+    $('net-height').textContent = `err: ${err.message}`;
+  }
+
+  const actions = await reconciler.listActions();
+  const tbody = $('tx-lifecycle');
+  if (actions.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" class="sub">No tracked network transactions yet.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = '';
+  for (const act of actions) {
+    const tr = document.createElement('tr');
+    const badgeCls = act.status === 'completed' ? 'ok' : act.status === 'failed' ? 'err' : 'warn';
+    const detail = act.status === 'completed'
+      ? `Bend SPV OK · Atomic BEEF ${act.atomicBeef?.length ?? 0} B`
+      : (act.lastProofError ?? act.failureReason ?? act.lastBroadcastStatus ?? 'awaiting BUMP');
+    tr.innerHTML =
+      `<td><span class="badge ${badgeCls}">${act.status}</span></td>` +
+      `<td>${act.blockHeight !== null ? act.blockHeight.toString() : '—'}</td>` +
+      `<td>${reverseHex(act.txidHex).slice(0, 20)}…</td>` +
+      `<td>${detail}</td>`;
+    tbody.appendChild(tr);
+  }
+}
+
+async function onSyncLiveTip() {
+  const peer = getActivePeer();
+  $('net-badge').textContent = 'syncing live tip…';
+  $('net-badge').className = 'badge warn';
+  try {
+    const liveTip = await peer.headerSync.getTip();
+    const win = liveTip.height > 16n ? 16n : liveTip.height;
+    const cpH = liveTip.height - win;
+    const cpHdrs = await peer.headerSync.getHeaders(cpH, 1);
+    if (!cpHdrs.length) throw new Error(`peer returned no checkpoint header at height ${cpH}`);
+    const cpHash = consumer.hash256(cpHdrs[0]);
+    if (cpHash.status !== 'ok') throw new Error(`hash256 failed: ${cpHash.status}`);
+
+    const t0 = performance.now();
+    // Fresh live-window store anchored at tip - 16
+    const winKey = `live-window-${cpH}`;
+    buildNetworkEngines({
+      height: cpH,
+      header: cpHdrs[0],
+      headerId: cpHash.digest,
+      cumulativeWork: new Uint8Array(32),
+    }, winKey);
+    const rep = await headerStore.syncFrom(peer.headerSync, { batchSize: 64 });
+    const dt = (performance.now() - t0).toFixed(0);
+    $('net-badge').textContent = `verified tip #${rep.tip.height}`;
+    $('net-badge').className = 'badge ok';
+    log(
+      `Synced ${rep.appendedCount} live mainnet headers (${cpH} → ${rep.tip.height}) in ${dt} ms via pure Bend PoW!\n` +
+      `  Tip (display): ${reverseHex(toHex(rep.tip.headerId))}\n` +
+      `  Window work:   0x${toHex(rep.tip.cumulativeWork).replace(/^0+/, '')}`,
+      'log-ok',
+    );
+    await refreshNetworkUI();
+  } catch (err) {
+    $('net-badge').textContent = 'sync failed';
+    $('net-badge').className = 'badge err';
+    log(`Live tip sync failed: ${err.message}`, 'log-err');
+  }
+}
+
+async function onSync170AndVerifySatoshi() {
+  const peer = getActivePeer();
+  const satoshiDisplay = 'f4184fc596403b9d638783cf57adfe4c75c605f6356fbc91338530e9831e9e16';
+  $('spv-txid').value = satoshiDisplay;
+  $('net-badge').textContent = 'syncing 0 → 170…';
+  $('net-badge').className = 'badge warn';
+  try {
+    buildNetworkEngines(MAINNET_GENESIS_CHECKPOINT, 'mainnet-genesis');
+    const curH = await headerStore.getHeight();
+    if (curH < 170n) {
+      const t0 = performance.now();
+      const hdrs = await peer.headerSync.getHeaders(curH + 1n, Number(170n - curH));
+      await headerStore.appendHeaders(hdrs);
+      const dt = (performance.now() - t0).toFixed(0);
+      log(`Synced & Bend-verified mainnet blocks ${curH + 1n}..170 in ${dt} ms (persisted in IndexedDB)`, 'log-ok');
+    }
+    const internalHex = reverseHex(satoshiDisplay);
+    await reconciler.registerAction({
+      txidHex: internalHex,
+      reference: 'mainnet-satoshi-170',
+      status: 'unproven',
+    });
+    const t1 = performance.now();
+    const rep = await reconciler.reconcileOnce({ syncHeaders: false, broadcast: false, pollProofs: true });
+    const dt1 = (performance.now() - t1).toFixed(0);
+    if (rep.promoted.includes(internalHex)) {
+      $('net-badge').textContent = 'SPV verified #170';
+      $('net-badge').className = 'badge ok';
+      log(`Satoshi block-170 tx promoted unproven → completed by pure Bend SPV in ${dt1} ms!`, 'log-ok');
+    } else {
+      $('net-badge').textContent = 'SPV rejected';
+      $('net-badge').className = 'badge err';
+      log(`SPV did not promote block-170 tx: ${JSON.stringify(rep.proofsRejected)}`, 'log-err');
+    }
+    await refreshNetworkUI();
+  } catch (err) {
+    $('net-badge').textContent = 'error';
+    $('net-badge').className = 'badge err';
+    log(`Genesis→170 SPV verify failed: ${err.message}`, 'log-err');
+  }
+}
+
+async function onVerifyMainnetTx() {
+  const displayHex = $('spv-txid').value.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(displayHex)) {
+    log('Enter a valid 64-character hex mainnet txid (display byte order).', 'log-err');
+    return;
+  }
+  const peer = getActivePeer();
+  const internalHex = reverseHex(displayHex);
+  $('net-badge').textContent = 'verifying BUMP…';
+  $('net-badge').className = 'badge warn';
+  try {
+    const mp = await peer.proofSource.getMerklePath(internalHex);
+    if (!mp) throw new Error('peer returned no BRC-74 BUMP for this txid (unmined or not found)');
+    // Read block height from BUMP leading CompactSize so we can ensure HeaderStore has that block!
+    const b = mp.bumpBytes;
+    const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    const blkH = b[0] < 0xfd ? BigInt(b[0]) : b[0] === 0xfd ? BigInt(dv.getUint16(1, true)) : BigInt(dv.getUint32(1, true));
+    let anchor = await headerStore.getSpvAnchorForHeight(blkH);
+    if (!anchor) {
+      const hdrs = await peer.headerSync.getHeaders(blkH, 1);
+      if (!hdrs.length) throw new Error(`peer returned no header at block height ${blkH}`);
+      const hHash = consumer.hash256(hdrs[0]);
+      buildNetworkEngines({
+        height: blkH,
+        header: hdrs[0],
+        headerId: hHash.digest,
+        cumulativeWork: new Uint8Array(32),
+      }, `tx-block-${blkH}`);
+    }
+    await reconciler.registerAction({ txidHex: internalHex, reference: `spv-${displayHex.slice(0, 8)}`, status: 'unproven' });
+    const t0 = performance.now();
+    const res = await reconciler.reconcileOnce({ syncHeaders: false, broadcast: false, pollProofs: true });
+    const dt = (performance.now() - t0).toFixed(0);
+    if (res.promoted.includes(internalHex)) {
+      $('net-badge').textContent = `SPV OK #${blkH}`;
+      $('net-badge').className = 'badge ok';
+      log(`Verified mainnet tx ${displayHex.slice(0, 16)}… in block #${blkH} via pure Bend SPV in ${dt} ms!`, 'log-ok');
+    } else {
+      $('net-badge').textContent = 'SPV rejected';
+      $('net-badge').className = 'badge err';
+      log(`Bend SPV rejected BUMP for ${displayHex.slice(0, 16)}…: ${JSON.stringify(res.proofsRejected)}`, 'log-err');
+    }
+    await refreshNetworkUI();
+  } catch (err) {
+    $('net-badge').textContent = 'verify failed';
+    $('net-badge').className = 'badge err';
+    log(`Mainnet tx SPV check failed: ${err.message}`, 'log-err');
+  }
+}
 
 function loadRemittances() {
   try { return JSON.parse(localStorage.getItem(REMIT_KEY) || '{}'); } catch { return {}; }
@@ -330,19 +567,31 @@ function onVerifyOrDecrypt() {
 }
 
 async function onReset() {
-  await new Promise((resolve) => {
-    const req = window.indexedDB.deleteDatabase(DB_NAME);
-    req.onsuccess = req.onerror = req.onblocked = () => resolve();
-  });
+  for (const db of [DB_NAME, HDR_DB_NAME, REC_DB_NAME]) {
+    await new Promise((resolve) => {
+      const req = window.indexedDB.deleteDatabase(db);
+      req.onsuccess = req.onerror = req.onblocked = () => resolve();
+    });
+  }
   localStorage.removeItem(REMIT_KEY);
   buildWallets();
+  buildNetworkEngines();
   await refreshUI();
-  log('IndexedDB wiped & Alice re-funded with 5,000-sat mined UTXO.', 'log-warn');
+  await refreshNetworkUI();
+  log('IndexedDB wiped (wallets + headers + reconciler) & Alice re-funded with 5,000-sat mined UTXO.', 'log-warn');
 }
 
 /* Boot */
 $('core-badge').textContent = `@bendbsv/core ABI v${caps.abi_version} · ${caps.exports.c_symbol_count} C ops · 0 npm deps`;
 $('core-badge').classList.add('ok');
+$('btn-sync-tip').onclick = onSyncLiveTip;
+$('btn-sync-170').onclick = onSync170AndVerifySatoshi;
+$('btn-verify-tx').onclick = onVerifyMainnetTx;
+$('peer-mode').onchange = async () => {
+  buildNetworkEngines();
+  await refreshNetworkUI();
+  log(`Switched active network peer → ${$('peer-mode').value}`, 'log-info');
+};
 $('btn-keygen').onclick = generateFreshWallet;
 $('btn-send').onclick = onSend;
 $('btn-drain').onclick = onDrainAndDeliver;
@@ -355,7 +604,16 @@ $('btn-reset').onclick = onReset;
 $('btn-clear-log').onclick = () => { $('log').textContent = ''; };
 $('alice-custody').onchange = () => { buildWallets(); log(`Switched Alice custody -> ${$('alice-custody').value}`, 'log-info'); };
 
+try {
+  const cfg = await (await fetch('/demo/config.json')).json();
+  $('net-upstream').textContent = `/proxy/1sat → ${cfg.onesatStackUrl}`;
+} catch {
+  $('net-upstream').textContent = 'standalone';
+}
+
 buildWallets();
+buildNetworkEngines();
 await refreshUI();
+await refreshNetworkUI();
 generateFreshWallet();
-log('BendBSV Live Browser Wallet ready! All crypto, Script, SPV, and BRC-100 transitions run locally in your browser.', 'log-ok');
+log('BendBSV Live Browser Wallet ready! All crypto, Script, SPV, header-chain PoW, and BRC-100 transitions run locally in your browser.', 'log-ok');

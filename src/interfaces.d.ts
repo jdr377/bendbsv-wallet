@@ -472,6 +472,8 @@ export declare function normalizeVendorStatus(
   httpStatus?: number,
 ): { status: TxLifecycleStatus; accepted: boolean };
 
+export declare function reverseHex(hex: string): string;
+
 export declare function create1SatStackPeer(options: {
   baseUrl: string;
   apiKey?: string | null;
