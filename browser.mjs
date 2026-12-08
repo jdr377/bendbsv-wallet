@@ -1,8 +1,16 @@
 export { WalletRuntime, WalletError, CasConflictError } from './src/runtime/wallet_runtime.mjs';
 export { buildAtomicBeef } from './src/runtime/atomic_beef.mjs';
+export {
+  VerifiedHeaderStore,
+  HeaderChainError,
+  MAINNET_GENESIS_CHECKPOINT,
+} from './src/runtime/header_store.mjs';
 
 export { MemoryCasStore } from './src/adapters/store_memory_cas.mjs';
 export { IndexedDbCasStore } from './src/adapters/store_indexeddb_cas.mjs';
+
+export { MemoryHeaderStore } from './src/adapters/header_store_memory.mjs';
+export { IndexedDbHeaderStore } from './src/adapters/header_store_indexeddb.mjs';
 
 export { createLocalKeyProvider } from './src/adapters/custody_local.mjs';
 export { createCompanionSignerDevice, createDelegatedKeyProvider } from './src/adapters/custody_delegated.mjs';

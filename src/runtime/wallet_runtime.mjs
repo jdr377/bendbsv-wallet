@@ -41,13 +41,14 @@ function unwrap(result, context) {
  *   - entropy:  CSPRNG source
  */
 export class WalletRuntime {
-  constructor({ store, keys, chain, approval = null, entropy = null, defaultOrigin = 'wallet://local' }) {
+  constructor({ store, keys, chain, headerStore = null, approval = null, entropy = null, defaultOrigin = 'wallet://local' }) {
     if (!store || !keys || !chain) {
       throw new Error('WalletRuntime requires { store, keys, chain } adapters');
     }
     this.store = store;
     this.keys = keys;
     this.chain = chain;
+    this.headerStore = headerStore;
     this.approval = approval ?? { authorize: () => 'authorized' };
     this.entropy = entropy ?? {
       randomBytes(n) {
@@ -70,6 +71,22 @@ export class WalletRuntime {
   async getCapabilities() {
     const mod = await import('@bendbsv/core/capabilities.json', { with: { type: 'json' } });
     return mod.default;
+  }
+
+  /** BRC-100 getHeight(): returns canonical Bend-verified tip height. */
+  async getHeight() {
+    if (!this.headerStore) {
+      throw new WalletError('missing-dependency', 'WalletRuntime requires headerStore for getHeight()');
+    }
+    return this.headerStore.getHeight();
+  }
+
+  /** BRC-100 getHeaderForHeight(height): returns verified 80-byte canonical header or null. */
+  async getHeaderForHeight(height) {
+    if (!this.headerStore) {
+      throw new WalletError('missing-dependency', 'WalletRuntime requires headerStore for getHeaderForHeight()');
+    }
+    return this.headerStore.getHeaderForHeight(height);
   }
 
   async _requireApproval(request) {

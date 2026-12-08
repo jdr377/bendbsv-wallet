@@ -1,4 +1,5 @@
-import type { SpvOptions, WalletState, AdapterEvent } from '@bendbsv/core/wallet';
+import type { ChainTip } from '@bendbsv/core/consumer';
+import type { SpvOptions, WalletWorkingSet as WalletState, AdapterEvent } from '@bendbsv/core/wallet';
 
 export interface OutboxEntry {
   id: number;
@@ -65,6 +66,252 @@ export interface ChainProvider {
   broadcast(txidHex: string, signedTx: Uint8Array): Promise<{ accepted: boolean; txidHex: string }> | { accepted: boolean; txidHex: string };
 }
 
+/* ============================================================================
+ * 5 Peer-Agnostic Network Interfaces (Wave 3 — bsv-net-interfaces)
+ * Zero vendor lock-in: callers may mix-and-match 1sat-stack, direct ARC,
+ * WhatsOnChain, GorillaPool, Teranode, BSV P2P, or private enterprise peers.
+ * All returned headers and Merkle paths are treated as UNTRUSTED hints until
+ * verified by @bendbsv/core pure-Bend SPV / HeaderChain operations.
+ * ============================================================================ */
+
+/** (1) HeaderSync — Untrusted block header feed verified locally by Bend. */
+export interface HeaderTipInfo {
+  height: bigint;
+  headerIdHex?: string;
+  header?: Uint8Array;
+}
+
+export interface HeaderSync {
+  getTip(): Promise<HeaderTipInfo> | HeaderTipInfo;
+  getHeaders(fromHeight: bigint, count: number): Promise<Uint8Array[]> | Uint8Array[];
+  subscribeTips?(onTip: (tip: HeaderTipInfo) => void): Promise<() => void> | (() => void);
+}
+
+/** (2) Broadcaster — Transaction submission and lifecycle status feed. */
+export type TxLifecycleStatus =
+  | 'sending'
+  | 'unproven'
+  | 'completed'
+  | 'invalid'
+  | 'double-spent'
+  | 'rejected'
+  | 'unknown';
+
+export interface BroadcastOptions {
+  /** Optional raw BEEF / EF bytes when the target peer supports extended format. */
+  beef?: Uint8Array | null;
+  /** Optional callback URL / token for async status delivery (ARC / peer specific). */
+  callbackUrl?: string;
+  callbackToken?: string;
+  waitForStatus?: string;
+}
+
+export interface BroadcastResult {
+  accepted: boolean;
+  txidHex: string;
+  status: TxLifecycleStatus;
+  competingTxs?: string[];
+  blockHashHex?: string | null;
+  blockHeight?: bigint | null;
+  merklePathBytes?: Uint8Array | null;
+  rawStatus?: string;
+  detail?: string;
+}
+
+export interface TxStatusResult {
+  txidHex: string;
+  status: TxLifecycleStatus;
+  blockHashHex?: string | null;
+  blockHeight?: bigint | null;
+  merklePathBytes?: Uint8Array | null;
+  competingTxs?: string[];
+  rawStatus?: string;
+  detail?: string;
+}
+
+export interface Broadcaster {
+  broadcast(signedTx: Uint8Array, options?: BroadcastOptions): Promise<BroadcastResult> | BroadcastResult;
+  getStatus(txidHex: string): Promise<TxStatusResult> | TxStatusResult;
+  subscribeStatuses?(onStatus: (update: TxStatusResult) => void): Promise<() => void> | (() => void);
+}
+
+/** (3) ProofSource — Raw BRC-74 BUMP and raw tx retrieval (untrusted until Bend SPV). */
+export interface MerklePathResult {
+  bumpBytes: Uint8Array;
+  blockHeight?: bigint | null;
+  blockHashHex?: string | null;
+}
+
+export interface ProofSource {
+  getMerklePath(txidHex: string): Promise<MerklePathResult | null> | MerklePathResult | null;
+  getRawTx(txidHex: string): Promise<Uint8Array | null> | Uint8Array | null;
+}
+
+/** (4) ChainIndexer — Optional UTXO discovery and spend tracking for recovery/sync. */
+export interface IndexedUtxo {
+  txidHex: string;
+  vout: number;
+  satoshis: bigint;
+  blockHeight?: bigint | null;
+  lockingScript?: Uint8Array | null;
+}
+
+export interface SpendInfo {
+  txidHex: string;
+  vout: number;
+  spent: boolean;
+  spendingTxidHex?: string | null;
+  spendingHeight?: bigint | null;
+}
+
+export interface ChainIndexer {
+  getUtxosByScriptHash(scriptHashHex: string): Promise<IndexedUtxo[]> | IndexedUtxo[];
+  getSpends(outpoints: Array<{ txidHex: string; vout: number }>): Promise<SpendInfo[]> | SpendInfo[];
+}
+
+/** (5) PeerTransport — Peer-to-peer payment/envelope exchange (BRC-29/33/103/104). */
+export interface PeerPaymentEnvelope {
+  messageId?: string;
+  recipientIdentityKeyHex: string;
+  senderIdentityKeyHex: string;
+  atomicBeef: Uint8Array;
+  derivationPrefix?: string;
+  derivationSuffix?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface PeerDeliveryReceipt {
+  accepted: boolean;
+  messageId?: string;
+  detail?: string;
+}
+
+export interface PeerTransport {
+  deliverPayment(envelope: PeerPaymentEnvelope): Promise<PeerDeliveryReceipt> | PeerDeliveryReceipt;
+  receivePayments(options?: { since?: string; limit?: number }): Promise<PeerPaymentEnvelope[]> | PeerPaymentEnvelope[];
+  acknowledgePayment?(messageId: string): Promise<void> | void;
+}
+
+/** Composite peer container combining any mix of the 5 network capabilities. */
+export interface WalletNetworkPeer {
+  headerSync?: HeaderSync;
+  broadcaster?: Broadcaster;
+  proofSource?: ProofSource;
+  chainIndexer?: ChainIndexer;
+  peerTransport?: PeerTransport;
+}
+
+/* ============================================================================
+ * Bend-Verified Persistent HeaderStore (BRC-9 / BRC-100 getHeight/getHeaderForHeight)
+ * ============================================================================ */
+
+export interface HeaderCheckpoint {
+  height: bigint;
+  headerId: Uint8Array;
+  cumulativeWork: Uint8Array;
+  header?: Uint8Array | null;
+}
+
+export interface StoredHeaderRecord {
+  height: bigint;
+  header: Uint8Array;
+  headerId: Uint8Array;
+  cumulativeWork?: Uint8Array | null;
+}
+
+export interface ReorgEvent {
+  commonAncestorHeight: bigint;
+  detachedCount: bigint;
+  detachedHeaders: Array<{ height: bigint; headerIdHex: string }>;
+  previousTip: ChainTip;
+  newTip: ChainTip;
+}
+
+export type HeaderForkOutcome =
+  | { decision: 'keep-current'; currentTip: ChainTip; candidateTip: ChainTip }
+  | { decision: 'reorg'; event: ReorgEvent };
+
+export interface HeaderSyncReport {
+  previousHeight: bigint;
+  tip: ChainTip;
+  appendedCount: bigint;
+  reorgs: ReorgEvent[];
+}
+
+export declare class HeaderChainError extends Error {
+  readonly status: string;
+}
+
+export interface HeaderStore {
+  getTip(): Promise<ChainTip>;
+  getHeight(): Promise<bigint>;
+  getHeaderForHeight(height: bigint): Promise<Uint8Array | null>;
+  getHeaderRecord(height: bigint): Promise<StoredHeaderRecord | null>;
+  findHeightByHash(headerId: Uint8Array | string): Promise<bigint | null>;
+  getSpvAnchorForHeight(height: bigint): Promise<{
+    baseHeight: bigint;
+    anchor: { height: bigint; id: Uint8Array };
+    headers: Uint8Array[];
+  } | null>;
+  appendHeaders(headers: Uint8Array[]): Promise<{
+    tip: ChainTip;
+    addedCount: bigint;
+    batchWork: Uint8Array;
+  }>;
+  evaluateFork(commonAncestorHeight: bigint, candidateHeaders: Uint8Array[]): Promise<HeaderForkOutcome>;
+  applyHeaders(headers: Uint8Array[]): Promise<
+    | { kind: 'extended'; tip: ChainTip; addedCount: bigint; batchWork: Uint8Array }
+    | { kind: 'keep-current'; currentTip: ChainTip; candidateTip: ChainTip }
+    | { kind: 'reorg'; event: ReorgEvent }
+  >;
+  syncFrom(
+    headerSync: HeaderSync,
+    options?: { batchSize?: number; maxBatches?: number; reorgSearchWindow?: number },
+  ): Promise<HeaderSyncReport>;
+  onReorg(listener: (event: ReorgEvent) => void): () => void;
+}
+
+export declare const MAINNET_GENESIS_CHECKPOINT: Readonly<HeaderCheckpoint>;
+
+export declare class MemoryHeaderStore implements HeaderStore {
+  constructor(options?: { checkpoint?: HeaderCheckpoint });
+  getTip(): Promise<ChainTip>;
+  getHeight(): Promise<bigint>;
+  getHeaderForHeight(height: bigint): Promise<Uint8Array | null>;
+  getHeaderRecord(height: bigint): Promise<StoredHeaderRecord | null>;
+  findHeightByHash(headerId: Uint8Array | string): Promise<bigint | null>;
+  getSpvAnchorForHeight(height: bigint): Promise<{
+    baseHeight: bigint;
+    anchor: { height: bigint; id: Uint8Array };
+    headers: Uint8Array[];
+  } | null>;
+  appendHeaders(headers: Uint8Array[]): Promise<{ tip: ChainTip; addedCount: bigint; batchWork: Uint8Array }>;
+  evaluateFork(commonAncestorHeight: bigint, candidateHeaders: Uint8Array[]): Promise<HeaderForkOutcome>;
+  applyHeaders(headers: Uint8Array[]): Promise<
+    | { kind: 'extended'; tip: ChainTip; addedCount: bigint; batchWork: Uint8Array }
+    | { kind: 'keep-current'; currentTip: ChainTip; candidateTip: ChainTip }
+    | { kind: 'reorg'; event: ReorgEvent }
+  >;
+  syncFrom(
+    headerSync: HeaderSync,
+    options?: { batchSize?: number; maxBatches?: number; reorgSearchWindow?: number },
+  ): Promise<HeaderSyncReport>;
+  onReorg(listener: (event: ReorgEvent) => void): () => void;
+}
+
+export declare class FileHeaderStore extends MemoryHeaderStore {
+  constructor(filePath: string, options?: { checkpoint?: HeaderCheckpoint });
+}
+
+export declare class IndexedDbHeaderStore extends MemoryHeaderStore {
+  constructor(options?: {
+    dbName?: string;
+    key?: string;
+    indexedDB?: IDBFactory;
+    checkpoint?: HeaderCheckpoint;
+  });
+}
+
 export interface ApprovalRequest {
   origin: string;
   action: 'listOutputs' | 'createPayment' | 'abortAction' | 'internalize' | 'signMessage' | 'encryptMessage';
@@ -95,6 +342,7 @@ export declare class WalletRuntime {
     store: WalletStore;
     keys: KeyProvider;
     chain: ChainProvider;
+    headerStore?: HeaderStore | null;
     approval?: ApprovalPolicy;
     entropy?: EntropyProvider;
     defaultOrigin?: string;
@@ -102,6 +350,8 @@ export declare class WalletRuntime {
   getIdentityKey(): Uint8Array;
   getFundingKey(): Uint8Array;
   getCapabilities(): Promise<Record<string, unknown>>;
+  getHeight(): Promise<bigint>;
+  getHeaderForHeight(height: bigint): Promise<Uint8Array | null>;
   sendBrc29Payment(options: {
     reference?: string;
     recipientPub: Uint8Array;
