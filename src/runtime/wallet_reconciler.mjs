@@ -1,0 +1,870 @@
+import * as consumer from '@bendbsv/core/consumer';
+import * as wallet from '@bendbsv/core/wallet';
+import { WalletError } from './wallet_runtime.mjs';
+import { buildMinedAtomicBeef } from './atomic_beef.mjs';
+import { bytesToHex, hexToBytes } from './header_store.mjs';
+
+const VALID_STATUSES = new Set([
+  'unsigned', 'nosend', 'nonfinal', 'sending', 'unproven', 'completed', 'failed',
+]);
+
+const NON_ABORTABLE_STATUSES = new Set(['sending', 'unproven', 'completed']);
+
+function idbReq(req) {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed'));
+  });
+}
+
+function txDone(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+  });
+}
+
+/**
+ * Read the leading CompactSize block height from a BRC-74 BUMP byte array.
+ * Used solely as an untrusted lookup hint into HeaderStore; Bend `verifySpv`
+ * performs full BUMP + Merkle root + header verification.
+ */
+function readBumpBlockHeight(bumpBytes) {
+  if (!(bumpBytes instanceof Uint8Array) || bumpBytes.length === 0) return null;
+  const tag = bumpBytes[0];
+  if (tag < 0xfd) return BigInt(tag);
+  const dv = new DataView(bumpBytes.buffer, bumpBytes.byteOffset, bumpBytes.byteLength);
+  if (tag === 0xfd) {
+    if (bumpBytes.length < 3) return null;
+    return BigInt(dv.getUint16(1, true));
+  }
+  if (tag === 0xfe) {
+    if (bumpBytes.length < 5) return null;
+    return BigInt(dv.getUint32(1, true));
+  }
+  if (bumpBytes.length < 9) return null;
+  return dv.getBigUint64(1, true);
+}
+
+function cloneAction(rec) {
+  return {
+    txidHex: rec.txidHex,
+    reference: rec.reference,
+    status: rec.status,
+    outboxId: rec.outboxId,
+    signedTx: rec.signedTx ? rec.signedTx.slice() : null,
+    blockHeight: rec.blockHeight,
+    blockHashHex: rec.blockHashHex,
+    bumpBytes: rec.bumpBytes ? rec.bumpBytes.slice() : null,
+    atomicBeef: rec.atomicBeef ? rec.atomicBeef.slice() : null,
+    competingTxs: rec.competingTxs.slice(),
+    failureReason: rec.failureReason,
+    lastBroadcastStatus: rec.lastBroadcastStatus,
+    lastProofError: rec.lastProofError,
+    attempts: rec.attempts,
+    reorgCount: rec.reorgCount,
+  };
+}
+
+/**
+ * In-memory persistence backend for WalletReconciler (browser & Node safe).
+ */
+export class MemoryReconcilerStore {
+  constructor() {
+    this._snapshot = null;
+  }
+
+  load() {
+    return this._snapshot ? structuredClone(this._snapshot) : null;
+  }
+
+  save(snapshot) {
+    this._snapshot = structuredClone(snapshot);
+  }
+}
+
+/**
+ * Browser / Extension IndexedDB atomic persistence backend for WalletReconciler.
+ */
+export class IndexedDbReconcilerStore {
+  constructor({ dbName = 'bendbsv-reconciler', key = 'default', indexedDB = globalThis.indexedDB } = {}) {
+    if (!indexedDB) {
+      throw new WalletError('bad-argument', 'IndexedDbReconcilerStore requires an IndexedDB factory');
+    }
+    this.dbName = dbName;
+    this.key = key;
+    this._idb = indexedDB;
+    this._dbPromise = null;
+  }
+
+  _open() {
+    if (this._dbPromise) return this._dbPromise;
+    this._dbPromise = new Promise((resolve, reject) => {
+      const req = this._idb.open(this.dbName, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('reconciler')) {
+          db.createObjectStore('reconciler', { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error ?? new Error('IndexedDB open failed'));
+    });
+    return this._dbPromise;
+  }
+
+  async load() {
+    const db = await this._open();
+    const tx = db.transaction('reconciler', 'readonly');
+    const rec = await idbReq(tx.objectStore('reconciler').get(this.key));
+    await txDone(tx);
+    return rec?.snapshot ? structuredClone(rec.snapshot) : null;
+  }
+
+  async save(snapshot) {
+    const db = await this._open();
+    const tx = db.transaction('reconciler', 'readwrite');
+    await idbReq(tx.objectStore('reconciler').put({
+      id: this.key,
+      snapshot: structuredClone(snapshot),
+    }));
+    await txDone(tx);
+  }
+}
+
+/**
+ * BRC-100 Transaction Lifecycle Reconciler & Reorg-Safe Sync Engine.
+ *
+ * Security invariants:
+ *  1. Broadcaster status strings (`MINED`, `SEEN_ON_NETWORK`, etc.) NEVER promote
+ *     an action to `completed`. Promotion requires `@bendbsv/core` `verifySpv`
+ *     confirming a BRC-74 BUMP against a canonical header in `headerStore`.
+ *  2. On any `headerStore` reorg past `commonAncestorHeight`, every `completed`
+ *     action with `blockHeight > commonAncestorHeight` is downgraded back to
+ *     `unproven` with stale BUMP/Atomic BEEF cleared until re-proved.
+ *  3. `abortAction` is strictly refused once an action is `sending`, `unproven`,
+ *     or `completed`.
+ *  4. Crash-restart recovery picks up undelivered CAS outbox entries idempotently.
+ */
+export class WalletReconciler {
+  constructor({
+    runtime,
+    headerStore,
+    peer = {},
+    store = new MemoryReconcilerStore(),
+    spvFlags = 25,
+    scriptWork = 4096,
+  }) {
+    if (!runtime || !headerStore) {
+      throw new WalletError('bad-argument', 'WalletReconciler requires { runtime, headerStore }');
+    }
+    this.runtime = runtime;
+    this.headerStore = headerStore;
+    this.peer = peer ?? {};
+    this.store = store;
+    this.spvFlags = spvFlags;
+    this.scriptWork = scriptWork;
+
+    this._loaded = false;
+    /** @type {Map<string, ReturnType<typeof cloneAction>>} */
+    this._actions = new Map();
+    /** @type {Set<(ev: unknown) => void>} */
+    this._listeners = new Set();
+    this._lockChain = Promise.resolve();
+    this._pendingReorgs = [];
+    this._reorgObservedDuringSync = [];
+
+    this._unsubReorg = this.headerStore.onReorg((ev) => {
+      this._reorgObservedDuringSync.push(ev);
+      const p = this.handleReorg(ev);
+      this._pendingReorgs.push(p);
+      p.finally(() => {
+        const idx = this._pendingReorgs.indexOf(p);
+        if (idx >= 0) this._pendingReorgs.splice(idx, 1);
+      });
+    });
+  }
+
+  close() {
+    if (this._unsubReorg) {
+      this._unsubReorg();
+      this._unsubReorg = null;
+    }
+  }
+
+  onUpdate(listener) {
+    if (typeof listener !== 'function') {
+      throw new WalletError('bad-argument', 'onUpdate listener must be a function');
+    }
+    this._listeners.add(listener);
+    return () => { this._listeners.delete(listener); };
+  }
+
+  _emit(event) {
+    for (const listener of this._listeners) {
+      listener(event);
+    }
+  }
+
+  _withLock(fn) {
+    const run = this._lockChain.then(fn, fn);
+    this._lockChain = run.then(() => {}, () => {});
+    return run;
+  }
+
+  async _ensureLoaded() {
+    if (this._loaded) return;
+    const raw = await this.store.load();
+    if (raw) {
+      this._hydrate(raw);
+    }
+    this._loaded = true;
+  }
+
+  _serialize() {
+    const items = [...this._actions.values()].map((rec) => ({
+      txidHex: rec.txidHex,
+      reference: rec.reference,
+      status: rec.status,
+      outboxId: rec.outboxId,
+      signedTxHex: rec.signedTx ? bytesToHex(rec.signedTx) : null,
+      blockHeight: rec.blockHeight !== null ? rec.blockHeight.toString() : null,
+      blockHashHex: rec.blockHashHex,
+      bumpHex: rec.bumpBytes ? bytesToHex(rec.bumpBytes) : null,
+      atomicBeefHex: rec.atomicBeef ? bytesToHex(rec.atomicBeef) : null,
+      competingTxs: rec.competingTxs.slice(),
+      failureReason: rec.failureReason,
+      lastBroadcastStatus: rec.lastBroadcastStatus,
+      lastProofError: rec.lastProofError,
+      attempts: rec.attempts,
+      reorgCount: rec.reorgCount,
+    }));
+    return { schema: 1, actions: items };
+  }
+
+  _hydrate(doc) {
+    if (!doc || doc.schema !== 1 || !Array.isArray(doc.actions)) {
+      throw new WalletError('invalid-format', 'corrupt persisted reconciler snapshot');
+    }
+    this._actions = new Map();
+    for (const item of doc.actions) {
+      const txidHex = String(item.txidHex).toLowerCase();
+      this._actions.set(txidHex, {
+        txidHex,
+        reference: item.reference ?? null,
+        status: item.status,
+        outboxId: item.outboxId ?? null,
+        signedTx: item.signedTxHex ? hexToBytes(item.signedTxHex) : null,
+        blockHeight: item.blockHeight != null ? BigInt(item.blockHeight) : null,
+        blockHashHex: item.blockHashHex ?? null,
+        bumpBytes: item.bumpHex ? hexToBytes(item.bumpHex) : null,
+        atomicBeef: item.atomicBeefHex ? hexToBytes(item.atomicBeefHex) : null,
+        competingTxs: Array.isArray(item.competingTxs) ? item.competingTxs.slice() : [],
+        failureReason: item.failureReason ?? null,
+        lastBroadcastStatus: item.lastBroadcastStatus ?? null,
+        lastProofError: item.lastProofError ?? null,
+        attempts: Number(item.attempts ?? 0),
+        reorgCount: Number(item.reorgCount ?? 0),
+      });
+    }
+  }
+
+  async _persist() {
+    await this.store.save(this._serialize());
+  }
+
+  async getAction(txidHex) {
+    await this._ensureLoaded();
+    const rec = this._actions.get(String(txidHex).toLowerCase());
+    return rec ? cloneAction(rec) : null;
+  }
+
+  async getActionByReference(reference) {
+    await this._ensureLoaded();
+    for (const rec of this._actions.values()) {
+      if (rec.reference === reference) return cloneAction(rec);
+    }
+    return null;
+  }
+
+  async listActions(filter = {}) {
+    await this._ensureLoaded();
+    const out = [];
+    for (const rec of this._actions.values()) {
+      if (filter.status && rec.status !== filter.status) continue;
+      out.push(cloneAction(rec));
+    }
+    return out;
+  }
+
+  async getProofPackage(txidHex) {
+    await this._ensureLoaded();
+    const rec = this._actions.get(String(txidHex).toLowerCase());
+    if (!rec || rec.status !== 'completed' || !rec.bumpBytes || !rec.atomicBeef || rec.blockHeight === null) {
+      return null;
+    }
+    return {
+      txidHex: rec.txidHex,
+      blockHeight: rec.blockHeight,
+      blockHashHex: rec.blockHashHex,
+      bumpBytes: rec.bumpBytes.slice(),
+      atomicBeef: rec.atomicBeef.slice(),
+    };
+  }
+
+  registerAction({ txidHex, reference = null, status, signedTx = null, outboxId = null }) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+      if (typeof txidHex !== 'string' || txidHex.length !== 64 || !VALID_STATUSES.has(status)) {
+        throw new WalletError('bad-argument', 'invalid txidHex or action status');
+      }
+      if (status === 'completed') {
+        throw new WalletError('invalid-transition', 'cannot register action directly as completed without Bend SPV proof');
+      }
+      const norm = txidHex.toLowerCase();
+      const existing = this._actions.get(norm);
+      const prevStatus = existing?.status ?? null;
+      const rec = existing ?? {
+        txidHex: norm,
+        reference,
+        status,
+        outboxId,
+        signedTx: signedTx ? signedTx.slice() : null,
+        blockHeight: null,
+        blockHashHex: null,
+        bumpBytes: null,
+        atomicBeef: null,
+        competingTxs: [],
+        failureReason: null,
+        lastBroadcastStatus: null,
+        lastProofError: null,
+        attempts: 0,
+        reorgCount: 0,
+      };
+      if (reference !== null) rec.reference = reference;
+      if (outboxId !== null) rec.outboxId = outboxId;
+      if (signedTx) rec.signedTx = signedTx.slice();
+      rec.status = status;
+      this._actions.set(norm, rec);
+      await this._persist();
+      if (prevStatus !== status) {
+        this._emit({ type: 'status-changed', txidHex: norm, previousStatus: prevStatus, status });
+      }
+      return cloneAction(rec);
+    });
+  }
+
+  async _syncFromWalletOutboxLocked() {
+    const snap = await this.runtime.store.load();
+    const discovered = [];
+    let dirty = false;
+
+    for (const entry of snap.outbox) {
+      if (entry.kind !== 'broadcast' && entry.kind !== 'no-send') continue;
+      const norm = String(entry.txidHex).toLowerCase();
+      const existing = this._actions.get(norm);
+      if (!existing) {
+        const status = entry.kind === 'no-send'
+          ? 'nosend'
+          : (entry.delivered ? 'unproven' : 'sending');
+        const rec = {
+          txidHex: norm,
+          reference: null,
+          status,
+          outboxId: entry.id,
+          signedTx: entry.signedTx ? entry.signedTx.slice() : null,
+          blockHeight: null,
+          blockHashHex: null,
+          bumpBytes: null,
+          atomicBeef: null,
+          competingTxs: [],
+          failureReason: null,
+          lastBroadcastStatus: null,
+          lastProofError: null,
+          attempts: 0,
+          reorgCount: 0,
+        };
+        this._actions.set(norm, rec);
+        discovered.push(cloneAction(rec));
+        dirty = true;
+        this._emit({ type: 'status-changed', txidHex: norm, previousStatus: null, status });
+      } else {
+        if (existing.outboxId === null && entry.id != null) {
+          existing.outboxId = entry.id;
+          dirty = true;
+        }
+        if (!existing.signedTx && entry.signedTx) {
+          existing.signedTx = entry.signedTx.slice();
+          dirty = true;
+        }
+      }
+    }
+
+    if (dirty) await this._persist();
+    return discovered;
+  }
+
+  syncFromWalletOutbox() {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+      return this._syncFromWalletOutboxLocked();
+    });
+  }
+
+  async sendPayment(options) {
+    const { noSend = false, autoBroadcast = true, ...sendOpts } = options;
+    const sent = await this.runtime.sendBrc29Payment({ ...sendOpts, autoBroadcast: false });
+
+    const snap = await this.runtime.store.load();
+    const outboxMatch = snap.outbox.find((e) => e.txidHex.toLowerCase() === sent.txidHex.toLowerCase());
+    const initialStatus = noSend ? 'nosend' : 'sending';
+
+    const action = await this.registerAction({
+      txidHex: sent.txidHex,
+      reference: sendOpts.reference ?? null,
+      status: initialStatus,
+      signedTx: sent.signedTx,
+      outboxId: outboxMatch?.id ?? null,
+    });
+
+    if (!noSend && autoBroadcast && this.peer.broadcaster) {
+      await this.broadcastPending();
+      const updated = await this.getAction(sent.txidHex);
+      return { ...sent, action: updated ?? action };
+    }
+    return { ...sent, action };
+  }
+
+  abortAction(reference, origin) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+      await this._syncFromWalletOutboxLocked();
+
+      let rec = null;
+      for (const candidate of this._actions.values()) {
+        if (candidate.reference === reference) {
+          rec = candidate;
+          break;
+        }
+      }
+      if (rec && NON_ABORTABLE_STATUSES.has(rec.status)) {
+        throw new WalletError(
+          'invalid-transition',
+          `cannot abort action ${reference} in status '${rec.status}'`,
+        );
+      }
+
+      // Also check persisted WST1 state in case process crashed before reference was linked.
+      const snap = await this.runtime.store.load();
+      const wst = wallet.decodeWalletState(snap.stateBytes);
+      const refBytes = new TextEncoder().encode(reference);
+      const draft = wst.drafts.find((d) =>
+        d.reference.length === refBytes.length && d.reference.every((b, i) => b === refBytes[i]),
+      );
+      if (draft && draft.state === 'signed') {
+        throw new WalletError(
+          'invalid-transition',
+          `cannot abort signed action ${reference}`,
+        );
+      }
+
+      await this.runtime.abortPendingAction(reference, origin);
+
+      if (rec) {
+        const prev = rec.status;
+        rec.status = 'failed';
+        rec.failureReason = 'aborted';
+        await this._persist();
+        this._emit({
+          type: 'status-changed',
+          txidHex: rec.txidHex,
+          previousStatus: prev,
+          status: 'failed',
+          detail: 'aborted',
+        });
+        return cloneAction(rec);
+      }
+
+      return {
+        txidHex: '',
+        reference,
+        status: 'failed',
+        outboxId: null,
+        signedTx: null,
+        blockHeight: null,
+        blockHashHex: null,
+        bumpBytes: null,
+        atomicBeef: null,
+        competingTxs: [],
+        failureReason: 'aborted',
+        lastBroadcastStatus: null,
+        lastProofError: null,
+        attempts: 0,
+        reorgCount: 0,
+      };
+    });
+  }
+
+  async _tryPromoteWithBumpLocked(rec, bumpBytes) {
+    if (!(bumpBytes instanceof Uint8Array) || bumpBytes.length === 0) {
+      rec.lastProofError = 'invalid-receipt';
+      await this._persist();
+      this._emit({
+        type: 'proof-rejected',
+        txidHex: rec.txidHex,
+        previousStatus: rec.status,
+        status: rec.status,
+        detail: 'empty bump bytes',
+      });
+      return { promoted: false, reason: 'invalid-receipt' };
+    }
+
+    let rawTx = rec.signedTx;
+    if (!rawTx && this.peer.proofSource?.getRawTx) {
+      const fetched = await this.peer.proofSource.getRawTx(rec.txidHex);
+      if (fetched instanceof Uint8Array && fetched.length > 0) {
+        const hashed = consumer.hash256(fetched);
+        if (hashed.status === 'ok' && bytesToHex(hashed.digest) === rec.txidHex) {
+          rawTx = fetched.slice();
+          rec.signedTx = rawTx;
+        }
+      }
+    }
+    if (!rawTx) {
+      rec.lastProofError = 'missing-raw-tx';
+      await this._persist();
+      this._emit({
+        type: 'proof-rejected',
+        txidHex: rec.txidHex,
+        previousStatus: rec.status,
+        status: rec.status,
+        detail: 'missing raw transaction bytes for SPV verification',
+      });
+      return { promoted: false, reason: 'missing-raw-tx' };
+    }
+
+    const blockHeight = readBumpBlockHeight(bumpBytes);
+    if (blockHeight === null) {
+      rec.lastProofError = 'invalid-receipt';
+      await this._persist();
+      this._emit({
+        type: 'proof-rejected',
+        txidHex: rec.txidHex,
+        previousStatus: rec.status,
+        status: rec.status,
+        detail: 'malformed BUMP blockHeight varint',
+      });
+      return { promoted: false, reason: 'invalid-receipt' };
+    }
+
+    const spvAnchor = await this.headerStore.getSpvAnchorForHeight(blockHeight);
+    if (!spvAnchor) {
+      rec.lastProofError = 'missing-header';
+      await this._persist();
+      this._emit({
+        type: 'proof-rejected',
+        txidHex: rec.txidHex,
+        previousStatus: rec.status,
+        status: rec.status,
+        detail: `header at height ${blockHeight} not in canonical HeaderStore`,
+      });
+      return { promoted: false, reason: 'missing-header' };
+    }
+
+    const txidBytes = hexToBytes(rec.txidHex);
+    const minedAtomicBeef = buildMinedAtomicBeef({ txid: txidBytes, rawTx, bumpBytes });
+
+    // Delegate full BUMP Merkle path + header PoW + root binding strictly to pure Bend SPV!
+    const spvRes = consumer.verifySpv(minedAtomicBeef, {
+      mode: 'atomic',
+      baseHeight: spvAnchor.baseHeight,
+      anchor: spvAnchor.anchor,
+      headers: spvAnchor.headers,
+      flags: this.spvFlags,
+      scriptWork: this.scriptWork,
+      minimumFee: 0n,
+      finality: null,
+    });
+
+    if (spvRes.status !== 'ok' || bytesToHex(spvRes.txid) !== rec.txidHex) {
+      const reason = spvRes.status !== 'ok' ? spvRes.status : 'txid-mismatch';
+      rec.lastProofError = reason;
+      await this._persist();
+      this._emit({
+        type: 'proof-rejected',
+        txidHex: rec.txidHex,
+        previousStatus: rec.status,
+        status: rec.status,
+        detail: `Bend SPV rejected BUMP: ${reason}`,
+      });
+      return { promoted: false, reason };
+    }
+
+    const prevStatus = rec.status;
+    rec.status = 'completed';
+    rec.blockHeight = blockHeight;
+    rec.blockHashHex = bytesToHex(spvAnchor.anchor.id);
+    rec.bumpBytes = bumpBytes.slice();
+    rec.atomicBeef = minedAtomicBeef;
+    rec.lastProofError = null;
+    await this._persist();
+    this._emit({
+      type: 'status-changed',
+      txidHex: rec.txidHex,
+      previousStatus: prevStatus,
+      status: 'completed',
+      blockHeight,
+    });
+    return { promoted: true };
+  }
+
+  verifyAndPromote(txidHex, bumpBytes) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+      const rec = this._actions.get(String(txidHex).toLowerCase());
+      if (!rec) {
+        throw new WalletError('unknown-reference', `no tracked action for txid ${txidHex}`);
+      }
+      if (rec.status === 'failed') {
+        throw new WalletError('invalid-transition', `cannot promote failed action ${txidHex}`);
+      }
+      const res = await this._tryPromoteWithBumpLocked(rec, bumpBytes);
+      return { ...res, action: cloneAction(rec) };
+    });
+  }
+
+  async _broadcastPendingLocked() {
+    await this._syncFromWalletOutboxLocked();
+    if (!this.peer.broadcaster) {
+      return { attempted: 0, accepted: 0, failed: [] };
+    }
+    let attempted = 0;
+    let accepted = 0;
+    const failed = [];
+
+    for (const rec of this._actions.values()) {
+      if (rec.status !== 'sending' || !rec.signedTx) continue;
+      attempted += 1;
+      rec.attempts += 1;
+
+      let res;
+      try {
+        res = await this.peer.broadcaster.broadcast(rec.signedTx);
+      } catch (err) {
+        // Transient network error: remain 'sending' and keep outbox undelivered for idempotent retry.
+        rec.lastBroadcastStatus = err instanceof Error ? err.message : String(err);
+        await this._persist();
+        continue;
+      }
+
+      rec.lastBroadcastStatus = res.rawStatus ?? res.status;
+
+      if (res.accepted) {
+        accepted += 1;
+        if (rec.outboxId !== null) {
+          await this.runtime.store.markDelivered(rec.outboxId);
+        }
+        // SECURITY INVARIANT: Even if broadcaster claims 'completed' / 'MINED',
+        // transition only to 'unproven' until Bend SPV verifies a real BUMP!
+        const prev = rec.status;
+        rec.status = 'unproven';
+        await this._persist();
+        this._emit({
+          type: 'status-changed',
+          txidHex: rec.txidHex,
+          previousStatus: prev,
+          status: 'unproven',
+          detail: rec.lastBroadcastStatus,
+        });
+        if (res.merklePathBytes instanceof Uint8Array && res.merklePathBytes.length > 0) {
+          await this._tryPromoteWithBumpLocked(rec, res.merklePathBytes);
+        }
+      } else if (res.status === 'double-spent' || res.status === 'invalid' || res.status === 'rejected') {
+        if (rec.outboxId !== null) {
+          await this.runtime.store.markDelivered(rec.outboxId);
+        }
+        const prev = rec.status;
+        rec.status = 'failed';
+        rec.failureReason = res.status;
+        rec.competingTxs = Array.isArray(res.competingTxs) ? res.competingTxs.slice() : [];
+        await this._persist();
+        failed.push(rec.txidHex);
+        this._emit({
+          type: 'status-changed',
+          txidHex: rec.txidHex,
+          previousStatus: prev,
+          status: 'failed',
+          detail: res.detail ?? res.status,
+        });
+      } else {
+        // Unknown / transient rejection status: keep 'sending' for retry.
+        await this._persist();
+      }
+    }
+
+    return { attempted, accepted, failed };
+  }
+
+  broadcastPending() {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+      return this._broadcastPendingLocked();
+    });
+  }
+
+  handleReorg(reorgEvent) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+      if (!reorgEvent || typeof reorgEvent.commonAncestorHeight !== 'bigint') {
+        throw new WalletError('bad-argument', 'handleReorg requires a valid ReorgEvent');
+      }
+      const ancestorH = reorgEvent.commonAncestorHeight;
+      const downgraded = [];
+
+      for (const rec of this._actions.values()) {
+        if (rec.status === 'completed' && rec.blockHeight !== null && rec.blockHeight > ancestorH) {
+          const oldHeight = rec.blockHeight;
+          rec.status = 'unproven';
+          rec.blockHeight = null;
+          rec.blockHashHex = null;
+          rec.bumpBytes = null;
+          rec.atomicBeef = null;
+          rec.lastProofError = 'reorg-detached';
+          rec.reorgCount += 1;
+          downgraded.push(rec.txidHex);
+          this._emit({
+            type: 'reorg-downgraded',
+            txidHex: rec.txidHex,
+            previousStatus: 'completed',
+            status: 'unproven',
+            blockHeight: oldHeight,
+            detail: `detached by reorg at ancestor ${ancestorH}`,
+          });
+        }
+      }
+
+      if (downgraded.length > 0) {
+        await this._persist();
+      }
+      return downgraded;
+    });
+  }
+
+  async _drainPendingReorgs() {
+    const downgraded = [];
+    while (this._pendingReorgs.length > 0) {
+      const batch = await Promise.all(this._pendingReorgs.slice());
+      for (const ids of batch) {
+        if (Array.isArray(ids)) downgraded.push(...ids);
+      }
+    }
+    return downgraded;
+  }
+
+  async reconcileOnce({ syncHeaders = true, broadcast = true, pollProofs = true } = {}) {
+    let headersSynced = 0n;
+    const reorgsObserved = [];
+    const downgraded = [];
+
+    // Step 1 (outside lock so HeaderStore onReorg listener can run handleReorg without deadlock)
+    if (syncHeaders && this.peer.headerSync) {
+      this._reorgObservedDuringSync = [];
+      const syncRep = await this.headerStore.syncFrom(this.peer.headerSync);
+      headersSynced = syncRep.appendedCount;
+      reorgsObserved.push(...syncRep.reorgs);
+      downgraded.push(...(await this._drainPendingReorgs()));
+    }
+
+    // Step 2 (serialized inside lock): sync outbox, broadcast pending, poll statuses & verify BUMPs
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+      await this._syncFromWalletOutboxLocked();
+
+      let broadcastAttempted = 0;
+      let broadcastAccepted = 0;
+      const failed = [];
+      const promoted = [];
+      const proofsRejected = [];
+
+      if (broadcast && this.peer.broadcaster) {
+        const br = await this._broadcastPendingLocked();
+        broadcastAttempted = br.attempted;
+        broadcastAccepted = br.accepted;
+        failed.push(...br.failed);
+      }
+
+      if (pollProofs) {
+        for (const rec of this._actions.values()) {
+          if (rec.status !== 'unproven') continue;
+
+          // Optional broadcaster status poll (catches double-spends/invalids or piggybacked BUMP)
+          if (this.peer.broadcaster?.getStatus) {
+            try {
+              const st = await this.peer.broadcaster.getStatus(rec.txidHex);
+              if (st) {
+                rec.lastBroadcastStatus = st.rawStatus ?? st.status;
+                if (st.status === 'double-spent' || st.status === 'invalid' || st.status === 'rejected') {
+                  const prev = rec.status;
+                  rec.status = 'failed';
+                  rec.failureReason = st.status;
+                  rec.competingTxs = Array.isArray(st.competingTxs) ? st.competingTxs.slice() : [];
+                  await this._persist();
+                  failed.push(rec.txidHex);
+                  this._emit({
+                    type: 'status-changed',
+                    txidHex: rec.txidHex,
+                    previousStatus: prev,
+                    status: 'failed',
+                    detail: st.detail ?? st.status,
+                  });
+                  continue;
+                }
+                if (st.merklePathBytes instanceof Uint8Array && st.merklePathBytes.length > 0) {
+                  const pr = await this._tryPromoteWithBumpLocked(rec, st.merklePathBytes);
+                  if (pr.promoted) {
+                    promoted.push(rec.txidHex);
+                    continue;
+                  }
+                  proofsRejected.push({ txidHex: rec.txidHex, reason: pr.reason ?? 'invalid-receipt' });
+                  continue;
+                }
+              }
+            } catch {
+              // Transient status poll error: proceed to ProofSource if available.
+            }
+          }
+
+          // ProofSource BRC-74 BUMP fetch + Bend SPV verification
+          if (this.peer.proofSource?.getMerklePath) {
+            let mp = null;
+            try {
+              mp = await this.peer.proofSource.getMerklePath(rec.txidHex);
+            } catch {
+              continue;
+            }
+            if (mp && mp.bumpBytes instanceof Uint8Array && mp.bumpBytes.length > 0) {
+              const pr = await this._tryPromoteWithBumpLocked(rec, mp.bumpBytes);
+              if (pr.promoted) {
+                promoted.push(rec.txidHex);
+              } else {
+                proofsRejected.push({ txidHex: rec.txidHex, reason: pr.reason ?? 'invalid-receipt' });
+              }
+            }
+          }
+        }
+      }
+
+      return {
+        headersSynced,
+        reorgsObserved,
+        broadcastAttempted,
+        broadcastAccepted,
+        promoted,
+        proofsRejected,
+        downgraded,
+        failed,
+      };
+    });
+  }
+}

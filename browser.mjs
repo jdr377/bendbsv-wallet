@@ -1,10 +1,15 @@
 export { WalletRuntime, WalletError, CasConflictError } from './src/runtime/wallet_runtime.mjs';
-export { buildAtomicBeef } from './src/runtime/atomic_beef.mjs';
+export { buildAtomicBeef, buildMinedAtomicBeef } from './src/runtime/atomic_beef.mjs';
 export {
   VerifiedHeaderStore,
   HeaderChainError,
   MAINNET_GENESIS_CHECKPOINT,
 } from './src/runtime/header_store.mjs';
+export {
+  WalletReconciler,
+  MemoryReconcilerStore,
+  IndexedDbReconcilerStore,
+} from './src/runtime/wallet_reconciler.mjs';
 
 export { MemoryCasStore } from './src/adapters/store_memory_cas.mjs';
 export { IndexedDbCasStore } from './src/adapters/store_indexeddb_cas.mjs';

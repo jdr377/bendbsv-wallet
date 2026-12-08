@@ -312,6 +312,149 @@ export declare class IndexedDbHeaderStore extends MemoryHeaderStore {
   });
 }
 
+/* ============================================================================
+ * BRC-100 TxLifecycle Reconciler & Reorg-Safe Sync (Wave 4 — bsv-net-reconciler)
+ * ============================================================================ */
+
+export type ActionStatus =
+  | 'unsigned'
+  | 'nosend'
+  | 'nonfinal'
+  | 'sending'
+  | 'unproven'
+  | 'completed'
+  | 'failed';
+
+export interface TrackedAction {
+  txidHex: string;
+  reference: string | null;
+  status: ActionStatus;
+  outboxId: number | null;
+  signedTx: Uint8Array | null;
+  blockHeight: bigint | null;
+  blockHashHex: string | null;
+  bumpBytes: Uint8Array | null;
+  atomicBeef: Uint8Array | null;
+  competingTxs: string[];
+  failureReason: string | null;
+  lastBroadcastStatus: string | null;
+  lastProofError: string | null;
+  attempts: number;
+  reorgCount: number;
+}
+
+export interface ReconcilerEvent {
+  type: 'status-changed' | 'proof-rejected' | 'reorg-downgraded';
+  txidHex: string;
+  previousStatus: ActionStatus | null;
+  status: ActionStatus;
+  blockHeight?: bigint | null;
+  detail?: string;
+}
+
+export interface ReconcileReport {
+  headersSynced: bigint;
+  reorgsObserved: ReorgEvent[];
+  broadcastAttempted: number;
+  broadcastAccepted: number;
+  promoted: string[];
+  proofsRejected: Array<{ txidHex: string; reason: string }>;
+  downgraded: string[];
+  failed: string[];
+}
+
+export interface ReconcilerStore {
+  load(): Promise<Record<string, unknown> | null> | Record<string, unknown> | null;
+  save(snapshot: Record<string, unknown>): Promise<void> | void;
+}
+
+export declare class MemoryReconcilerStore implements ReconcilerStore {
+  load(): Record<string, unknown> | null;
+  save(snapshot: Record<string, unknown>): void;
+}
+
+export declare class FileReconcilerStore implements ReconcilerStore {
+  readonly filePath: string;
+  constructor(filePath: string);
+  load(): Record<string, unknown> | null;
+  save(snapshot: Record<string, unknown>): void;
+}
+
+export declare class IndexedDbReconcilerStore implements ReconcilerStore {
+  readonly dbName: string;
+  readonly key: string;
+  constructor(options?: { dbName?: string; key?: string; indexedDB?: IDBFactory });
+  load(): Promise<Record<string, unknown> | null>;
+  save(snapshot: Record<string, unknown>): Promise<void>;
+}
+
+export declare function buildMinedAtomicBeef(options: {
+  txid: Uint8Array;
+  rawTx: Uint8Array;
+  bumpBytes: Uint8Array;
+}): Uint8Array;
+
+export declare class WalletReconciler {
+  constructor(options: {
+    runtime: WalletRuntime;
+    headerStore: HeaderStore;
+    peer?: WalletNetworkPeer;
+    store?: ReconcilerStore;
+    spvFlags?: number;
+    scriptWork?: number;
+  });
+  onUpdate(listener: (event: ReconcilerEvent) => void): () => void;
+  close(): void;
+  getAction(txidHex: string): Promise<TrackedAction | null>;
+  getActionByReference(reference: string): Promise<TrackedAction | null>;
+  listActions(filter?: { status?: ActionStatus }): Promise<TrackedAction[]>;
+  getProofPackage(txidHex: string): Promise<{
+    txidHex: string;
+    blockHeight: bigint;
+    blockHashHex: string;
+    bumpBytes: Uint8Array;
+    atomicBeef: Uint8Array;
+  } | null>;
+  registerAction(input: {
+    txidHex: string;
+    reference?: string | null;
+    status: ActionStatus;
+    signedTx?: Uint8Array | null;
+    outboxId?: number | null;
+  }): Promise<TrackedAction>;
+  sendPayment(options: {
+    reference?: string;
+    recipientPub: Uint8Array;
+    amountSatoshis: bigint;
+    satPerKb?: number;
+    derivationPrefix?: string;
+    derivationSuffix?: string;
+    changeBasket?: string;
+    origin?: string;
+    noSend?: boolean;
+    autoBroadcast?: boolean;
+  }): Promise<{
+    txid: Uint8Array;
+    txidHex: string;
+    fee: bigint;
+    signedTx: Uint8Array;
+    derivationPrefix: string;
+    derivationSuffix: string;
+    senderIdentityKey: Uint8Array;
+    action: TrackedAction;
+  }>;
+  abortAction(reference: string, origin?: string): Promise<TrackedAction>;
+  syncFromWalletOutbox(): Promise<TrackedAction[]>;
+  broadcastPending(): Promise<{ attempted: number; accepted: number; failed: string[] }>;
+  verifyAndPromote(txidHex: string, bumpBytes: Uint8Array): Promise<{
+    promoted: boolean;
+    reason?: string;
+    action: TrackedAction;
+  }>;
+  handleReorg(event: ReorgEvent): Promise<string[]>;
+  reconcileOnce(options?: { syncHeaders?: boolean; broadcast?: boolean; pollProofs?: boolean }): Promise<ReconcileReport>;
+}
+
 export interface ApprovalRequest {
   origin: string;
   action: 'listOutputs' | 'createPayment' | 'abortAction' | 'internalize' | 'signMessage' | 'encryptMessage';
