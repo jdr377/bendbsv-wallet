@@ -169,6 +169,11 @@ function readReqBody(req) {
       }
       return;
     }
+    if (u.pathname === '/1sat/arcade/policy') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ policy: { miningFee: { satoshis: 100, bytes: 1000 }, maxtxsizepolicy: 10485760 } }));
+      return;
+    }
     if (u.pathname === `/1sat/arcade/tx/${SAMPLE_TXID_DISPLAY}`) {
       if (statusMode === '404') {
         res.writeHead(404);
@@ -274,6 +279,11 @@ function readReqBody(req) {
       (e) => e instanceof PeerHttpError && e.code === 'MALFORMED_JSON',
     );
 
+    // Policy query
+    const pol = await peer.broadcaster.getPolicy();
+    assert.equal(pol.satPerKb, 100);
+    assert.equal(pol.maxTxSize, 10485760);
+
     // Status poll & SSE status stream
     assert.equal((await peer.broadcaster.getStatus(SAMPLE_TXID_HEX)).status, 'unproven');
     statusMode = 'mined';
@@ -325,6 +335,11 @@ function readReqBody(req) {
   const srv = await startStubServer(async (req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
 
+    if (u.pathname === '/v1/policy') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ policy: { miningFee: { satoshis: 50, bytes: 1000 } } }));
+      return;
+    }
     if (u.pathname === '/v1/tx' && req.method === 'POST') {
       const body = await readReqBody(req);
       const parsed = JSON.parse(body.toString('utf-8'));
@@ -423,6 +438,9 @@ function readReqBody(req) {
       () => arcBhs.broadcaster.broadcast(SAMPLE_TX),
       (e) => e instanceof PeerHttpError && e.code === 'MALFORMED_JSON',
     );
+
+    const arcPol = await arcBhs.broadcaster.getPolicy();
+    assert.equal(arcPol.satPerKb, 50);
 
     const mp = await arcBhs.proofSource.getMerklePath(SAMPLE_TXID_HEX);
     assert.equal(toHex(mp.bumpBytes), toHex(SAMPLE_BUMP));

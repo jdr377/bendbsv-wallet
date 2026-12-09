@@ -1,10 +1,50 @@
 import * as consumer from '@bendbsv/core/consumer';
 import * as wallet from '@bendbsv/core/wallet';
 import { WalletError } from '../runtime/wallet_runtime.mjs';
+import { getAnyonePublicKey, hexToBytes } from '../runtime/derivation_registry.mjs';
 
 function mustOk(res, label) {
   if (!res || res.status !== 'ok') throw new WalletError(res?.status ?? 'runtime-failed', label);
   return res;
+}
+
+function bytesEq(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; ++i) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function resolveSigningKey(idPriv, identityPub, fundPriv, fundingPub, derivation, sourceLockingScript) {
+  if (!derivation) {
+    return { status: 'ok', priv: fundPriv, pub: fundingPub };
+  }
+  const { securityLevel, protocolName, keyId, counterparty = 'self' } = derivation;
+  if (![0, 1, 2].includes(securityLevel) || typeof protocolName !== 'string' || typeof keyId !== 'string') {
+    return { status: 'bad-argument' };
+  }
+  let cpPub;
+  if (counterparty === 'self') cpPub = identityPub;
+  else if (counterparty === 'anyone') cpPub = getAnyonePublicKey();
+  else if (counterparty instanceof Uint8Array && counterparty.length === 33) cpPub = counterparty;
+  else if (typeof counterparty === 'string' && counterparty.length === 66) cpPub = hexToBytes(counterparty);
+  else return { status: 'bad-argument' };
+
+  const invoice = `${securityLevel}-${protocolName.trim().toLowerCase()}-${keyId}`;
+  const dPriv = consumer.brc42DerivePrivate(idPriv, cpPub, invoice);
+  if (dPriv.status !== 'ok') return { status: dPriv.status };
+  const dPub = consumer.publicKeyFromPrivate(dPriv.privateKey);
+  if (dPub.status !== 'ok') return { status: dPub.status };
+
+  if (sourceLockingScript instanceof Uint8Array && sourceLockingScript.length > 0) {
+    const pkh = consumer.hash160(dPub.publicKey);
+    if (pkh.status !== 'ok') return { status: pkh.status };
+    const expected = consumer.p2pkhLockScript(pkh.digest);
+    if (expected.status !== 'ok') return { status: expected.status };
+    if (!bytesEq(expected.script, sourceLockingScript)) {
+      return { status: 'signer-key-mismatch' };
+    }
+  }
+  return { status: 'ok', priv: dPriv.privateKey, pub: dPub.publicKey };
 }
 
 /**
@@ -27,7 +67,9 @@ export function createLocalKeyProvider({ identityPriv, fundingPriv = identityPri
       }), 'brc43Derive').publicKey;
     },
 
-    signInput({ draftTx, inputIndex, sourceSatoshis, sourceLockingScript }) {
+    signInput({ draftTx, inputIndex, sourceSatoshis, sourceLockingScript, derivation = null }) {
+      const keyRes = resolveSigningKey(idPriv, identityPub, fundPriv, fundingPub, derivation, sourceLockingScript);
+      if (keyRes.status !== 'ok') return { status: keyRes.status };
       const dig = consumer.sighashDigest(draftTx, {
         inputIndex,
         sourceSatoshis,
@@ -35,9 +77,9 @@ export function createLocalKeyProvider({ identityPriv, fundingPriv = identityPri
         sighashScope: consumer.sighashFlags.all | consumer.sighashFlags.forkId,
       });
       if (dig.status !== 'ok') return { status: dig.status };
-      const sig = consumer.ecdsaSign(dig.digest, fundPriv, { lowS: true });
+      const sig = consumer.ecdsaSign(dig.digest, keyRes.priv, { lowS: true });
       if (sig.status !== 'ok') return { status: sig.status };
-      const ulk = consumer.p2pkhUnlockScript(sig.signature, 0x41, fundingPub);
+      const ulk = consumer.p2pkhUnlockScript(sig.signature, 0x41, keyRes.pub);
       if (ulk.status !== 'ok') return { status: ulk.status };
       return { status: 'ok', unlockingScript: ulk.script };
     },
@@ -61,6 +103,16 @@ export function createLocalKeyProvider({ identityPriv, fundingPriv = identityPri
     decryptMessage(envelope) {
       const d = mustOk(wallet.brc78Decrypt(envelope, idPriv), 'brc78Decrypt');
       return { senderPub: d.senderPub, plaintext: d.plaintext };
+    },
+
+    internalizeAction({ state, atomicBeef, outputs, spv }) {
+      return wallet.internalizeAction({
+        state,
+        atomicBeef,
+        walletPriv: idPriv,
+        outputs,
+        spv,
+      });
     },
 
     internalizeWithPrivateKey(fn) {

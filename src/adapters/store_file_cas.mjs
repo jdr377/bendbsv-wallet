@@ -6,12 +6,14 @@ import { CasConflictError } from '../runtime/wallet_runtime.mjs';
 const toHex = (b) => Buffer.from(b).toString('hex');
 const fromHex = (h) => Uint8Array.from(Buffer.from(h, 'hex'));
 
+let _tmpSeq = 0;
+
 /**
  * Crash-safe atomic temp-file + fsync + rename CAS store for Node / Linux desktop wallets.
  * Zero external database dependencies.
  */
 export class FileCasStore {
-  constructor(filePath, initialState = wallet.emptyWalletState()) {
+  constructor(filePath, initialState = wallet.emptyWalletState(), initialMetadata = null) {
     this.filePath = path.resolve(filePath);
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
     if (!fs.existsSync(this.filePath)) {
@@ -24,6 +26,7 @@ export class FileCasStore {
         nextOutboxId: 1,
         stateWst1Hex: toHex(initBytes),
         outbox: [],
+        metadata: initialMetadata ? structuredClone(initialMetadata) : null,
       });
     }
   }
@@ -33,7 +36,7 @@ export class FileCasStore {
   }
 
   _atomicWrite(record) {
-    const tmp = `${this.filePath}.tmp.${process.pid}.${Date.now()}`;
+    const tmp = `${this.filePath}.tmp.${process.pid}.${Date.now()}.${++_tmpSeq}`;
     const fd = fs.openSync(tmp, 'w', 0o600);
     try {
       fs.writeSync(fd, JSON.stringify(record, null, 2) + '\n', 0, 'utf-8');
@@ -41,7 +44,23 @@ export class FileCasStore {
     } finally {
       fs.closeSync(fd);
     }
-    fs.renameSync(tmp, this.filePath);
+    let lastErr = null;
+    for (let attempt = 0; attempt < 8; ++attempt) {
+      try {
+        fs.renameSync(tmp, this.filePath);
+        return;
+      } catch (err) {
+        if (err && (err.code === 'EPERM' || err.code === 'EACCES' || err.code === 'EBUSY') && attempt < 7) {
+          lastErr = err;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 * (attempt + 1));
+          continue;
+        }
+        try { fs.unlinkSync(tmp); } catch {}
+        throw err;
+      }
+    }
+    try { fs.unlinkSync(tmp); } catch {}
+    throw lastErr;
   }
 
   load() {
@@ -57,10 +76,11 @@ export class FileCasStore {
         signedTx: e.signedTxHex ? fromHex(e.signedTxHex) : null,
         delivered: Boolean(e.delivered),
       })),
+      metadata: doc.metadata != null ? structuredClone(doc.metadata) : null,
     };
   }
 
-  commitCas(expectedVersion, nextStateBytes, newOutboxEntries = []) {
+  commitCas(expectedVersion, nextStateBytes, newOutboxEntries = [], nextMetadata = undefined) {
     const doc = this._readDisk();
     if (doc.version !== expectedVersion) {
       throw new CasConflictError(expectedVersion, doc.version);
@@ -82,6 +102,9 @@ export class FileCasStore {
       nextOutboxId: nextId,
       stateWst1Hex: toHex(nextStateBytes),
       outbox,
+      metadata: nextMetadata !== undefined
+        ? (nextMetadata ? structuredClone(nextMetadata) : null)
+        : (doc.metadata != null ? structuredClone(doc.metadata) : null),
     };
     this._atomicWrite(nextDoc);
     return nextDoc.version;

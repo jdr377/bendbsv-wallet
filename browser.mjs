@@ -1,5 +1,35 @@
 export { WalletRuntime, WalletError, CasConflictError } from './src/runtime/wallet_runtime.mjs';
-export { buildAtomicBeef, buildMinedAtomicBeef } from './src/runtime/atomic_beef.mjs';
+export {
+  buildAtomicBeef,
+  buildMinedBeef,
+  buildMinedAtomicBeef,
+  readFirstBumpHeightFromBeef,
+} from './src/runtime/atomic_beef.mjs';
+export {
+  NETWORK_VERSION_BYTES,
+  base58Encode,
+  base58Decode,
+  base58CheckEncode,
+  base58CheckDecode,
+  pubKeyToP2pkhAddress,
+  p2pkhAddressToLockingScript,
+  lockingScriptToP2pkhAddress,
+  lockingScriptHashHex,
+} from './src/runtime/address.mjs';
+export {
+  KEY_SCHEMES,
+  deriveRootKeyFromMnemonic,
+  generateMnemonicWallet,
+} from './src/runtime/root_keys.mjs';
+export {
+  BRC29_PROTOCOL,
+  BRC29_SECURITY_LEVEL,
+  BRC155_RECEIVE_PREFIX,
+  BRC155_CHANGE_PREFIX,
+  BACKUP_SCHEMA,
+  getAnyonePublicKey,
+  outpointKey,
+} from './src/runtime/derivation_registry.mjs';
 export {
   VerifiedHeaderStore,
   HeaderChainError,
@@ -22,6 +52,7 @@ export { createCompanionSignerDevice, createDelegatedKeyProvider } from './src/a
 
 export { MemoryChainProvider } from './src/adapters/chain_memory.mjs';
 export { ArcHttpChainProvider } from './src/adapters/chain_arc_http.mjs';
+export { createPeerChainProvider } from './src/adapters/chain_peer.mjs';
 
 export { PeerHttpError, normalizeVendorStatus, connectSseStream, reverseHex } from './src/adapters/net_http.mjs';
 export { create1SatStackPeer } from './src/adapters/peer_1sat_stack.mjs';

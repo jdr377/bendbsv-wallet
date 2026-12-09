@@ -100,6 +100,9 @@ export function create1SatStackPeer({
   callbackUrl = null,
   broadcastPath = '/arcade/tx',
   httpTxidOrder = 'display',
+  // Scoped to deployed 1sat-stack build 89b2526-collections where /1sat/sse/* has a
+  // Fiber context-leak SIGSEGV; leave disabled by default and use polling fallback.
+  enablePubsubSse = false,
   fetchImpl = globalThis.fetch,
   sseOptions = {},
   onSseError = () => {},
@@ -273,6 +276,25 @@ export function create1SatStackPeer({
         competingTxs: parsed.competingTxs,
         rawStatus: parsed.rawStatus,
         detail: parsed.detail,
+      };
+    },
+
+    async getPolicy() {
+      const url = `${root}/arcade/policy`;
+      const json = await fetchJson(url);
+      const policy = json?.policy ?? json ?? {};
+      const feeObj = policy?.miningFee ?? {};
+      const feeSats = Number(feeObj.satoshis ?? 100);
+      const feeBytes = Number(feeObj.bytes ?? 1000);
+      const satPerKb = feeBytes > 0 && Number.isFinite(feeSats) && feeSats > 0
+        ? Math.ceil((feeSats * 1000) / feeBytes)
+        : 100;
+      const minOutRaw = policy.minOutputSatoshis ?? policy.dustLimit ?? null;
+      return {
+        satPerKb,
+        minOutputSatoshis: minOutRaw != null ? BigInt(minOutRaw) : null,
+        maxTxSize: policy.maxtxsizepolicy != null ? Number(policy.maxtxsizepolicy) : null,
+        rawPolicy: policy,
       };
     },
 

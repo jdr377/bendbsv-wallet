@@ -1,6 +1,7 @@
 node_modules/
 vendor/
 .scratch/
+.agent-wallet/
 native-c/wallet_shell
 native-c/build/
 *.o

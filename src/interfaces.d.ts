@@ -14,6 +14,7 @@ export interface StoreSnapshot {
   version: number;
   stateBytes: Uint8Array;
   outbox: OutboxEntry[];
+  metadata?: Record<string, unknown> | null;
 }
 
 export interface WalletStore {
@@ -22,8 +23,16 @@ export interface WalletStore {
     expectedVersion: number,
     nextStateBytes: Uint8Array,
     newOutboxEntries?: Omit<OutboxEntry, 'id' | 'delivered'>[],
+    nextMetadata?: Record<string, unknown> | null,
   ): Promise<number> | number;
   markDelivered(outboxId: number): Promise<void> | void;
+}
+
+export interface InputDerivation {
+  securityLevel: 0 | 1 | 2;
+  protocolName: string;
+  keyId: string;
+  counterparty?: 'self' | 'anyone' | Uint8Array;
 }
 
 export interface SignInputRequest {
@@ -33,6 +42,8 @@ export interface SignInputRequest {
   sourceLockingScript: Uint8Array;
   expectedRecipientScript?: Uint8Array;
   expectedRecipientSatoshis?: bigint;
+  derivation?: InputDerivation | null;
+  totalInputSatoshis?: bigint | null;
 }
 
 export interface KeyProvider {
@@ -52,8 +63,16 @@ export interface KeyProvider {
   encryptMessage(options: { recipientPub: Uint8Array; keyId: Uint8Array; iv: Uint8Array; plaintext: Uint8Array | string }): Uint8Array;
   decryptMessage(envelope: Uint8Array): { senderPub: Uint8Array; plaintext: Uint8Array };
   /**
-   * Optional local-custody private key for BRC-29 internalizeAction.
-   * Delegated / companion signers may omit this or delegate internalization.
+   * Custody-contained BRC-29 / BRC-155 internalization (keeps private keys inside local or companion custody).
+   */
+  internalizeAction?(request: {
+    state: Uint8Array;
+    atomicBeef: Uint8Array;
+    outputs: Array<Record<string, unknown>>;
+    spv: SpvOptions;
+  }): unknown;
+  /**
+   * Legacy local-custody private key callback for BRC-29 internalizeAction.
    */
   internalizeWithPrivateKey?(
     fn: (walletPriv: Uint8Array) => unknown,
@@ -61,9 +80,13 @@ export interface KeyProvider {
 }
 
 export interface ChainProvider {
-  getSpvOptions(mode: 'beef' | 'atomic'): Promise<SpvOptions> | SpvOptions;
+  getSpvOptions(
+    mode: 'beef' | 'atomic',
+    context?: { blockHeight?: bigint | null; beefBytes?: Uint8Array | null } | null,
+  ): Promise<SpvOptions> | SpvOptions;
   getInputBeef(txidHex: string): Promise<Uint8Array | null> | Uint8Array | null;
   broadcast(txidHex: string, signedTx: Uint8Array): Promise<{ accepted: boolean; txidHex: string }> | { accepted: boolean; txidHex: string };
+  rememberAtomicBeef?(txidHex: string, atomicBeef: Uint8Array): void;
 }
 
 /* ============================================================================
@@ -129,9 +152,17 @@ export interface TxStatusResult {
   detail?: string;
 }
 
+export interface BroadcasterPolicy {
+  satPerKb: number;
+  minOutputSatoshis?: bigint | null;
+  maxTxSize?: number | null;
+  rawPolicy?: Record<string, unknown> | null;
+}
+
 export interface Broadcaster {
   broadcast(signedTx: Uint8Array, options?: BroadcastOptions): Promise<BroadcastResult> | BroadcastResult;
   getStatus(txidHex: string): Promise<TxStatusResult> | TxStatusResult;
+  getPolicy?(): Promise<BroadcasterPolicy | null> | BroadcasterPolicy | null;
   subscribeStatuses?(onStatus: (update: TxStatusResult) => void): Promise<() => void> | (() => void);
 }
 
@@ -344,10 +375,11 @@ export interface TrackedAction {
 }
 
 export interface ReconcilerEvent {
-  type: 'status-changed' | 'proof-rejected' | 'reorg-downgraded';
+  type: 'status-changed' | 'broadcast-status' | 'proof-rejected' | 'reorg-downgraded' | 'inbound-confirmed';
   txidHex: string;
   previousStatus: ActionStatus | null;
   status: ActionStatus;
+  broadcastStatus?: string;
   blockHeight?: bigint | null;
   detail?: string;
 }
@@ -388,11 +420,71 @@ export declare class IndexedDbReconcilerStore implements ReconcilerStore {
   save(snapshot: Record<string, unknown>): Promise<void>;
 }
 
+export declare function buildMinedBeef(options: {
+  rawTx: Uint8Array;
+  bumpBytes: Uint8Array;
+}): Uint8Array;
+
 export declare function buildMinedAtomicBeef(options: {
   txid: Uint8Array;
   rawTx: Uint8Array;
   bumpBytes: Uint8Array;
 }): Uint8Array;
+
+export declare function readFirstBumpHeightFromBeef(bytes: Uint8Array): bigint | null;
+
+export type RootKeyScheme = 'brc75-v1' | 'brc157-v1';
+
+export declare const KEY_SCHEMES: Readonly<{
+  BRC75_V1: 'brc75-v1';
+  BRC157_V1: 'brc157-v1';
+}>;
+
+export declare function deriveRootKeyFromMnemonic(options: {
+  mnemonic: string;
+  keyScheme?: RootKeyScheme;
+  passphrase?: string;
+  profileIndex?: number;
+}): {
+  keyScheme: RootKeyScheme;
+  profileIndex: number;
+  identityPriv: Uint8Array;
+  identityPub: Uint8Array;
+  identityPubHex: string;
+};
+
+export declare function generateMnemonicWallet(options?: {
+  keyScheme?: RootKeyScheme;
+  entropy?: EntropyProvider | null;
+  entropyLength?: 16 | 20 | 24 | 28 | 32 | null;
+  passphrase?: string;
+  profileIndex?: number;
+}): {
+  keyScheme: RootKeyScheme;
+  profileIndex: number;
+  mnemonic: string;
+  entropyLength: number;
+  identityPriv: Uint8Array;
+  identityPub: Uint8Array;
+  identityPubHex: string;
+};
+
+export declare function pubKeyToP2pkhAddress(pubKeyBytes: Uint8Array, network?: 'mainnet' | 'testnet'): string;
+export declare function p2pkhAddressToLockingScript(
+  address: string,
+  options?: { network?: 'mainnet' | 'testnet' | null },
+): { address: string; network: 'mainnet' | 'testnet'; pubKeyHash: Uint8Array; lockingScript: Uint8Array };
+export declare function lockingScriptToP2pkhAddress(lockingScript: Uint8Array, network?: 'mainnet' | 'testnet'): string | null;
+export declare function lockingScriptHashHex(lockingScript: Uint8Array): string;
+
+export declare function createPeerChainProvider(options: {
+  headerStore: HeaderStore;
+  peer?: WalletNetworkPeer;
+  reconciler?: WalletReconciler | null;
+  spvFlags?: number;
+  scriptWork?: number;
+  minimumFee?: bigint;
+}): ChainProvider;
 
 export declare class WalletReconciler {
   constructor(options: {
@@ -442,6 +534,41 @@ export declare class WalletReconciler {
     derivationSuffix: string;
     senderIdentityKey: Uint8Array;
     action: TrackedAction;
+  }>;
+  sendToAddress(options: {
+    address: string;
+    amountSatoshis: bigint;
+    satPerKb?: number | null;
+    minOutputSatoshis?: bigint | null;
+    changeBasket?: string;
+    reference?: string;
+    origin?: string;
+    noSend?: boolean;
+    autoBroadcast?: boolean;
+    outpoint?: { txidHex: string; vout: number } | null;
+  }): Promise<{
+    txid: Uint8Array;
+    txidHex: string;
+    fee: bigint;
+    change: bigint;
+    changeOutputIndex: number | null;
+    changeAddress: string | null;
+    changeDerivationIndex: number | null;
+    signedTx: Uint8Array;
+    recipientAddress: string;
+    action: TrackedAction;
+  }>;
+  syncInboundOnce(options?: { origin?: string }): Promise<{
+    discovered: Array<{
+      txidHex: string;
+      vout: number;
+      satoshis: bigint;
+      address: string;
+      index: number;
+      blockHeight: bigint;
+    }>;
+    skippedSpent: number;
+    errors: Array<{ address: string; index: number; error: string }>;
   }>;
   abortAction(reference: string, origin?: string): Promise<TrackedAction>;
   syncFromWalletOutbox(): Promise<TrackedAction[]>;
@@ -520,7 +647,7 @@ export declare function createCompositePeer(options: {
 
 export interface ApprovalRequest {
   origin: string;
-  action: 'listOutputs' | 'createPayment' | 'abortAction' | 'internalize' | 'signMessage' | 'encryptMessage';
+  action: 'listOutputs' | 'createPayment' | 'createReceiveAddress' | 'abortAction' | 'internalize' | 'signMessage' | 'encryptMessage';
   basket?: string | null;
   satoshis?: bigint;
 }
@@ -552,26 +679,86 @@ export declare class WalletRuntime {
     approval?: ApprovalPolicy;
     entropy?: EntropyProvider;
     defaultOrigin?: string;
+    network?: 'mainnet' | 'testnet';
+    keyScheme?: RootKeyScheme;
+    profileIndex?: number;
+    defaultSatPerKb?: number;
+    minOutputSatoshis?: bigint;
   });
   getIdentityKey(): Uint8Array;
   getFundingKey(): Uint8Array;
   getCapabilities(): Promise<Record<string, unknown>>;
   getHeight(): Promise<bigint>;
   getHeaderForHeight(height: bigint): Promise<Uint8Array | null>;
+  getFeePolicy(options?: { peer?: WalletNetworkPeer | null }): Promise<{
+    satPerKb: number;
+    minOutputSatoshis: bigint;
+    source: 'peer-policy' | 'runtime-default';
+    rawPolicy: Record<string, unknown> | null;
+  }>;
+  createReceiveAddress(options?: {
+    label?: string | null;
+    amount?: number | null;
+    expiresAt?: number | null;
+    origin?: string;
+  }): Promise<{
+    index: number;
+    address: string;
+    pubKey: Uint8Array;
+    lockingScript: Uint8Array;
+    keyId: string;
+    derivationPrefix: string;
+    derivationSuffix: string;
+    senderIdentityKey: Uint8Array;
+  }>;
+  listReceiveAddresses(): Promise<Array<Record<string, unknown>>>;
+  getDerivationRegistry(): Promise<Record<string, unknown>>;
+  sendToAddress(options: {
+    address: string;
+    amountSatoshis: bigint;
+    satPerKb?: number | null;
+    minOutputSatoshis?: bigint | null;
+    changeBasket?: string;
+    reference?: string;
+    origin?: string;
+    autoBroadcast?: boolean;
+    peer?: WalletNetworkPeer | null;
+    chainIndexer?: ChainIndexer | null;
+    outpoint?: { txidHex: string; vout: number } | null;
+  }): Promise<{
+    txid: Uint8Array;
+    txidHex: string;
+    fee: bigint;
+    change: bigint;
+    changeOutputIndex: number | null;
+    changeAddress: string | null;
+    changeDerivationIndex: number | null;
+    signedTx: Uint8Array;
+    recipientAddress: string;
+    events: AdapterEvent[];
+  }>;
   sendBrc29Payment(options: {
     reference?: string;
     recipientPub: Uint8Array;
     amountSatoshis: bigint;
     satPerKb?: number;
+    minOutputSatoshis?: bigint | null;
     derivationPrefix?: string;
     derivationSuffix?: string;
     changeBasket?: string;
     origin?: string;
     autoBroadcast?: boolean;
+    peer?: WalletNetworkPeer | null;
+    chainIndexer?: ChainIndexer | null;
+    outpoint?: { txidHex: string; vout: number } | null;
   }): Promise<{
     txid: Uint8Array;
     txidHex: string;
     fee: bigint;
+    change: bigint;
+    changeOutputIndex: number | null;
+    changeAddress: string | null;
+    changeDerivationIndex: number | null;
     signedTx: Uint8Array;
     derivationPrefix: string;
     derivationSuffix: string;
@@ -584,6 +771,7 @@ export declare class WalletRuntime {
     derivationPrefix: string;
     derivationSuffix: string;
     senderIdentityKey: Uint8Array;
+    outputIndex?: number;
     basketInsertions?: Array<{
       outputIndex: number;
       basket: string;
@@ -592,6 +780,46 @@ export declare class WalletRuntime {
     }>;
     origin?: string;
   }): Promise<{ txid: Uint8Array; txidHex: string; events: AdapterEvent[] }>;
+  internalizeDeposit(options: {
+    atomicBeef: Uint8Array;
+    outputIndex?: number;
+    role?: 'receive' | 'change';
+    index?: number | null;
+    derivationPrefix?: string | null;
+    derivationSuffix?: string | null;
+    senderIdentityKey?: Uint8Array | null;
+    spvOptions?: SpvOptions | null;
+    origin?: string;
+  }): Promise<{ txid: Uint8Array; txidHex: string; vout: number; satoshis: bigint; events: AdapterEvent[] }>;
+  exportBackup(): Promise<Record<string, unknown>>;
+  restoreBackup(bundle: Record<string, unknown>, options?: { force?: boolean }): Promise<Record<string, unknown>>;
+  recoverFromChain(options: {
+    chainIndexer: ChainIndexer;
+    proofSource: ProofSource;
+    headerStore?: HeaderStore | null;
+    backup?: Record<string, unknown> | null;
+    highestReceiveIndex?: number | null;
+    highestChangeIndex?: number | null;
+    gapLimit?: number;
+    force?: boolean;
+    spvFlags?: number;
+    scriptWork?: number;
+    origin?: string;
+  }): Promise<{
+    recoveredOutputs: Array<{
+      txidHex: string;
+      vout: number;
+      satoshis: bigint;
+      role: string;
+      index: number | null;
+      address: string;
+    }>;
+    skippedSpent: number;
+    scannedReceive: number;
+    scannedChange: number;
+    scannedBrc29: number;
+    balanceSatoshis: bigint;
+  }>;
   abortPendingAction(reference: string, origin?: string): Promise<WalletState>;
   listOutputs(options?: {
     basket?: string | null;

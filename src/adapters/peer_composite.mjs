@@ -141,6 +141,21 @@ export function createCompositePeer({
             }
           };
         },
+
+        async getPolicy() {
+          let lastErr = null;
+          for (const b of broadcasters) {
+            if (typeof b.getPolicy !== 'function') continue;
+            try {
+              const p = await b.getPolicy();
+              if (p && typeof p.satPerKb === 'number') return p;
+            } catch (err) {
+              lastErr = err;
+            }
+          }
+          if (lastErr) throw lastErr;
+          return null;
+        },
       }
     : undefined;
 

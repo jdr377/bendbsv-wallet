@@ -414,7 +414,11 @@ export class WalletReconciler {
 
   async sendPayment(options) {
     const { noSend = false, autoBroadcast = true, ...sendOpts } = options;
-    const sent = await this.runtime.sendBrc29Payment({ ...sendOpts, autoBroadcast: false });
+    const sent = await this.runtime.sendBrc29Payment({
+      ...sendOpts,
+      peer: sendOpts.peer ?? this.peer,
+      autoBroadcast: false,
+    });
 
     const snap = await this.runtime.store.load();
     const outboxMatch = snap.outbox.find((e) => e.txidHex.toLowerCase() === sent.txidHex.toLowerCase());
@@ -434,6 +438,139 @@ export class WalletReconciler {
       return { ...sent, action: updated ?? action };
     }
     return { ...sent, action };
+  }
+
+  async sendToAddress(options) {
+    const { noSend = false, autoBroadcast = true, ...sendOpts } = options;
+    const sent = await this.runtime.sendToAddress({
+      ...sendOpts,
+      peer: sendOpts.peer ?? this.peer,
+      autoBroadcast: false,
+    });
+
+    const snap = await this.runtime.store.load();
+    const outboxMatch = snap.outbox.find((e) => e.txidHex.toLowerCase() === sent.txidHex.toLowerCase());
+    const initialStatus = noSend ? 'nosend' : 'sending';
+
+    const action = await this.registerAction({
+      txidHex: sent.txidHex,
+      reference: sendOpts.reference ?? null,
+      status: initialStatus,
+      signedTx: sent.signedTx,
+      outboxId: outboxMatch?.id ?? null,
+    });
+
+    if (!noSend && autoBroadcast && this.peer.broadcaster) {
+      await this.broadcastPending();
+      const updated = await this.getAction(sent.txidHex);
+      return { ...sent, action: updated ?? action };
+    }
+    return { ...sent, action };
+  }
+
+  /**
+   * Scan active BRC-155 receive addresses via peer.chainIndexer, verify confirmed deposits
+   * via peer.proofSource + HeaderStore + Bend SPV, and internalize idempotently.
+   */
+  async syncInboundOnce({ origin = undefined } = {}) {
+    if (!this.peer.chainIndexer || !this.peer.proofSource) {
+      return { discovered: [], skippedSpent: 0, errors: [] };
+    }
+    const entries = await this.runtime.listReceiveAddresses();
+    const active = entries.filter((e) => e.status === 'active');
+    const discovered = [];
+    const errors = [];
+    let skippedSpent = 0;
+
+    const snap = await this.runtime.store.load();
+    const st = wallet.decodeWalletState(snap.stateBytes);
+    const trackedSet = new Set(st.outputs.map((o) => `${bytesToHex(o.txid)}.${o.vout}`));
+
+    for (const entry of active) {
+      try {
+        const utxos = await this.peer.chainIndexer.getUtxosByScriptHash(entry.address);
+        if (!Array.isArray(utxos) || utxos.length === 0) continue;
+
+        let spentSet = new Set();
+        if (typeof this.peer.chainIndexer.getSpends === 'function') {
+          const spends = await this.peer.chainIndexer.getSpends(
+            utxos.map((u) => ({ txidHex: u.txidHex, vout: u.vout })),
+          );
+          spentSet = new Set(
+            spends.filter((s) => s && s.spent).map((s) => `${String(s.txidHex).toLowerCase()}.${s.vout}`),
+          );
+        }
+
+        for (const u of utxos) {
+          const opKey = `${String(u.txidHex).toLowerCase()}.${u.vout}`;
+          if (spentSet.has(opKey)) {
+            skippedSpent += 1;
+            continue;
+          }
+          if (trackedSet.has(opKey) || entry.seen?.includes(opKey)) continue;
+
+          const [rawTx, mp] = await Promise.all([
+            this.peer.proofSource.getRawTx(u.txidHex),
+            this.peer.proofSource.getMerklePath(u.txidHex),
+          ]);
+          if (!(rawTx instanceof Uint8Array) || rawTx.length === 0) continue;
+          if (!mp || !(mp.bumpBytes instanceof Uint8Array) || mp.bumpBytes.length === 0) continue;
+
+          const hashed = consumer.hash256(rawTx);
+          if (hashed.status !== 'ok' || bytesToHex(hashed.digest) !== String(u.txidHex).toLowerCase()) continue;
+
+          const blockHeight = readBumpBlockHeight(mp.bumpBytes);
+          if (blockHeight === null) continue;
+          const spvAnchor = await this.headerStore.getSpvAnchorForHeight(blockHeight);
+          if (!spvAnchor) continue;
+
+          const atomicBeef = buildMinedAtomicBeef({
+            txid: hexToBytes(u.txidHex),
+            rawTx,
+            bumpBytes: mp.bumpBytes,
+          });
+          const res = await this.runtime.internalizeDeposit({
+            atomicBeef,
+            outputIndex: u.vout,
+            role: 'receive',
+            index: entry.index,
+            spvOptions: {
+              mode: 'atomic',
+              baseHeight: spvAnchor.baseHeight,
+              anchor: spvAnchor.anchor,
+              headers: spvAnchor.headers,
+              flags: this.spvFlags,
+              scriptWork: this.scriptWork,
+              minimumFee: 0n,
+              finality: null,
+            },
+            ...(origin ? { origin } : {}),
+          });
+          trackedSet.add(opKey);
+          const item = {
+            txidHex: res.txidHex,
+            vout: u.vout,
+            satoshis: res.satoshis,
+            address: entry.address,
+            index: entry.index,
+            blockHeight,
+          };
+          discovered.push(item);
+          this._emit({
+            type: 'inbound-confirmed',
+            txidHex: res.txidHex,
+            previousStatus: null,
+            status: 'completed',
+            blockHeight,
+            detail: `internalized ${res.satoshis} sats to ${entry.address} (index ${entry.index})`,
+          });
+        }
+      } catch (err) {
+        errors.push({ address: entry.address, index: entry.index, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    return { discovered, skippedSpent, errors };
   }
 
   abortAction(reference, origin) {
@@ -658,7 +795,18 @@ export class WalletReconciler {
         continue;
       }
 
+      const prevBroadcastStatus = rec.lastBroadcastStatus;
       rec.lastBroadcastStatus = res.rawStatus ?? res.status;
+      if (rec.lastBroadcastStatus && rec.lastBroadcastStatus !== prevBroadcastStatus) {
+        this._emit({
+          type: 'broadcast-status',
+          txidHex: rec.txidHex,
+          previousStatus: rec.status,
+          status: rec.status,
+          broadcastStatus: rec.lastBroadcastStatus,
+          detail: res.detail ?? rec.lastBroadcastStatus,
+        });
+      }
 
       if (res.accepted) {
         accepted += 1;
@@ -823,7 +971,19 @@ export class WalletReconciler {
             try {
               const st = await this.peer.broadcaster.getStatus(rec.txidHex);
               if (st) {
+                const prevBroadcastStatus = rec.lastBroadcastStatus;
                 rec.lastBroadcastStatus = st.rawStatus ?? st.status;
+                if (rec.lastBroadcastStatus && rec.lastBroadcastStatus !== prevBroadcastStatus) {
+                  await this._persist();
+                  this._emit({
+                    type: 'broadcast-status',
+                    txidHex: rec.txidHex,
+                    previousStatus: rec.status,
+                    status: rec.status,
+                    broadcastStatus: rec.lastBroadcastStatus,
+                    detail: st.detail ?? rec.lastBroadcastStatus,
+                  });
+                }
                 if (st.merklePathBytes instanceof Uint8Array && st.merklePathBytes.length > 0) {
                   const pr = await this._tryPromoteWithBumpLocked(rec, st.merklePathBytes);
                   if (pr.promoted) {

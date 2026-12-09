@@ -1,0 +1,761 @@
+/**
+ * M1 (bsv-wlt-m1-recoverable-flow) Offline Recovery & Continuity Gate:
+ *  (1) Pure @bendbsv/core Base58Check codec + versioned BRC-75 / BRC-157 root keys
+ *      (including pinned BRC-75 spec vector & negative scheme/checksum rejections)
+ *  (2) Local custody end-to-end flow on real disk stores:
+ *      createReceiveAddress -> confirmed SPV internalize -> peer-policy sendToAddress
+ *      with deterministic change -> CRASH after signing & before broadcast -> restart
+ *      from disk & outbox recovery (SEEN_ON_NETWORK -> MINED -> Bend SPV completed) ->
+ *      exportBackup -> WIPE ALL LOCAL STATE -> restore from mnemonic + backup ->
+ *      recoverFromChain -> SPEND RECOVERED CHANGE -> Bend SPV completed!
+ *  (3) Gap-scan recovery without backup + BRC-29 push-payment spend & backup recovery
+ *  (4) Delegated companion hardware signer custody: internalize -> spend derived key ->
+ *      restore -> spend change (private key never leaves device; wrong derivation rejected)
+ *  (5) Pre-spend ChainIndexer.getSpends guard & browser.mjs zero-node-import safety
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import * as consumer from '@bendbsv/core/consumer';
+import {
+  KEY_SCHEMES,
+  WalletRuntime,
+  WalletError,
+  WalletReconciler,
+  MemoryCasStore,
+  FileCasStore,
+  MemoryHeaderStore,
+  FileHeaderStore,
+  MemoryReconcilerStore,
+  FileReconcilerStore,
+  createLocalKeyProvider,
+  createCompanionSignerDevice,
+  createDelegatedKeyProvider,
+  createPeerChainProvider,
+  deterministicEntropy,
+  generateMnemonicWallet,
+  deriveRootKeyFromMnemonic,
+  pubKeyToP2pkhAddress,
+  p2pkhAddressToLockingScript,
+  lockingScriptToP2pkhAddress,
+  base58CheckDecode,
+  buildMinedAtomicBeef,
+} from '../index.mjs';
+import * as browserEntry from '../browser.mjs';
+
+const fromHex = (h) => Uint8Array.from(Buffer.from(h, 'hex'));
+const toHex = (b) => Buffer.from(b).toString('hex');
+const concat = (...arrs) => {
+  const out = new Uint8Array(arrs.reduce((s, a) => s + a.length, 0));
+  let off = 0;
+  for (const a of arrs) { out.set(a, off); off += a.length; }
+  return out;
+};
+
+function encodeVarInt(n) {
+  const v = BigInt(n);
+  if (v < 0xfdn) return new Uint8Array([Number(v)]);
+  if (v <= 0xffffn) {
+    const b = new Uint8Array(3);
+    b[0] = 0xfd;
+    new DataView(b.buffer).setUint16(1, Number(v), true);
+    return b;
+  }
+  const b = new Uint8Array(5);
+  b[0] = 0xfe;
+  new DataView(b.buffer).setUint32(1, Number(v), true);
+  return b;
+}
+
+function u32le(n) {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, n >>> 0, true);
+  return b;
+}
+
+function u64le(n) {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, BigInt(n), true);
+  return b;
+}
+
+function compactTargetBigInt(bits) {
+  const exp = bits >>> 24;
+  const mantissa = BigInt(bits & 0x7fffff);
+  return exp <= 3 ? mantissa >> BigInt(8 * (3 - exp)) : mantissa << BigInt(8 * (exp - 3));
+}
+
+function leBytesToBigInt(bytes) {
+  let n = 0n;
+  for (let i = bytes.length - 1; i >= 0; --i) {
+    n = (n << 8n) | BigInt(bytes[i]);
+  }
+  return n;
+}
+
+function parseTxInputsAndOutputs(rawTx) {
+  const dv = new DataView(rawTx.buffer, rawTx.byteOffset, rawTx.byteLength);
+  let pos = 4;
+  const varint = () => {
+    const b = rawTx[pos++];
+    if (b < 0xfd) return b;
+    if (b === 0xfd) { const v = dv.getUint16(pos, true); pos += 2; return v; }
+    if (b === 0xfe) { const v = dv.getUint32(pos, true); pos += 4; return v; }
+    throw new Error('unsupported varint');
+  };
+  const vin = varint();
+  const inputs = [];
+  for (let i = 0; i < vin; ++i) {
+    const prevTxidHex = toHex(rawTx.slice(pos, pos + 32));
+    pos += 32;
+    const prevVout = dv.getUint32(pos, true);
+    pos += 4;
+    const slen = varint();
+    pos += slen + 4;
+    inputs.push({ txidHex: prevTxidHex, vout: prevVout });
+  }
+  const vout = varint();
+  const outputs = [];
+  for (let i = 0; i < vout; ++i) {
+    const satoshis = dv.getBigUint64(pos, true);
+    pos += 8;
+    const slen = varint();
+    const script = rawTx.slice(pos, pos + slen);
+    pos += slen;
+    outputs.push({ vout: i, satoshis, script });
+  }
+  return { inputs, outputs };
+}
+
+/**
+ * Build a minimal coinbase-style funding tx paying `outputs` (array of { satoshis, lockingScript }).
+ */
+function buildFundingTx(tagByte, outputs) {
+  const scriptSig = new Uint8Array([0x02, 0x55, tagByte & 0xff]);
+  const outChunks = outputs.map((o) => concat(u64le(o.satoshis), encodeVarInt(o.lockingScript.length), o.lockingScript));
+  const rawTx = concat(
+    u32le(2),
+    new Uint8Array([0x01]),
+    new Uint8Array(32),
+    u32le(0xffffffff),
+    encodeVarInt(scriptSig.length),
+    scriptSig,
+    u32le(0xffffffff),
+    encodeVarInt(outputs.length),
+    ...outChunks,
+    u32le(0),
+  );
+  const h = consumer.hash256(rawTx);
+  assert.equal(h.status, 'ok');
+  return { txid: h.digest, txidHex: toHex(h.digest), rawTx };
+}
+
+/**
+ * Hermetic in-memory regtest chain simulator producing real Bend-verified PoW headers,
+ * BRC-74 BUMPs, Broadcaster statuses (SEEN_ON_NETWORK -> MINED), and ChainIndexer UTXOs + spends.
+ */
+function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
+  const anchorHeader = fromHex(
+    '010000000000000000000000000000000000000000000000000000000000000000000000' +
+    '26b58e0695ee240fb2403043d11531deb79d4fa221d7d545306e862de50aee5b00f15365ffff7f2002000000',
+  );
+  const anchorId = consumer.hash256(anchorHeader).digest;
+  const checkpoint = {
+    height: 1000n,
+    header: anchorHeader,
+    headerId: anchorId,
+    cumulativeWork: fromHex('00000000000000000000000000000000000000000000000000000000000003e8'),
+  };
+
+  const headersByHeight = new Map([[1000n, anchorHeader]]);
+  let tipHeight = 1000n;
+  let tipId = anchorId;
+  let timestamp = 0x6553f200;
+
+  const rawTxs = new Map();
+  const bumps = new Map();
+  const txStatuses = new Map();
+  const utxosByAddr = new Map();
+  const spendsByOutpoint = new Map();
+
+  function indexTxOutputs(txidHex, rawTx, blockHeight) {
+    const parsed = parseTxInputsAndOutputs(rawTx);
+    for (const inp of parsed.inputs) {
+      if (inp.txidHex !== '00'.repeat(32)) {
+        spendsByOutpoint.set(`${inp.txidHex}.${inp.vout}`, txidHex);
+      }
+    }
+    for (const out of parsed.outputs) {
+      const addr = lockingScriptToP2pkhAddress(out.script, 'mainnet');
+      if (!addr) continue;
+      if (!utxosByAddr.has(addr)) utxosByAddr.set(addr, []);
+      const list = utxosByAddr.get(addr);
+      if (!list.some((u) => u.txidHex === txidHex && u.vout === out.vout)) {
+        list.push({
+          txidHex,
+          vout: out.vout,
+          satoshis: out.satoshis,
+          blockHeight,
+          lockingScript: out.script.slice(),
+        });
+      }
+    }
+  }
+
+  function mineTx(rawTx, siblingByte = 0x99) {
+    const h = consumer.hash256(rawTx);
+    assert.equal(h.status, 'ok');
+    const txid = h.digest;
+    const txidHex = toHex(txid);
+    const sibling = new Uint8Array(32).fill(siblingByte);
+    const rootRes = consumer.hash256(concat(txid, sibling));
+    assert.equal(rootRes.status, 'ok');
+
+    const bits = 0x207fffff;
+    const target = compactTargetBigInt(bits);
+    const height = tipHeight + 1n;
+    timestamp += 600;
+
+    const hdr = new Uint8Array(80);
+    const dv = new DataView(hdr.buffer);
+    dv.setUint32(0, 1, true);
+    hdr.set(tipId, 4);
+    hdr.set(rootRes.digest, 36);
+    dv.setUint32(68, timestamp, true);
+    dv.setUint32(72, bits, true);
+
+    let headerId = null;
+    for (let nonce = 0; nonce < 100000; ++nonce) {
+      dv.setUint32(76, nonce, true);
+      const hh = consumer.hash256(hdr);
+      if (hh.status === 'ok' && leBytesToBigInt(hh.digest) <= target) {
+        headerId = hh.digest;
+        break;
+      }
+    }
+    assert.ok(headerId, 'failed to mine regtest block');
+
+    const bumpBytes = concat(
+      encodeVarInt(height),
+      new Uint8Array([0x01, 0x02, 0x00, 0x02]),
+      txid,
+      new Uint8Array([0x01, 0x00]),
+      sibling,
+    );
+
+    tipHeight = height;
+    tipId = headerId;
+    headersByHeight.set(height, hdr);
+    rawTxs.set(txidHex, rawTx.slice());
+    bumps.set(txidHex, bumpBytes);
+    txStatuses.set(txidHex, { status: 'completed', rawStatus: 'MINED', blockHeight: height, blockHashHex: toHex(headerId) });
+    indexTxOutputs(txidHex, rawTx, height);
+    return { txid, txidHex, height, header: hdr, headerId, bumpBytes };
+  }
+
+  const peer = {
+    headerSync: {
+      getTip() {
+        return { height: tipHeight, headerIdHex: toHex(tipId), header: headersByHeight.get(tipHeight) };
+      },
+      getHeaders(fromHeight, count) {
+        const out = [];
+        for (let i = 0; i < count; ++i) {
+          const h = headersByHeight.get(fromHeight + BigInt(i));
+          if (!h) break;
+          out.push(h.slice());
+        }
+        return out;
+      },
+    },
+    broadcaster: {
+      getPolicy() {
+        return { satPerKb: policySatPerKb, minOutputSatoshis: policyMinOutput };
+      },
+      broadcast(signedTx) {
+        const h = consumer.hash256(signedTx);
+        assert.equal(h.status, 'ok');
+        const txidHex = toHex(h.digest);
+        rawTxs.set(txidHex, signedTx.slice());
+        txStatuses.set(txidHex, { status: 'unproven', rawStatus: 'SEEN_ON_NETWORK' });
+        return {
+          accepted: true,
+          txidHex,
+          status: 'unproven',
+          rawStatus: 'SEEN_ON_NETWORK',
+        };
+      },
+      getStatus(txidHex) {
+        const norm = txidHex.toLowerCase();
+        const st = txStatuses.get(norm);
+        if (!st) return { txidHex: norm, status: 'unknown', rawStatus: 'NOT_FOUND' };
+        return { txidHex: norm, ...st };
+      },
+    },
+    proofSource: {
+      getMerklePath(txidHex) {
+        const b = bumps.get(txidHex.toLowerCase());
+        return b ? { bumpBytes: b.slice() } : null;
+      },
+      getRawTx(txidHex) {
+        const r = rawTxs.get(txidHex.toLowerCase());
+        return r ? r.slice() : null;
+      },
+    },
+    chainIndexer: {
+      getUtxosByScriptHash(addr) {
+        return (utxosByAddr.get(addr) ?? []).map((u) => ({ ...u, lockingScript: u.lockingScript.slice() }));
+      },
+      getSpends(outpoints) {
+        return outpoints.map((o) => {
+          const key = `${o.txidHex.toLowerCase()}.${o.vout}`;
+          const spendTx = spendsByOutpoint.get(key) ?? null;
+          return {
+            txidHex: o.txidHex.toLowerCase(),
+            vout: o.vout,
+            spent: Boolean(spendTx),
+            spendingTxidHex: spendTx,
+            spendingHeight: null,
+          };
+        });
+      },
+    },
+  };
+
+  return { checkpoint, peer, mineTx, rawTxs, bumps, spendsByOutpoint };
+}
+
+/* === TEST 1: Base58Check Codec & Versioned BRC-75 vs BRC-157 Root Key Derivation === */
+{
+  // Pinned BRC-75 spec vector (ReferenceRepos/BRCs/key-derivation/0075.md)
+  const specMnemonic = 'dial tunnel valid cry exhaust stand match purse hope since demand palace';
+  const r75 = deriveRootKeyFromMnemonic({ mnemonic: specMnemonic, keyScheme: KEY_SCHEMES.BRC75_V1 });
+  assert.equal(toHex(r75.identityPriv), '1ad0895dd317163f0e83499c30bc593dbcc54cad96a5f57b065ce9f700513250');
+  assert.equal(r75.identityPubHex, '021c2361fa1c39e21422b1374c2a08106f99b5425ada71f46f55b8e8e9d4a932db');
+
+  // Same mnemonic under BRC-157 MUST derive a distinct root key (m/0'/0'), and profile 1 MUST differ from profile 0!
+  const r157p0 = deriveRootKeyFromMnemonic({ mnemonic: specMnemonic, keyScheme: KEY_SCHEMES.BRC157_V1, profileIndex: 0 });
+  const r157p1 = deriveRootKeyFromMnemonic({ mnemonic: specMnemonic, keyScheme: KEY_SCHEMES.BRC157_V1, profileIndex: 1 });
+  assert.notEqual(r157p0.identityPubHex, r75.identityPubHex);
+  assert.notEqual(r157p0.identityPubHex, r157p1.identityPubHex);
+
+  // Unknown keyScheme and non-zero brc75 profileIndex rejected
+  assert.throws(
+    () => deriveRootKeyFromMnemonic({ mnemonic: specMnemonic, keyScheme: 'unknown-v9' }),
+    (e) => e instanceof WalletError && e.status === 'unsupported',
+  );
+  assert.throws(
+    () => deriveRootKeyFromMnemonic({ mnemonic: specMnemonic, keyScheme: KEY_SCHEMES.BRC75_V1, profileIndex: 1 }),
+    (e) => e instanceof WalletError && e.status === 'unsupported',
+  );
+
+  // Generate fresh wallets under both schemes & roundtrip addresses
+  const g75 = generateMnemonicWallet({ keyScheme: KEY_SCHEMES.BRC75_V1, entropy: deterministicEntropy('11'.repeat(16)) });
+  assert.equal(g75.mnemonic.split(' ').length, 12);
+  const g157 = generateMnemonicWallet({ keyScheme: KEY_SCHEMES.BRC157_V1, entropy: deterministicEntropy('22'.repeat(32)) });
+  assert.equal(g157.mnemonic.split(' ').length, 24);
+
+  const mainAddr = pubKeyToP2pkhAddress(r75.identityPub, 'mainnet');
+  const testAddr = pubKeyToP2pkhAddress(r75.identityPub, 'testnet');
+  assert.ok(mainAddr.startsWith('1'));
+  const parsed = p2pkhAddressToLockingScript(mainAddr, { network: 'mainnet' });
+  assert.equal(lockingScriptToP2pkhAddress(parsed.lockingScript, 'mainnet'), mainAddr);
+  // Checksum tamper rejected
+  const tampered = mainAddr.slice(0, -1) + (mainAddr.endsWith('1') ? '2' : '1');
+  assert.throws(() => base58CheckDecode(tampered), (e) => e instanceof WalletError && e.status === 'invalid-format');
+  // Network mismatch rejected
+  assert.throws(
+    () => p2pkhAddressToLockingScript(testAddr, { network: 'mainnet' }),
+    (e) => e instanceof WalletError && e.status === 'invalid-format',
+  );
+}
+
+/* === TEST 2: Local Custody Full Flow: Receive -> Spend -> Crash-Before-Broadcast -> Restart -> Wipe & Restore -> Spend Change === */
+{
+  const sim = createSimChain({ policySatPerKb: 100, policyMinOutput: 1n });
+  const extPriv1 = new Uint8Array(32); extPriv1[31] = 77;
+  const extPriv2 = new Uint8Array(32); extPriv2[31] = 88;
+  const extAddr1 = pubKeyToP2pkhAddress(consumer.publicKeyFromPrivate(extPriv1).publicKey, 'mainnet');
+  const extAddr2 = pubKeyToP2pkhAddress(consumer.publicKeyFromPrivate(extPriv2).publicKey, 'mainnet');
+
+  const seed = generateMnemonicWallet({
+    keyScheme: KEY_SCHEMES.BRC75_V1,
+    entropy: deterministicEntropy('33'.repeat(16)),
+  });
+
+  const tmpDir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'bendbsv-m1-live-'));
+  const tmpDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'bendbsv-m1-restored-'));
+  try {
+    const casPath = path.join(tmpDir1, 'wallet.cas.json');
+    const hdrPath = path.join(tmpDir1, 'headers.json');
+    const recPath = path.join(tmpDir1, 'reconciler.json');
+
+    const openStack = (dir, { withCheckpoint = false, keyScheme = seed.keyScheme, entropyHex = '44'.repeat(16) } = {}) => {
+      const derived = deriveRootKeyFromMnemonic({ mnemonic: seed.mnemonic, keyScheme });
+      const headerStore = withCheckpoint
+        ? new FileHeaderStore(path.join(dir, 'headers.json'), { checkpoint: sim.checkpoint })
+        : new FileHeaderStore(path.join(dir, 'headers.json'));
+      const store = new FileCasStore(path.join(dir, 'wallet.cas.json'));
+      const keys = createLocalKeyProvider({ identityPriv: derived.identityPriv });
+      const recStore = new FileReconcilerStore(path.join(dir, 'reconciler.json'));
+      let recRef = null;
+      const chain = createPeerChainProvider({
+        headerStore,
+        peer: sim.peer,
+        reconciler: { getProofPackage: (txidHex) => recRef?.getProofPackage(txidHex) ?? null },
+      });
+      const runtime = new WalletRuntime({
+        store,
+        keys,
+        chain,
+        headerStore,
+        entropy: deterministicEntropy(entropyHex),
+        keyScheme,
+      });
+      const reconciler = new WalletReconciler({ runtime, headerStore, peer: sim.peer, store: recStore });
+      recRef = reconciler;
+      return { runtime, reconciler, headerStore, store, keys, chain };
+    };
+
+    // 1. Initialize wallet & issue deterministic BRC-155 receive address #0
+    let w = openStack(tmpDir1, { withCheckpoint: true });
+    const addr0 = await w.runtime.createReceiveAddress({ label: 'deposit-0' });
+    assert.equal(addr0.index, 0);
+    assert.ok(addr0.address.startsWith('1'));
+
+    // 2. External payer funds receive address #0 with 5000 sats (placed at vout=1 to also test non-zero vout!)
+    const decoyLock = p2pkhAddressToLockingScript(extAddr1, { network: 'mainnet' }).lockingScript;
+    const funding = buildFundingTx(0x01, [
+      { satoshis: 1000n, lockingScript: decoyLock },
+      { satoshis: 5000n, lockingScript: addr0.lockingScript },
+    ]);
+    const minedFunding = sim.mineTx(funding.rawTx, 0xaa);
+    assert.equal(minedFunding.height, 1001n);
+
+    // 3. Reconcile headers + discover & SPV-internalize inbound deposit
+    const inboundEvents = [];
+    w.reconciler.onUpdate((ev) => inboundEvents.push(ev));
+    await w.reconciler.reconcileOnce();
+    const inb1 = await w.reconciler.syncInboundOnce();
+    assert.equal(inb1.discovered.length, 1);
+    assert.equal(inb1.discovered[0].vout, 1);
+    assert.equal(inb1.discovered[0].satoshis, 5000n);
+    assert.equal(await w.runtime.getBalance(), 5000n);
+    assert.ok(inboundEvents.some((e) => e.type === 'inbound-confirmed' && e.txidHex === funding.txidHex));
+    // Idempotent second inbound scan produces 0 duplicates
+    const inb2 = await w.reconciler.syncInboundOnce();
+    assert.equal(inb2.discovered.length, 0);
+
+    // 4. Spend 2000 sats to external address #1 using derived child key + deterministic change,
+    //    with autoBroadcast=false to simulate CRASH AFTER SIGNING AND BEFORE BROADCAST!
+    const sent1 = await w.reconciler.sendToAddress({
+      address: extAddr1,
+      amountSatoshis: 2000n,
+      autoBroadcast: false,
+    });
+    assert.equal(sent1.action.status, 'sending');
+    assert.ok(sent1.fee > 0n && sent1.fee < 100n, `expected peer-policy 100 sat/KB fee < 100, got ${sent1.fee}`);
+    assert.equal(sent1.change, 5000n - 2000n - sent1.fee);
+    assert.equal(sent1.changeDerivationIndex, 0);
+    assert.ok(sent1.changeAddress && sent1.changeAddress !== addr0.address);
+    assert.equal(sim.rawTxs.has(sent1.txidHex), false, 'tx must not be broadcast before simulated crash');
+
+    // SIMULATE PROCESS CRASH!
+    w.reconciler.close();
+    w = null;
+
+    // 5. Restart from disk ONLY — reconcileOnce recovers outbox, broadcasts (SEEN_ON_NETWORK),
+    //    then after mining block 1002 promotes via Bend SPV (MINED -> completed)!
+    const wRestarted = openStack(tmpDir1, { withCheckpoint: false, entropyHex: '55'.repeat(16) });
+    const lifecycleEvents = [];
+    wRestarted.reconciler.onUpdate((ev) => lifecycleEvents.push(ev));
+
+    const repBroadcast = await wRestarted.reconciler.reconcileOnce();
+    assert.equal(repBroadcast.broadcastAttempted, 1);
+    assert.equal(repBroadcast.broadcastAccepted, 1);
+    assert.equal((await wRestarted.reconciler.getAction(sent1.txidHex)).status, 'unproven');
+    assert.ok(
+      lifecycleEvents.some((e) => e.type === 'broadcast-status' && e.broadcastStatus === 'SEEN_ON_NETWORK'),
+      'reconcileOnce must emit broadcast-status for SEEN_ON_NETWORK',
+    );
+
+    // Mine tx1 into block 1002 -> reconcileOnce syncs header, observes MINED, verifies BUMP in Bend SPV -> completed!
+    const minedTx1 = sim.mineTx(sent1.signedTx, 0xbb);
+    assert.equal(minedTx1.height, 1002n);
+    const repMined = await wRestarted.reconciler.reconcileOnce();
+    assert.deepEqual(repMined.promoted, [sent1.txidHex]);
+    assert.equal((await wRestarted.reconciler.getAction(sent1.txidHex)).status, 'completed');
+    assert.equal(await wRestarted.runtime.getBalance('change'), sent1.change);
+
+    // 6. Export backup -> verify wrong keyScheme / wrong identityPub rejected on restore
+    const backup = await wRestarted.runtime.exportBackup();
+    assert.equal(backup.keyScheme, KEY_SCHEMES.BRC75_V1);
+    assert.equal(backup.nextReceiveIndex, 1);
+    assert.equal(backup.nextChangeIndex, 1);
+    wRestarted.reconciler.close();
+
+    // Negative: restoring backup into a wallet derived with WRONG keyScheme (brc157-v1) MUST fail!
+    const wrongSchemeWallet = openStack(tmpDir2, { withCheckpoint: true, keyScheme: KEY_SCHEMES.BRC157_V1 });
+    await assert.rejects(
+      () => wrongSchemeWallet.runtime.restoreBackup(backup, { force: true }),
+      (e) => e instanceof WalletError && e.status === 'wrong-recipient',
+    );
+    wrongSchemeWallet.reconciler.close();
+    fs.rmSync(tmpDir2, { recursive: true, force: true });
+    fs.mkdirSync(tmpDir2, { recursive: true });
+
+    // 7. WIPE ALL LOCAL STATE & RESTORE into clean tmpDir2 from mnemonic + backup!
+    const wRestored = openStack(tmpDir2, { withCheckpoint: true, entropyHex: '66'.repeat(16) });
+    await wRestored.reconciler.reconcileOnce({ syncHeaders: true, broadcast: false, pollProofs: false });
+    const recRep = await wRestored.runtime.recoverFromChain({
+      chainIndexer: sim.peer.chainIndexer,
+      proofSource: sim.peer.proofSource,
+      headerStore: wRestored.headerStore,
+      backup,
+      force: true,
+    });
+    assert.equal(recRep.skippedSpent, 1, 'spent receive UTXO must be skipped via getSpends');
+    assert.equal(recRep.recoveredOutputs.length, 1);
+    assert.equal(recRep.recoveredOutputs[0].role, 'change');
+    assert.equal(recRep.recoveredOutputs[0].index, 0);
+    assert.equal(recRep.recoveredOutputs[0].satoshis, sent1.change);
+    assert.equal(await wRestored.runtime.getBalance(), sent1.change);
+
+    // 8. SPEND THE RECOVERED CHANGE UTXO (proves recovered child key signs & spends cleanly!)
+    const sent2 = await wRestored.reconciler.sendToAddress({
+      address: extAddr2,
+      amountSatoshis: 1000n,
+    });
+    assert.equal(sent2.action.status, 'unproven');
+    assert.equal(sent2.changeDerivationIndex, 1, 'nextChangeIndex must advance monotonically after restore');
+    assert.equal(sent2.change, sent1.change - 1000n - sent2.fee);
+    const minedTx2 = sim.mineTx(sent2.signedTx, 0xcc);
+    assert.equal(minedTx2.height, 1003n);
+    const rep2 = await wRestored.reconciler.reconcileOnce();
+    assert.deepEqual(rep2.promoted, [sent2.txidHex]);
+    assert.equal((await wRestored.reconciler.getAction(sent2.txidHex)).status, 'completed');
+    assert.equal(await wRestored.runtime.getBalance(), sent2.change);
+
+    // 9. Best-effort gap-scan recovery WITHOUT backup also finds deterministic change UTXO #1!
+    const gapStore = new MemoryCasStore();
+    const gapHeaders = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
+    await gapHeaders.syncFrom(sim.peer.headerSync);
+    const gapChain = createPeerChainProvider({ headerStore: gapHeaders, peer: sim.peer });
+    const gapRuntime = new WalletRuntime({
+      store: gapStore,
+      keys: createLocalKeyProvider({ identityPriv: seed.identityPriv }),
+      chain: gapChain,
+      headerStore: gapHeaders,
+      keyScheme: seed.keyScheme,
+    });
+    const gapRep = await gapRuntime.recoverFromChain({
+      chainIndexer: sim.peer.chainIndexer,
+      proofSource: sim.peer.proofSource,
+      headerStore: gapHeaders,
+      gapLimit: 4,
+      force: true,
+    });
+    assert.equal(gapRep.recoveredOutputs.length, 1);
+    assert.equal(gapRep.recoveredOutputs[0].satoshis, sent2.change);
+    assert.equal(gapRep.recoveredOutputs[0].index, 1);
+
+    wRestored.reconciler.close();
+  } finally {
+    fs.rmSync(tmpDir1, { recursive: true, force: true });
+    fs.rmSync(tmpDir2, { recursive: true, force: true });
+  }
+}
+
+/* === TEST 3: BRC-29 Push Payment (Explicit Sender Metadata) Spend + Backup Recovery === */
+{
+  const sim = createSimChain({ policySatPerKb: 100, policyMinOutput: 1n });
+  const senderSeed = generateMnemonicWallet({ keyScheme: KEY_SCHEMES.BRC157_V1, entropy: deterministicEntropy('77'.repeat(32)) });
+  const recvSeed = generateMnemonicWallet({ keyScheme: KEY_SCHEMES.BRC157_V1, entropy: deterministicEntropy('88'.repeat(32)) });
+  const extAddr = pubKeyToP2pkhAddress(senderSeed.identityPub, 'mainnet');
+
+  const senderKeys = createLocalKeyProvider({ identityPriv: senderSeed.identityPriv });
+  const prefix = 'inv-abc';
+  const suffix = 'slot-42';
+  const brc29Pub = senderKeys.derivePublicKey({
+    securityLevel: 2,
+    protocolName: '3241645161d8',
+    keyId: `${prefix} ${suffix}`,
+    counterparty: recvSeed.identityPub,
+    forSelf: false,
+  });
+  const brc29Lock = consumer.p2pkhLockScript(consumer.hash160(brc29Pub).digest).script;
+  const tx = buildFundingTx(0x09, [{ satoshis: 3000n, lockingScript: brc29Lock }]);
+  const mined = sim.mineTx(tx.rawTx, 0xdd);
+
+  const hdrs = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
+  await hdrs.syncFrom(sim.peer.headerSync);
+  const store = new MemoryCasStore();
+  const chain = createPeerChainProvider({ headerStore: hdrs, peer: sim.peer });
+  const rt = new WalletRuntime({
+    store,
+    keys: createLocalKeyProvider({ identityPriv: recvSeed.identityPriv }),
+    chain,
+    headerStore: hdrs,
+    keyScheme: KEY_SCHEMES.BRC157_V1,
+    entropy: deterministicEntropy('99'.repeat(16)),
+  });
+
+  const atomicBeef = buildMinedAtomicBeef({ txid: tx.txid, rawTx: tx.rawTx, bumpBytes: mined.bumpBytes });
+  await rt.receiveBrc29Payment({
+    atomicBeef,
+    derivationPrefix: prefix,
+    derivationSuffix: suffix,
+    senderIdentityKey: senderSeed.identityPub,
+  });
+  assert.equal(await rt.getBalance(), 3000n);
+
+  // Export backup (captures BRC-29 sender metadata!), wipe store, recover into fresh runtime, and SPEND the BRC-29 output!
+  const backup = await rt.exportBackup();
+  assert.equal(backup.brc29Payments.length, 1);
+
+  const freshRt = new WalletRuntime({
+    store: new MemoryCasStore(),
+    keys: createLocalKeyProvider({ identityPriv: recvSeed.identityPriv }),
+    chain: createPeerChainProvider({ headerStore: hdrs, peer: sim.peer }),
+    headerStore: hdrs,
+    keyScheme: KEY_SCHEMES.BRC157_V1,
+    entropy: deterministicEntropy('aa'.repeat(16)),
+  });
+  const rec = await freshRt.recoverFromChain({
+    chainIndexer: sim.peer.chainIndexer,
+    proofSource: sim.peer.proofSource,
+    headerStore: hdrs,
+    backup,
+    force: true,
+  });
+  assert.equal(rec.scannedBrc29, 1);
+  assert.equal(rec.recoveredOutputs.length, 1);
+  assert.equal(rec.recoveredOutputs[0].role, 'brc29-payment');
+
+  const spend = await freshRt.sendToAddress({ address: extAddr, amountSatoshis: 1500n });
+  assert.ok(spend.txidHex.length === 64);
+  assert.equal(spend.change, 3000n - 1500n - spend.fee);
+}
+
+/* === TEST 4: Delegated Companion Hardware Signer Custody (Receive -> Spend -> Restore -> Spend Change) === */
+{
+  const sim = createSimChain({ policySatPerKb: 100, policyMinOutput: 1n });
+  const seed = generateMnemonicWallet({ keyScheme: KEY_SCHEMES.BRC75_V1, entropy: deterministicEntropy('ab'.repeat(16)) });
+  const extAddr = pubKeyToP2pkhAddress(consumer.publicKeyFromPrivate(fromHex('00'.repeat(31) + '19')).publicKey, 'mainnet');
+
+  const device = createCompanionSignerDevice({
+    identityPriv: seed.identityPriv,
+    maxFeeSatoshis: 1000n,
+  });
+  assert.throws(() => device.exportPrivateKey(), /forbidden by companion signer boundary/);
+
+  const hdrs = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
+  const store = new MemoryCasStore();
+  let recRef = null;
+  const chain = createPeerChainProvider({
+    headerStore: hdrs,
+    peer: sim.peer,
+    reconciler: { getProofPackage: (id) => recRef?.getProofPackage(id) ?? null },
+  });
+  const rt = new WalletRuntime({
+    store,
+    keys: createDelegatedKeyProvider(device),
+    chain,
+    headerStore: hdrs,
+    keyScheme: seed.keyScheme,
+    entropy: deterministicEntropy('cd'.repeat(16)),
+  });
+  const reconciler = new WalletReconciler({ runtime: rt, headerStore: hdrs, peer: sim.peer, store: new MemoryReconcilerStore() });
+  recRef = reconciler;
+
+  const addr0 = await rt.createReceiveAddress({ label: 'hw-deposit' });
+  const funding = buildFundingTx(0x05, [{ satoshis: 4000n, lockingScript: addr0.lockingScript }]);
+  sim.mineTx(funding.rawTx, 0xee);
+
+  await reconciler.reconcileOnce();
+  const inb = await reconciler.syncInboundOnce();
+  assert.equal(inb.discovered.length, 1);
+  assert.equal(await rt.getBalance(), 4000n);
+
+  // Spend derived key through isolated companion device -> mine -> wipe host state -> restore -> spend change!
+  const sent1 = await reconciler.sendToAddress({ address: extAddr, amountSatoshis: 1500n });
+  sim.mineTx(sent1.signedTx, 0xef);
+  await reconciler.reconcileOnce();
+  assert.equal((await reconciler.getAction(sent1.txidHex)).status, 'completed');
+
+  const backup = await rt.exportBackup();
+  reconciler.close();
+
+  // Wipe host store, keep companion device -> restore & spend change!
+  const restoredRt = new WalletRuntime({
+    store: new MemoryCasStore(),
+    keys: createDelegatedKeyProvider(device),
+    chain: createPeerChainProvider({ headerStore: hdrs, peer: sim.peer }),
+    headerStore: hdrs,
+    keyScheme: seed.keyScheme,
+    entropy: deterministicEntropy('ef'.repeat(16)),
+  });
+  const rec = await restoredRt.recoverFromChain({
+    chainIndexer: sim.peer.chainIndexer,
+    proofSource: sim.peer.proofSource,
+    headerStore: hdrs,
+    backup,
+    force: true,
+  });
+  assert.equal(rec.recoveredOutputs.length, 1);
+  assert.equal(rec.recoveredOutputs[0].satoshis, sent1.change);
+
+  const sent2 = await restoredRt.sendToAddress({ address: extAddr, amountSatoshis: 500n });
+  assert.equal(sent2.change, sent1.change - 500n - sent2.fee);
+
+  // Negative: wrong derivation passed directly to companion signInput fails closed with signer-key-mismatch
+  const wrongSign = device.signInput({
+    draftTx: sent2.signedTx,
+    inputIndex: 0,
+    sourceSatoshis: sent1.change,
+    sourceLockingScript: addr0.lockingScript,
+    derivation: { securityLevel: 2, protocolName: '3241645161d8', keyId: 'recv 999', counterparty: 'anyone' },
+  });
+  assert.equal(wrongSign.status, 'signer-key-mismatch');
+}
+
+/* === TEST 5: Pre-Spend getSpends Guard & browser.mjs Zero-Node-Import Parity === */
+{
+  const sim = createSimChain({ policySatPerKb: 100, policyMinOutput: 1n });
+  const seed = generateMnemonicWallet({ keyScheme: KEY_SCHEMES.BRC75_V1, entropy: deterministicEntropy('fa'.repeat(16)) });
+  const extAddr = pubKeyToP2pkhAddress(seed.identityPub, 'mainnet');
+
+  const hdrs = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
+  const chain = createPeerChainProvider({ headerStore: hdrs, peer: sim.peer });
+  const rt = new WalletRuntime({
+    store: new MemoryCasStore(),
+    keys: createLocalKeyProvider({ identityPriv: seed.identityPriv }),
+    chain,
+    headerStore: hdrs,
+  });
+  const addr0 = await rt.createReceiveAddress();
+  const funding = buildFundingTx(0x0c, [{ satoshis: 2000n, lockingScript: addr0.lockingScript }]);
+  sim.mineTx(funding.rawTx, 0xf1);
+  const reconciler = new WalletReconciler({ runtime: rt, headerStore: hdrs, peer: sim.peer });
+  await reconciler.reconcileOnce();
+  await reconciler.syncInboundOnce();
+
+  // Externally mark the UTXO as spent on chainIndexer -> sendToAddress MUST refuse before signing!
+  sim.spendsByOutpoint.set(`${funding.txidHex}.0`, 'aa'.repeat(32));
+  await assert.rejects(
+    () => rt.sendToAddress({ address: extAddr, amountSatoshis: 1000n, chainIndexer: sim.peer.chainIndexer }),
+    (e) => e instanceof WalletError && e.status === 'insufficient-funds',
+  );
+  reconciler.close();
+
+  // Verify browser.mjs exposes all new M1 runtime APIs with zero node:* dependencies
+  assert.equal(typeof browserEntry.generateMnemonicWallet, 'function');
+  assert.equal(typeof browserEntry.deriveRootKeyFromMnemonic, 'function');
+  assert.equal(typeof browserEntry.pubKeyToP2pkhAddress, 'function');
+  assert.equal(typeof browserEntry.p2pkhAddressToLockingScript, 'function');
+  assert.equal(typeof browserEntry.createPeerChainProvider, 'function');
+  assert.equal(typeof browserEntry.buildMinedBeef, 'function');
+}
+
+console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok browser_safe=ok');

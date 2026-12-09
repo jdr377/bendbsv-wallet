@@ -21,7 +21,13 @@ function txDone(tx) {
  * Works with browser `globalThis.indexedDB` or an injected standards-compatible IDBFactory.
  */
 export class IndexedDbCasStore {
-  constructor({ dbName = 'bendbsv-wallet', key = 'default', indexedDB = globalThis.indexedDB, initialState = wallet.emptyWalletState() } = {}) {
+  constructor({
+    dbName = 'bendbsv-wallet',
+    key = 'default',
+    indexedDB = globalThis.indexedDB,
+    initialState = wallet.emptyWalletState(),
+    initialMetadata = null,
+  } = {}) {
     if (!indexedDB) throw new Error('IndexedDbCasStore requires an IndexedDB factory');
     this.dbName = dbName;
     this.key = key;
@@ -29,6 +35,7 @@ export class IndexedDbCasStore {
     this.initialBytes = initialState instanceof Uint8Array
       ? initialState.slice()
       : wallet.encodeWalletState(initialState);
+    this.initialMetadata = initialMetadata ? structuredClone(initialMetadata) : null;
     this._dbPromise = null;
   }
 
@@ -59,6 +66,7 @@ export class IndexedDbCasStore {
         nextOutboxId: 1,
         stateBytes: this.initialBytes.slice(),
         outbox: [],
+        metadata: this.initialMetadata ? structuredClone(this.initialMetadata) : null,
       }));
     }
     await txDone(tx);
@@ -78,10 +86,11 @@ export class IndexedDbCasStore {
         txid: e.txid?.slice() ?? null,
         signedTx: e.signedTx?.slice() ?? null,
       })),
+      metadata: rec.metadata != null ? structuredClone(rec.metadata) : null,
     };
   }
 
-  async commitCas(expectedVersion, nextStateBytes, newOutboxEntries = []) {
+  async commitCas(expectedVersion, nextStateBytes, newOutboxEntries = [], nextMetadata = undefined) {
     const db = await this._open();
     await this._ensureInitialized(db);
     const tx = db.transaction('wallets', 'readwrite');
@@ -109,6 +118,9 @@ export class IndexedDbCasStore {
       nextOutboxId: nextId,
       stateBytes: nextStateBytes.slice(),
       outbox,
+      metadata: nextMetadata !== undefined
+        ? (nextMetadata ? structuredClone(nextMetadata) : null)
+        : (rec.metadata != null ? structuredClone(rec.metadata) : null),
     }));
     await txDone(tx);
     return nextVersion;

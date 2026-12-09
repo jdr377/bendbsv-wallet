@@ -287,6 +287,36 @@ export function createDirectArcPeer({
       };
     },
 
+    async getPolicy() {
+      const url = `${root}/v1/policy`;
+      const res = await fetchImpl(url, { headers: makeAuthHeaders(apiKey) });
+      const text = await res.text();
+      if (!res.ok) {
+        throw new PeerHttpError(`ARC policy HTTP ${res.status} for ${url}`, {
+          statusCode: res.status,
+          code: 'HTTP_ERROR',
+          url,
+          bodyText: text.slice(0, 512),
+          retryable: isRetryableHttpStatus(res.status),
+        });
+      }
+      const json = safeParseJson(text, url);
+      const policy = json?.policy ?? json ?? {};
+      const feeObj = policy?.miningFee ?? {};
+      const feeSats = Number(feeObj.satoshis ?? 100);
+      const feeBytes = Number(feeObj.bytes ?? 1000);
+      const satPerKb = feeBytes > 0 && Number.isFinite(feeSats) && feeSats > 0
+        ? Math.ceil((feeSats * 1000) / feeBytes)
+        : 100;
+      const minOutRaw = policy.minOutputSatoshis ?? policy.dustLimit ?? null;
+      return {
+        satPerKb,
+        minOutputSatoshis: minOutRaw != null ? BigInt(minOutRaw) : null,
+        maxTxSize: policy.maxtxsizepolicy != null ? Number(policy.maxtxsizepolicy) : null,
+        rawPolicy: policy,
+      };
+    },
+
     ...(statusStreamUrl
       ? {
           subscribeStatuses(onStatus) {
