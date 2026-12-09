@@ -424,11 +424,11 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     assert.equal(addr0.index, 0);
     assert.ok(addr0.address.startsWith('1'));
 
-    // 2. External payer funds receive address #0 with 5000 sats (placed at vout=1 to also test non-zero vout!)
+    // 2. External payer funds receive address #0 with 500 sats (placed at vout=1 to also test non-zero vout!)
     const decoyLock = p2pkhAddressToLockingScript(extAddr1, { network: 'mainnet' }).lockingScript;
     const funding = buildFundingTx(0x01, [
       { satoshis: 1000n, lockingScript: decoyLock },
-      { satoshis: 5000n, lockingScript: addr0.lockingScript },
+      { satoshis: 500n, lockingScript: addr0.lockingScript },
     ]);
     const minedFunding = sim.mineTx(funding.rawTx, 0xaa);
     assert.equal(minedFunding.height, 1001n);
@@ -440,23 +440,23 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     const inb1 = await w.reconciler.syncInboundOnce();
     assert.equal(inb1.discovered.length, 1);
     assert.equal(inb1.discovered[0].vout, 1);
-    assert.equal(inb1.discovered[0].satoshis, 5000n);
-    assert.equal(await w.runtime.getBalance(), 5000n);
+    assert.equal(inb1.discovered[0].satoshis, 500n);
+    assert.equal(await w.runtime.getBalance(), 500n);
     assert.ok(inboundEvents.some((e) => e.type === 'inbound-confirmed' && e.txidHex === funding.txidHex));
     // Idempotent second inbound scan produces 0 duplicates
     const inb2 = await w.reconciler.syncInboundOnce();
     assert.equal(inb2.discovered.length, 0);
 
-    // 4. Spend 2000 sats to external address #1 using derived child key + deterministic change,
+    // 4. Spend 300 sats to external address #1 using derived child key + deterministic change,
     //    with autoBroadcast=false to simulate CRASH AFTER SIGNING AND BEFORE BROADCAST!
     const sent1 = await w.reconciler.sendToAddress({
       address: extAddr1,
-      amountSatoshis: 2000n,
+      amountSatoshis: 300n,
       autoBroadcast: false,
     });
     assert.equal(sent1.action.status, 'sending');
     assert.ok(sent1.fee > 0n && sent1.fee < 100n, `expected peer-policy 100 sat/KB fee < 100, got ${sent1.fee}`);
-    assert.equal(sent1.change, 5000n - 2000n - sent1.fee);
+    assert.equal(sent1.change, 500n - 300n - sent1.fee);
     assert.equal(sent1.changeDerivationIndex, 0);
     assert.ok(sent1.changeAddress && sent1.changeAddress !== addr0.address);
     assert.equal(sim.rawTxs.has(sent1.txidHex), false, 'tx must not be broadcast before simulated crash');
@@ -525,11 +525,11 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     // 8. SPEND THE RECOVERED CHANGE UTXO (proves recovered child key signs & spends cleanly!)
     const sent2 = await wRestored.reconciler.sendToAddress({
       address: extAddr2,
-      amountSatoshis: 1000n,
+      amountSatoshis: 100n,
     });
     assert.equal(sent2.action.status, 'unproven');
     assert.equal(sent2.changeDerivationIndex, 1, 'nextChangeIndex must advance monotonically after restore');
-    assert.equal(sent2.change, sent1.change - 1000n - sent2.fee);
+    assert.equal(sent2.change, sent1.change - 100n - sent2.fee);
     const minedTx2 = sim.mineTx(sent2.signedTx, 0xcc);
     assert.equal(minedTx2.height, 1003n);
     const rep2 = await wRestored.reconciler.reconcileOnce();
@@ -559,6 +559,18 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     assert.equal(gapRep.recoveredOutputs.length, 1);
     assert.equal(gapRep.recoveredOutputs[0].satoshis, sent2.change);
     assert.equal(gapRep.recoveredOutputs[0].index, 1);
+
+    // At 100 sat/kB, allocate 23 sats for a one-input P2PKH spend and return the rest.
+    const finalSpend = await wRestored.reconciler.sendToAddress({
+      address: extAddr2,
+      amountSatoshis: sent2.change - 23n,
+    });
+    assert.equal(finalSpend.change, 0n);
+    assert.equal(finalSpend.fee, 23n);
+    sim.mineTx(finalSpend.signedTx, 0xfd);
+    const finalReport = await wRestored.reconciler.reconcileOnce();
+    assert.deepEqual(finalReport.promoted, [finalSpend.txidHex]);
+    assert.equal(await wRestored.runtime.getBalance(), 0n);
 
     wRestored.reconciler.close();
   } finally {

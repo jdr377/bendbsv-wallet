@@ -9,9 +9,9 @@
  *      fetches live BRC-74 BUMP + raw tx from 1sat-stack, rejects a 1-bit tampered BUMP
  *      fail-closed, then verifies the genuine BUMP in pure Bend SPV and promotes
  *      unproven -> completed with a self-proving mined Atomic BEEF.
- *   3. Syncs a live recent mainnet window (tip - 20 .. tip) to the current BSV mainnet
- *      tip into a crash-safe FileHeaderStore, verifies every live block's PoW and
- *      256-bit chainwork in pure Bend, restarts from disk, and verifies persistence.
+ *   3. Takes a checkpoint from the configured peer and syncs from there to its tip.
+ *      Bend checks header linkage and PoW and computes chainwork relative to that
+ *      checkpoint. Reopening FileHeaderStore verifies persistence of the window.
  *
  * Usage:
  *   node test/verify_live_mainnet.mjs [--stack-url http://127.0.0.1:18080/1sat] [--window 20]
@@ -109,17 +109,17 @@ const cpHdrs = await peer.headerSync.getHeaders(cpHeight, 1);
 assert.equal(cpHdrs.length, 1);
 const cpHash = consumer.hash256(cpHdrs[0]);
 assert.equal(cpHash.status, 'ok');
-const pinnedCheckpoint = {
+const peerCheckpoint = {
   height: cpHeight,
   header: cpHdrs[0],
   headerId: cpHash.digest,
-  cumulativeWork: new Uint8Array(32), // relative work from pinned checkpoint
+  cumulativeWork: new Uint8Array(32), // work relative to the peer-supplied checkpoint
 };
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bendbsv-live-mainnet-'));
 try {
   const hdrFile = path.join(tmpDir, 'mainnet.headers.json');
-  const fileStore = new FileHeaderStore(hdrFile, { checkpoint: pinnedCheckpoint });
+  const fileStore = new FileHeaderStore(hdrFile, { checkpoint: peerCheckpoint });
   const t1 = performance.now();
   const liveSync = await fileStore.syncFrom(peer.headerSync, { batchSize: 64 });
   const dtTip = (performance.now() - t1).toFixed(0);
@@ -140,23 +140,43 @@ try {
   const unknownSt = await peer.broadcaster.getStatus('00'.repeat(32));
   assert.equal(unknownSt.status, 'unknown');
 
+  // Exercise the deployed spend response with one known spent and one absent outpoint.
+  const [spent, absent] = await peer.chainIndexer.getSpends([
+    { txidHex: SATOSHI_TX_INTERNAL, vout: 1 },
+    { txidHex: '00'.repeat(32), vout: 0 },
+  ]);
+  assert.equal(spent.spendingTxidHex, reverseHex('a16f3ce4dd5deb92d98ef5cf8afeaf0775ebca408f708b2146c4fb42b41e14be'));
+  assert.equal(absent.spent, false);
+
   console.log(JSON.stringify({
     ok: true,
     stackUrl: cfg.stackUrl,
+    historicalCheckpoint: {
+      source: 'built-in-mainnet-genesis',
+      height: MAINNET_GENESIS_CHECKPOINT.height.toString(),
+      displayHash: reverseHex(toHex(MAINNET_GENESIS_CHECKPOINT.headerId)),
+    },
     genesisTo170Ms: Number(dt170),
     satoshiBlock170Spv: 'completed',
     satoshiAtomicBeefBytes: proofPkg.atomicBeef.length,
     tamperedBumpRejected: true,
+    recentWindowCheckpoint: {
+      source: 'configured-peer',
+      height: peerCheckpoint.height.toString(),
+      displayHash: reverseHex(toHex(peerCheckpoint.headerId)),
+    },
     liveTipHeight: liveSync.tip.height.toString(),
     liveTipDisplayHash: reverseHex(toHex(liveSync.tip.headerId)),
     liveWindowSynced: liveSync.appendedCount.toString(),
     liveWindowMs: Number(dtTip),
     liveWindowWorkHex: toHex(liveSync.tip.cumulativeWork),
     diskPersistence: 'ok',
+    spendLookup: 'ok',
   }));
   console.log(
     `LIVE_MAINNET_OK tip=${liveSync.tip.height} window=${liveSync.appendedCount} ` +
-    `satoshi_spv=completed tampered_bump=rejected persist=ok`
+    `satoshi_spv=completed tampered_bump=rejected persist=ok historical_anchor=mainnet-genesis ` +
+    `window_anchor=configured-peer@${peerCheckpoint.height}`
   );
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });

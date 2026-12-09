@@ -12,7 +12,7 @@
  *   node scripts/agent_wallet.mjs balance
  *   node scripts/agent_wallet.mjs send <p2pkh-address> <satoshis> [--peer http://127.0.0.1:18080/1sat]
  *   node scripts/agent_wallet.mjs backup [--out backup.json]
- *   node scripts/agent_wallet.mjs recover --mnemonic "..." [--scheme brc75-v1] [--backup backup.json] [--peer ...]
+ *   node scripts/agent_wallet.mjs recover --dir <new-directory> --seed-file <seed.local.json> [--backup backup.json] [--peer ...]
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -75,6 +75,22 @@ function loadSeed(paths) {
   return JSON.parse(fs.readFileSync(paths.seedFile, 'utf-8'));
 }
 
+function writeBackup(filePath, backup) {
+  const tmp = `${filePath}.tmp.${process.pid}`;
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, JSON.stringify(backup, null, 2) + '\n');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, filePath);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
 async function openWalletContext(paths, { peerUrl, windowBlocks = 128 }) {
   const seed = loadSeed(paths);
   const derived = deriveRootKeyFromMnemonic({
@@ -86,7 +102,7 @@ async function openWalletContext(paths, { peerUrl, windowBlocks = 128 }) {
 
   const peer = create1SatStackPeer({ baseUrl: peerUrl });
 
-  // Bootstrap FileHeaderStore if missing using a pinned window checkpoint from peer (documented provenance).
+  // Bootstrap FileHeaderStore if missing using a window checkpoint supplied by the configured peer.
   let headerStore;
   if (fs.existsSync(paths.headersFile)) {
     headerStore = new FileHeaderStore(paths.headersFile);
@@ -186,7 +202,7 @@ if (cmd === 'init') {
   const ctx = await openWalletContext(paths, { peerUrl });
   const addr0 = await ctx.runtime.createReceiveAddress({ label: 'initial-receive' });
   const backup = await ctx.runtime.exportBackup();
-  fs.writeFileSync(paths.backupFile, JSON.stringify(backup, null, 2) + '\n', { mode: 0o600 });
+  writeBackup(paths.backupFile, backup);
   ctx.reconciler.close();
   console.log(JSON.stringify({
     status: 'initialized',
@@ -202,7 +218,7 @@ if (cmd === 'init') {
     label: typeof flags.label === 'string' ? flags.label : null,
   });
   const backup = await ctx.runtime.exportBackup();
-  fs.writeFileSync(paths.backupFile, JSON.stringify(backup, null, 2) + '\n', { mode: 0o600 });
+  writeBackup(paths.backupFile, backup);
   ctx.reconciler.close();
   console.log(JSON.stringify({
     index: addr.index,
@@ -211,12 +227,14 @@ if (cmd === 'init') {
   }, null, 2));
 } else if (cmd === 'sync') {
   const ctx = await openWalletContext(paths, { peerUrl });
+  // A previous process may have queued a spend and stopped before exporting its change index.
+  writeBackup(paths.backupFile, await ctx.runtime.exportBackup());
   const recRep = await ctx.reconciler.reconcileOnce();
   const inbRep = await ctx.reconciler.syncInboundOnce();
   const bal = await ctx.runtime.getBalance();
   const height = await ctx.runtime.getHeight();
   const backup = await ctx.runtime.exportBackup();
-  fs.writeFileSync(paths.backupFile, JSON.stringify(backup, null, 2) + '\n', { mode: 0o600 });
+  writeBackup(paths.backupFile, backup);
   ctx.reconciler.close();
   console.log(JSON.stringify({
     height: height.toString(),
@@ -230,6 +248,7 @@ if (cmd === 'init') {
       index: d.index,
       blockHeight: d.blockHeight.toString(),
     })),
+    inboundErrors: inbRep.errors,
     balanceSatoshis: bal.toString(),
   }, null, 2));
 } else if (cmd === 'balance') {
@@ -261,9 +280,11 @@ if (cmd === 'init') {
   const sent = await ctx.reconciler.sendToAddress({
     address: recipientAddress,
     amountSatoshis: BigInt(amountRaw),
+    autoBroadcast: false,
   });
-  const backup = await ctx.runtime.exportBackup();
-  fs.writeFileSync(paths.backupFile, JSON.stringify(backup, null, 2) + '\n', { mode: 0o600 });
+  writeBackup(paths.backupFile, await ctx.runtime.exportBackup());
+  await ctx.reconciler.broadcastPending();
+  const action = await ctx.reconciler.getAction(sent.txidHex) ?? sent.action;
   ctx.reconciler.close();
   console.log(JSON.stringify({
     txid: reverseHex(sent.txidHex),
@@ -271,33 +292,43 @@ if (cmd === 'init') {
     feeSatoshis: sent.fee.toString(),
     changeSatoshis: sent.change.toString(),
     changeAddress: sent.changeAddress,
-    actionStatus: sent.action.status,
-    lastBroadcastStatus: sent.action.lastBroadcastStatus,
+    actionStatus: action.status,
+    lastBroadcastStatus: action.lastBroadcastStatus,
   }, null, 2));
 } else if (cmd === 'backup') {
   const ctx = await openWalletContext(paths, { peerUrl });
   const backup = await ctx.runtime.exportBackup();
   const outPath = typeof flags.out === 'string' ? path.resolve(flags.out) : paths.backupFile;
-  fs.writeFileSync(outPath, JSON.stringify(backup, null, 2) + '\n', { mode: 0o600 });
+  writeBackup(outPath, backup);
   ctx.reconciler.close();
   console.log(JSON.stringify({ status: 'backup-written', outPath, nextReceiveIndex: backup.nextReceiveIndex, nextChangeIndex: backup.nextChangeIndex }, null, 2));
 } else if (cmd === 'recover') {
-  const mnemonic = typeof flags.mnemonic === 'string' ? flags.mnemonic : null;
-  if (!mnemonic) throw new Error('Usage: recover --mnemonic "..." [--scheme brc75-v1|brc157-v1] [--backup backup.json]');
-  const keyScheme = typeof flags.scheme === 'string' ? flags.scheme : KEY_SCHEMES.BRC75_V1;
+  if ([paths.seedFile, paths.casFile, paths.headersFile, paths.reconcilerFile].some((p) => fs.existsSync(p))) {
+    throw new Error('Recover into a new wallet directory using --dir.');
+  }
+  const seed = typeof flags['seed-file'] === 'string'
+    ? JSON.parse(fs.readFileSync(path.resolve(flags['seed-file']), 'utf-8'))
+    : null;
+  const mnemonic = seed?.mnemonic ?? (typeof flags.mnemonic === 'string' ? flags.mnemonic : null);
+  if (!mnemonic) throw new Error('Usage: recover --dir <new-directory> --seed-file <seed.local.json> [--backup backup.json]');
+  const keyScheme = seed?.keyScheme ?? (typeof flags.scheme === 'string' ? flags.scheme : KEY_SCHEMES.BRC75_V1);
+  const profileIndex = seed?.profileIndex ?? 0;
+  const passphrase = seed?.passphrase ?? '';
+  const network = seed?.network ?? 'mainnet';
   const backup = typeof flags.backup === 'string'
     ? JSON.parse(fs.readFileSync(path.resolve(flags.backup), 'utf-8'))
     : null;
-  const derived = deriveRootKeyFromMnemonic({ mnemonic, keyScheme });
+  const derived = deriveRootKeyFromMnemonic({ mnemonic, keyScheme, profileIndex, passphrase });
   fs.mkdirSync(paths.dir, { recursive: true });
   fs.writeFileSync(
     paths.seedFile,
     JSON.stringify({
       keyScheme,
-      profileIndex: 0,
-      network: 'mainnet',
+      profileIndex,
+      network,
       identityPubHex: derived.identityPubHex,
       mnemonic,
+      ...(passphrase ? { passphrase } : {}),
       recoveredAt: new Date().toISOString(),
     }, null, 2) + '\n',
     { mode: 0o600 },
@@ -311,6 +342,7 @@ if (cmd === 'init') {
     backup,
     force: true,
   });
+  writeBackup(paths.backupFile, await ctx.runtime.exportBackup());
   ctx.reconciler.close();
   console.log(JSON.stringify({
     status: 'recovered',

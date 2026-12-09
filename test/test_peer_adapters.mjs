@@ -213,7 +213,11 @@ function readReqBody(req) {
     if (u.pathname === '/1sat/txo/spends' && req.method === 'POST') {
       const body = JSON.parse((await readReqBody(req)).toString('utf-8'));
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ [body[0]]: 'ff'.repeat(32), [body[1]]: null }));
+      const spendTxid = 'ab' + 'ff'.repeat(31);
+      const [spentOutpoint, unspentOutpoint] = body;
+      const spendRows = [{ spendTxid }, { spendTxid: null }];
+      const keyed = { [spentOutpoint]: spendTxid, [unspentOutpoint]: null };
+      res.end(JSON.stringify(spentOutpoint.endsWith('.0') ? spendRows : keyed));
       return;
     }
     res.writeHead(404);
@@ -320,7 +324,11 @@ function readReqBody(req) {
       { txidHex: SAMPLE_TXID_HEX, vout: 1 },
     ]);
     assert.equal(spends[0].spent, true);
-    assert.equal(spends[0].spendingTxidHex, 'ff'.repeat(32));
+    assert.equal(spends[0].spendingTxidHex, 'ff'.repeat(31) + 'ab');
+    assert.deepEqual(await peer.chainIndexer.getSpends([
+      { txidHex: SAMPLE_TXID_HEX, vout: 2 },
+      { txidHex: SAMPLE_TXID_HEX, vout: 3 },
+    ]), spends.map((row, i) => ({ ...row, vout: i + 2 })));
     assert.equal(spends[1].spent, false);
   } finally {
     await srv.close();

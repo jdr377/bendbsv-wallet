@@ -436,8 +436,15 @@ export function create1SatStackPeer({
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(keys),
       });
+      const positional = Array.isArray(json);
+      if (!json || typeof json !== 'object' || (positional && json.length !== outpoints.length)) {
+        throw new PeerHttpError(`Malformed spend lookup response from ${url}`, { code: 'MALFORMED_JSON', url });
+      }
       return outpoints.map((o, i) => {
-        const spendTxid = json?.[keys[i]] ?? null;
+        const spendTxid = positional ? json[i]?.spendTxid : (json[keys[i]] ?? null);
+        if (spendTxid !== null && (typeof spendTxid !== 'string' || !/^[0-9a-f]{64}$/i.test(spendTxid))) {
+          throw new PeerHttpError(`Invalid spend txid for ${keys[i]} from ${url}`, { code: 'MALFORMED_JSON', url });
+        }
         return {
           txidHex: String(o.txidHex).toLowerCase(),
           vout: o.vout,
