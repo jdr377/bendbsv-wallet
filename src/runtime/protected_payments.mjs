@@ -70,7 +70,7 @@ export class ProtectedPayments {
       };
     });
     const batches = Object.entries(snapshot.metadata?.[BATCH_KEY] ?? {})
-      .filter(([, batch]) => !batch.foreign && batch.origin === origin && batch.roots.every((reference) => refs.includes(reference)));
+      .filter(([, batch]) => batch.roots.length && batch.origin === origin && batch.roots.every((reference) => refs.includes(reference)));
     const stateHex = bytesToHex(wallet.encodeWalletState({ ...wallet.emptyWalletState(), outputs }));
     const plaintext = new TextEncoder().encode(JSON.stringify({
       schema: SYNC_SCHEMA, profileIndex: rt.profileIndex, network: rt.network, origin, stateHex, records, batches,
@@ -196,31 +196,49 @@ export class ProtectedPayments {
         throw new WalletError('invalid-format', 'invalid protected sync batch');
       }
       seen.add(reference);
+      const foreign = peer.foreign;
+      if (foreign !== undefined && (!Array.isArray(foreign?.roots) || !foreign.roots.length || foreign.roots.length > 16 ||
+          !Array.isArray(foreign.ancestors) || foreign.ancestors.length > 48 ||
+          foreign.ancestors.some((raw) => typeof raw !== 'string') ||
+          foreign.roots.some((root) => !root || [root.rootTxHex, root.statementHex, root.signer, root.signature]
+            .some((value) => typeof value !== 'string' || !/^(?:[a-f0-9]{2})+$/i.test(value))))) {
+        throw new WalletError('invalid-format', 'invalid foreign protected sync members');
+      }
       const local = Object.hasOwn(batches, reference) ? batches[reference] : undefined;
-      if ((local && (local.origin !== origin || !sameList(local.roots, peer.roots) || !sameList(local.children, peer.children))) ||
+      if ((local && (local.origin !== origin || !sameList(local.roots, peer.roots) || !sameList(local.children, peer.children) ||
+          JSON.stringify(local.foreign) !== JSON.stringify(foreign))) ||
           Object.entries(batches).some(([key, batch]) => key !== reference && batch.roots.some((root) => peer.roots.includes(root)))) {
         throw new WalletError('invalid-format', 'protected sync batch members conflict');
       }
       hexToBytes(peer.beefHex);
+      const upstream = new Set([
+        ...(foreign?.roots ?? []).map(({ rootTxHex }) => txidOf(hexToBytes(rootTxHex))),
+        ...(foreign?.ancestors ?? []).map((raw) => txidOf(hexToBytes(raw))),
+      ]);
       const ids = new Set([
+        ...upstream,
         ...peer.roots.map((root) => txidOf(wallet.decodeProtectedPayment(hexToBytes(records[root].recordHex)).rootTx)),
         ...peer.children.map((child) => txidOf(hexToBytes(child))),
       ]);
-      if (ids.size !== peer.roots.length + peer.children.length) {
+      if (ids.size !== peer.roots.length + peer.children.length + (foreign?.roots.length ?? 0) + (foreign?.ancestors.length ?? 0)) {
         throw new WalletError('invalid-format', 'duplicate protected sync batch member');
       }
-      const merged = { origin, roots: peer.roots, children: peer.children, beefHex: local?.beefHex ?? peer.beefHex };
+      const merged = { origin, roots: peer.roots, children: peer.children, beefHex: local?.beefHex ?? peer.beefHex,
+        ...(foreign ? { foreign } : {}),
+      };
       if (peer.intent) {
         const readIntent = (intent) => {
           if (!Array.isArray(intent.ordered) || !intent.ordered.length || intent.ordered.length > 64 ||
               new Set(intent.ordered).size !== intent.ordered.length || intent.ordered.some((id) => !ids.has(id)) ||
               !Array.isArray(intent.requested) || !intent.requested.length ||
               new Set(intent.requested).size !== intent.requested.length ||
-              intent.requested.some((id) => !intent.ordered.includes(id)) ||
+              intent.requested.some((id) => !intent.ordered.includes(id) || upstream.has(id)) ||
               !intent.results || Object.keys(intent.results).length !== intent.ordered.length) {
             throw new WalletError('invalid-format', 'invalid protected sync intent');
           }
-          const binding = JSON.stringify([reference, origin, peer.roots, peer.children, intent.ordered, [...intent.requested].sort()]);
+          const binding = JSON.stringify([reference, origin, peer.roots, peer.children, intent.ordered, [...intent.requested].sort(),
+            ...(foreign ? [foreign] : []),
+          ]);
           const id = requireOk(consumer.sha256(new TextEncoder().encode(binding)), 'bind protected sync intent').digest;
           return { id, results: intent.ordered.map((txid) => intent.results[txid]) };
         };
@@ -790,9 +808,10 @@ export class ProtectedPayments {
     }
   }
 
-  async foreignPlan(batch, requested, beef) {
+  async foreignPlan(snapshot, batch, requested, beef) {
     const rt = this.runtime;
-    const members = new Map();
+    const local = this.localBatchRoots(snapshot, batch);
+    const members = new Map(local.map((root) => [root.txidHex, root]));
     const roots = [];
     for (const item of batch.foreign.roots) {
       const rootTx = hexToBytes(item.rootTxHex);
@@ -816,7 +835,9 @@ export class ProtectedPayments {
       const observed = await this.foreignAccepted(txidHex);
       const inspected = requireOk(consumer.inspectRawTx(rootTx), 'inspect foreign protected payment');
       const amount = new DataView(inspected.amountLE.buffer, inspected.amountLE.byteOffset, 8).getBigUint64(0, true);
-      members.set(txidHex, { signedTx: rootTx, foreign: true, observed, amount });
+      members.set(txidHex, { signedTx: rootTx, foreign: true, observed, amount,
+        mode: statement.mode, deadline: BigInt(statement.value ?? 0),
+      });
       roots.push({
         ...statement, txid: hexToBytes(statement.rootTXID).reverse(),
         anchor: { txid: hexToBytes(anchor[1]).reverse(), vout: Number(anchor[2]) },
@@ -833,21 +854,20 @@ export class ProtectedPayments {
     for (const signedTx of children) members.set(txidOf(signedTx), { signedTx });
     const plan = requireOk(wallet.planProtectedDelivery({
       network: rt.network, roots, ancestors, children, requested: requested.map(hexToBytes),
+      ...(local.length ? { local: { state: snapshot.stateBytes, rootRecords: local.map(({ recordBytes }) => recordBytes) } } : {}),
       beef, spv: await rt.chain.getSpvOptions('beef', { beefBytes: beef }), ...await this.clock(),
     }), 'validate cross-wallet protected ancestry');
-    return plan.members.map(({ txid, roots: inherited }) => {
-      const txidHex = bytesToHex(txid);
-      const budget = inherited.reduce((total, id) => total + members.get(bytesToHex(id)).amount, 0n);
-      return { txidHex, ...members.get(txidHex), budget };
-    });
+    return this.batchMembers(plan, members);
   }
 
-  async retainExtension({ reference, graph, children, origin = this.runtime.defaultOrigin }) {
+  async retainExtension({ reference, graph, children, localRoots = [], origin = this.runtime.defaultOrigin }) {
     const rt = this.runtime;
     if (!this.timer) throw new WalletError('missing-dependency', 'start the protected-payment monitor before retaining an extension');
     if (typeof reference !== 'string' || !reference || reference === '__proto__' ||
         !Array.isArray(graph?.roots) || !graph.roots.length || graph.roots.length > 16 ||
         !Array.isArray(graph.ancestors) || graph.ancestors.length > 48 ||
+        !Array.isArray(localRoots) || localRoots.length > 16 || new Set(localRoots).size !== localRoots.length ||
+        localRoots.some((root) => typeof root !== 'string') ||
         !(graph.beef instanceof Uint8Array) || !Array.isArray(children) || !children.length || children.length > 48 ||
         [...children, ...graph.ancestors].some((raw) => !(raw instanceof Uint8Array))) {
       throw new WalletError('bad-argument', 'invalid protected graph extension');
@@ -862,12 +882,22 @@ export class ProtectedPayments {
     const snapshot = await rt.refreshChainEvidence();
     const batches = snapshot.metadata?.[BATCH_KEY] ?? {};
     if (Object.hasOwn(batches, reference)) throw new WalletError('duplicate-reference', 'protected extension already retained');
+    if (Object.values(batches).some((batch) => batch.roots.some((root) => localRoots.includes(root)))) {
+      throw new WalletError('outpoint-reserved', 'protected root already belongs to a retained batch');
+    }
     const batch = {
-      origin, roots: [], children: children.map(bytesToHex), beefHex: bytesToHex(graph.beef),
+      origin, roots: [...localRoots], children: children.map(bytesToHex),
       foreign: { roots, ancestors: graph.ancestors.map(bytesToHex) },
     };
+    const local = this.localBatchRoots(snapshot, batch);
+    let beef = graph.beef;
+    for (const root of local) beef = await this.addLocalRootEvidence(root, beef);
+    batch.beefHex = bytesToHex(beef);
     const ids = children.map(txidOf);
-    const closure = await this.foreignPlan(batch, ids, graph.beef);
+    const closure = await this.foreignPlan(snapshot, batch, ids, beef);
+    if (local.some(({ txidHex }) => !closure.some((member) => member.txidHex === txidHex))) {
+      throw new WalletError('invalid-format', 'an explicit local root is outside the authorized extension');
+    }
     const rootFacts = new Map(roots.map((row) => [txidOf(hexToBytes(row.rootTxHex)), row]));
     for (const previous of Object.values(batches)) {
       for (const row of previous.foreign?.roots ?? []) {
@@ -879,12 +909,25 @@ export class ProtectedPayments {
     }
     for (const member of closure) {
       await rt.checkBroadcastInputs(member.signedTx, member.txidHex);
-      if (!member.foreign) await rt._requireApproval({ origin, action: 'createPayment', satoshis: member.budget });
+      if (!member.foreign) await rt._requireApproval({
+        origin, action: 'createPayment', satoshis: member.budget, protectedRoots: member.protectedRoots,
+      });
     }
     await rt.store.commitCas(snapshot.version, snapshot.stateBytes, [], {
       ...snapshot.metadata, [BATCH_KEY]: { ...batches, [reference]: batch },
     });
     return { reference, txids: ids };
+  }
+
+  async addLocalRootEvidence({ record, entry }, beef) {
+    const rt = this.runtime;
+    const funding = await rt.chain.getInputBeef(bytesToHex(record.anchor.txid));
+    if (funding?.length) beef = beef ? requireOk(consumer.mergeBeef(beef, funding), 'merge local root funding').beef : funding;
+    if (!beef?.length) throw new WalletError('missing-dependency', 'protected graph has no funding BEEF');
+    if (entry.callerBeefHex) {
+      beef = requireOk(consumer.mergeBeef(beef, hexToBytes(entry.callerBeefHex)), 'merge caller funding ancestry').beef;
+    }
+    return this.addGraphMember(beef, record.rootTx);
   }
 
   async exportGraph({ reference, origin = this.runtime.defaultOrigin }) {
@@ -897,17 +940,10 @@ export class ProtectedPayments {
       await this.batchPlan(snapshot, batch, batch.children.map((raw) => txidOf(hexToBytes(raw))), hexToBytes(batch.beefHex));
     }
     const children = (batch?.children ?? []).map(hexToBytes);
-    if (batch?.foreign) {
-      const { roots, ancestors } = batch.foreign;
-      return {
-        roots: roots.map((row) => ({
-          rootTx: hexToBytes(row.rootTxHex), statementBytes: hexToBytes(row.statementHex), signer: row.signer, signature: row.signature,
-        })),
-        ancestors: [...ancestors.map(hexToBytes), ...children],
-        beef: children.reduce((beef, child) => this.addGraphMember(beef, child), hexToBytes(batch.beefHex)),
-      };
-    }
-    const roots = [];
+    const roots = (batch?.foreign?.roots ?? []).map((row) => ({
+      rootTx: hexToBytes(row.rootTxHex), statementBytes: hexToBytes(row.statementHex), signer: row.signer, signature: row.signature,
+    }));
+    const ancestors = [...(batch?.foreign?.ancestors ?? []).map(hexToBytes), ...children];
     let beef = batch ? hexToBytes(batch.beefHex) : null;
     const records = protectedRecords(snapshot.metadata);
     for (const key of batch?.roots ?? [reference]) {
@@ -932,31 +968,45 @@ export class ProtectedPayments {
         rootTx: record.rootTx, statementBytes: new TextEncoder().encode(JSON.stringify(carrier.statement)),
         signer: carrier.signer, signature: carrier.signature,
       });
-      if (!batch) {
-        beef = await rt.chain.getInputBeef(bytesToHex(record.anchor.txid));
-        if (!beef?.length) throw new WalletError('missing-dependency', 'protected graph has no funding BEEF');
-        if (entry.callerBeefHex) {
-          beef = requireOk(consumer.mergeBeef(beef, hexToBytes(entry.callerBeefHex)), 'merge foreign funding ancestry').beef;
-        }
-      }
-      beef = this.addGraphMember(beef, record.rootTx);
+      beef = batch ? this.addGraphMember(beef, record.rootTx) : await this.addLocalRootEvidence({ record, entry }, beef);
     }
-    return { roots, ancestors: children, beef: children.reduce((merged, child) => this.addGraphMember(merged, child), beef) };
+    return { roots, ancestors, beef: children.reduce((merged, child) => this.addGraphMember(merged, child), beef) };
   }
 
-  async batchPlan(snapshot, batch, requested, beef) {
-    if (batch.foreign) return this.foreignPlan(batch, requested, beef);
-    const rt = this.runtime;
+  localBatchRoots(snapshot, batch) {
     const entries = protectedRecords(snapshot.metadata);
-    const roots = batch.roots.map((reference) => {
-      const entry = entries[reference];
+    return batch.roots.map((reference) => {
+      const entry = Object.hasOwn(entries, reference) && entries[reference];
       if (!entry?.batch || entry.origin !== batch.origin) {
         throw new WalletError('permission-denied', 'protected batch requires an authorized batch root');
       }
       const recordBytes = hexToBytes(entry.recordHex);
       const record = wallet.decodeProtectedPayment(recordBytes);
-      return { reference, txidHex: txidOf(record.rootTx), signedTx: record.rootTx, recordBytes, amount: BigInt(entry.amount) };
+      return {
+        reference, entry, record, txidHex: txidOf(record.rootTx), signedTx: record.rootTx, recordBytes,
+        amount: BigInt(entry.amount), mode: record.mode, deadline: record.deadline,
+      };
     });
+  }
+
+  batchMembers(plan, members) {
+    return plan.members.map(({ txid, roots }) => {
+      const txidHex = bytesToHex(txid);
+      let budget = 0n;
+      const protectedRoots = roots.map((id) => {
+        const rootId = bytesToHex(id);
+        const root = members.get(rootId);
+        budget += root.amount;
+        return { txidHex: rootId, mode: root.mode, deadline: root.deadline, foreign: root.foreign === true };
+      });
+      return { txidHex, ...members.get(txidHex), budget, protectedRoots };
+    });
+  }
+
+  async batchPlan(snapshot, batch, requested, beef) {
+    if (batch.foreign) return this.foreignPlan(snapshot, batch, requested, beef);
+    const rt = this.runtime;
+    const roots = this.localBatchRoots(snapshot, batch);
     const children = batch.children.map(hexToBytes);
     const members = new Map(roots.map((root) => [root.txidHex, root]));
     for (const signedTx of children) members.set(txidOf(signedTx), { signedTx });
@@ -965,11 +1015,7 @@ export class ProtectedPayments {
       requested: requested.map(hexToBytes), beef, spv: await rt.chain.getSpvOptions('beef', { beefBytes: beef }),
       ...await this.clock(),
     }), 'validate protected batch ancestry');
-    return plan.members.map(({ txid, roots: inherited }) => {
-      const txidHex = bytesToHex(txid);
-      const budget = inherited.reduce((total, rootId) => total + members.get(bytesToHex(rootId)).amount, 0n);
-      return { txidHex, ...members.get(txidHex), budget };
-    });
+    return this.batchMembers(plan, members);
   }
 
   async retainBatch({ reference, roots, children, beef, origin = this.runtime.defaultOrigin }) {
@@ -1014,7 +1060,9 @@ export class ProtectedPayments {
     const closure = await this.batchPlan(snapshot, batch, sendWith, evidence);
     for (const member of closure) {
       await rt.checkBroadcastInputs(member.signedTx, member.txidHex);
-      if (!member.foreign) await rt._requireApproval({ origin, action: 'createPayment', satoshis: member.budget });
+      if (!member.foreign) await rt._requireApproval({
+        origin, action: 'createPayment', satoshis: member.budget, protectedRoots: member.protectedRoots,
+      });
     }
     const intent = {
       requested: [...sendWith], ordered: closure.map(({ txidHex }) => txidHex),

@@ -713,6 +713,7 @@ export interface ApprovalRequest {
   action: 'listOutputs' | 'createPayment' | 'createReceiveAddress' | 'abortAction' | 'internalize' | 'signMessage' | 'encryptMessage';
   basket?: string | null;
   satoshis?: bigint;
+  protectedRoots?: Array<{ txidHex: string; mode: 'timestamp' | 'blockheight'; deadline: bigint; foreign: boolean }>;
 }
 
 export interface ApprovalPolicy {
@@ -875,7 +876,7 @@ export declare class WalletRuntime {
     signature: string;
   }>;
   exportProtectedGraph(options: { reference: string; origin?: string }): Promise<ProtectedGraphDelivery>;
-  retainProtectedExtension(options: { reference: string; graph: ProtectedGraphDelivery; children: Uint8Array[]; origin?: string }):
+  retainProtectedExtension(options: { reference: string; graph: ProtectedGraphDelivery; children: Uint8Array[]; localRoots?: string[]; origin?: string }):
     Promise<{ reference: string; txids: string[] }>;
   retainProtectedBatch(options: { reference: string; roots: string[]; children: Uint8Array[]; beef: Uint8Array; origin?: string }):
     Promise<{ reference: string; txids: string[] }>;
