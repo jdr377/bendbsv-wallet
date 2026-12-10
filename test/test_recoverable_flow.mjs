@@ -255,6 +255,24 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     return { txid, txidHex, height, header: hdr, headerId, bumpBytes };
   }
 
+  function detachTip(txidHex) {
+    assert.equal(txStatuses.get(txidHex)?.blockHeight, tipHeight);
+    const tip = headersByHeight.get(tipHeight);
+    headersByHeight.delete(tipHeight);
+    tipHeight -= 1n;
+    tipId = tip.slice(4, 36);
+    timestamp -= 600;
+    bumps.delete(txidHex);
+    txStatuses.delete(txidHex);
+    for (const [outpoint, spender] of spendsByOutpoint) {
+      if (spender === txidHex) spendsByOutpoint.delete(outpoint);
+    }
+    for (const outputs of utxosByAddr.values()) {
+      const row = outputs.findIndex((output) => output.txidHex === txidHex);
+      if (row !== -1) outputs.splice(row, 1);
+    }
+  }
+
   const peer = {
     headerSync: {
       getTip() {
@@ -324,7 +342,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     },
   };
 
-  return { checkpoint, peer, mineTx, rawTxs, bumps, spendsByOutpoint };
+  return { checkpoint, peer, mineTx, detachTip, rawTxs, bumps, spendsByOutpoint };
 }
 
 /* === TEST 1: Base58Check Codec & Versioned BRC-75 vs BRC-157 Root Key Derivation === */
@@ -1041,9 +1059,11 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   let queuedOnly = false;
   let failOnce = false;
   let loseResponseFor;
+  let intercept;
   const broadcast = sim.peer.broadcaster.broadcast;
   sim.peer.broadcaster.broadcast = async (tx) => {
     sentByWallet.push(toHex(consumer.hash256(tx).digest));
+    if (intercept?.txid === sentByWallet.at(-1)) return intercept.submit();
     if (failOnce) {
       failOnce = false;
       throw new Error('processor connection lost');
@@ -1306,6 +1326,81 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
       address, amountSatoshis: 600n, reference: 'queued-funding', label: 'p nosend expiry seconds 300',
     }), { status: 'missing-dependency' });
     assert.deepEqual(Object.keys((await runtime.store.load()).metadata.protectedPayments177), ['finite-root', 'height-expiry', 'sign-after-restart', 'unused-draft', 'batch-root']);
+
+    stop();
+    const protectedAuthorityStore = new MemoryCasStore();
+    const fencedRuntime = (file) => new WalletRuntime({ store: new FileCasStore(file), keys, chain, protectedAuthorityStore });
+    runtime = fencedRuntime(pathToWallet);
+    stop = runtime.startProtectedPaymentMonitor({ intervalMs });
+    queuedOnly = false;
+    const fenceAddress = await runtime.createReceiveAddress();
+    const fenceDeposit = buildFundingTx(0x7e, [{ satoshis: 5100n, lockingScript: fenceAddress.lockingScript }]);
+    const fenceProof = sim.mineTx(fenceDeposit.rawTx);
+    await headers.syncFrom(sim.peer.headerSync);
+    await runtime.internalizeDeposit({
+      atomicBeef: buildMinedAtomicBeef({ ...fenceDeposit, bumpBytes: fenceProof.bumpBytes }), index: fenceAddress.index,
+    });
+    mineNext = true;
+    const fencedRoot = await runtime.createProtectedPayment({
+      address, amountSatoshis: 510n, reference: 'shared-fence', label: 'p nosend expiry seconds 300',
+    });
+    const competingWriter = fencedRuntime(path.join(tmp, 'fenced-replica.json'));
+    await competingWriter.restoreBackup(await runtime.exportBackup({ includeProtectedState: true }));
+    const stopFenceReplica = competingWriter.startProtectedPaymentMonitor({ intervalMs });
+    const rootReachedProcessor = Promise.withResolvers();
+    const rootResponse = Promise.withResolvers();
+    const fenceBefore = sentByWallet.length;
+    intercept = {
+      txid: fencedRoot.txidHex,
+      submit() {
+        rootReachedProcessor.resolve();
+        return rootResponse.promise;
+      },
+    };
+    try {
+      const send = runtime.publishProtectedPayments({ sendWith: [fencedRoot.txidHex] });
+      await Promise.race([rootReachedProcessor.promise, send.then(() => {
+        throw new Error('protected root never reached the processor');
+      })]);
+      assert.equal((await competingWriter.abortProtectedPayment(fencedRoot.reference)).directive, 'hold');
+      assert.deepEqual(sentByWallet.slice(fenceBefore), [fencedRoot.txidHex]);
+      rootResponse.resolve({ txidHex: fencedRoot.txidHex, accepted: false, rawStatus: 'REJECTED' });
+      assert.equal((await send).sendWithResults[0].status, 'rejected');
+      const revoke = await Promise.all([
+        runtime.abortProtectedPayment(fencedRoot.reference),
+        competingWriter.abortProtectedPayment(fencedRoot.reference),
+      ]);
+      assert.deepEqual(revoke.map(({ directive }) => directive).sort(), ['hold', 'submit-reclaim']);
+      assert.equal(sentByWallet.length, fenceBefore + 2);
+      const coordinatedReclaimId = sentByWallet.at(-1);
+      assert.notEqual(coordinatedReclaimId, fencedRoot.txidHex);
+      const coordinatedReclaim = sim.rawTxs.get(coordinatedReclaimId);
+      const reclaimed = sim.mineTx(coordinatedReclaim);
+      await headers.syncFrom(sim.peer.headerSync);
+      assert.equal((await runtime.reconcileProtectedPayments())
+        .find(({ reference }) => reference === fencedRoot.reference).directive, 'reclaim-won');
+      assert.equal((await competingWriter.reconcileProtectedPayments())
+        .find(({ reference }) => reference === fencedRoot.reference).directive, 'reclaim-won');
+      assert.equal(sentByWallet.length, fenceBefore + 2);
+
+      sim.detachTip(coordinatedReclaimId);
+      sim.mineTx(buildFundingTx(0x7f, [{ satoshis: 2n, lockingScript: fenceAddress.lockingScript }]).rawTx);
+      sim.mineTx(buildFundingTx(0x80, [{ satoshis: 3n, lockingScript: fenceAddress.lockingScript }]).rawTx);
+      const branch = await headers.syncFrom(sim.peer.headerSync);
+      assert.equal(branch.reorgs[0].commonAncestorHeight, reclaimed.height - 1n);
+      const [retryOne, retryTwo] = await Promise.all([
+        runtime.abortProtectedPayment(fencedRoot.reference),
+        competingWriter.abortProtectedPayment(fencedRoot.reference),
+      ]);
+      assert.deepEqual([retryOne.directive, retryTwo.directive].sort(), ['hold', 'submit-reclaim']);
+      assert.deepEqual(sentByWallet.slice(fenceBefore), [fencedRoot.txidHex, coordinatedReclaimId, coordinatedReclaimId]);
+      assert.equal((await runtime.abortProtectedPayment(fencedRoot.reference)).directive, 'hold');
+      assert.equal(sentByWallet.length, fenceBefore + 3);
+    } finally {
+      rootResponse.resolve({ txidHex: fencedRoot.txidHex, rawStatus: 'REJECTED' });
+      stopFenceReplica();
+      intercept = undefined;
+    }
   } finally {
     stop();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -1394,4 +1489,4 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   }
 }
 
-console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok brc177_sync=ok brc177_batch_sync=ok browser_safe=ok');
+console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok brc177_sync=ok brc177_batch_sync=ok brc177_fence=ok brc177_reclaim_reorg=ok browser_safe=ok');

@@ -10,6 +10,7 @@ import {
 const METADATA_KEY = 'protectedPayments177';
 const BATCH_KEY = 'protectedBatches177';
 const SYNC_SCHEMA = 'bendbsv-protected-sync-v1';
+const FENCE_KEY = 'protectedPublisherFences177';
 const ACCEPTED = new Set([
   'ACCEPTED', 'ACCEPTED_BY_NETWORK', 'SEEN_ON_NETWORK', 'SEEN_MULTIPLE_NODES', 'MINED', 'CONFIRMED', 'IMMUTABLE',
 ]);
@@ -610,6 +611,116 @@ export class ProtectedPayments {
     return { sendWithResults };
   }
 
+  publisherFenceKey({ txid, vout }) {
+    const rt = this.runtime;
+    return [rt.network, bytesToHex(rt.keys.identityPub), outpointKey(txid, vout)].join('/');
+  }
+
+  async updatePublisherFence(keys, command, expected) {
+    const store = this.runtime.protectedAuthorityStore;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const snapshot = await store.load();
+      const fences = snapshot.metadata?.[FENCE_KEY] ?? {};
+      const updated = { ...fences };
+      let changed = false;
+      let last;
+      for (const key of keys) {
+        const old = fences[key] ?? '';
+        if (expected !== undefined && old !== expected) return;
+        const decision = wallet.protectedPublisherFence({ state: hexToBytes(old), ...command });
+        if (decision.status === 'invalid-transition' && command.action !== 'claim') continue;
+        requireOk(decision, 'coordinate protected publisher');
+        last = { ...decision, key };
+        // All inputs of a child must be claimed in the same CAS. Root and
+        // reclaim use one slot, where a denied reclaim may record revocation.
+        if (command.action === 'claim' && !decision.granted && keys.length > 1) return last;
+        const current = bytesToHex(decision.state);
+        if (old === current) continue;
+        changed = true;
+        if (current) updated[key] = current;
+        else delete updated[key];
+      }
+      if (!changed) return last;
+      try {
+        await store.commitCas(snapshot.version, snapshot.stateBytes, [], { ...snapshot.metadata, [FENCE_KEY]: updated });
+        return last;
+      } catch (error) {
+        if (error?.code !== 'CAS_CONFLICT' || attempt === 7) throw error;
+      }
+    }
+  }
+
+  async noteMinedReclaim(record, stateBytes) {
+    const rt = this.runtime;
+    if (!rt.protectedAuthorityStore) return;
+    const key = this.publisherFenceKey(record.anchor);
+    const shared = await rt.protectedAuthorityStore.load();
+    const expected = shared.metadata?.[FENCE_KEY]?.[key];
+    if (expected === undefined) return;
+    const txid = hexToBytes(txidOf(record.reclaimTx));
+    const anchor = wallet.decodeWalletState(stateBytes).outputs.find((row) =>
+      row.vout === record.anchor.vout && bytesToHex(row.txid) === bytesToHex(record.anchor.txid));
+    const proof = anchor?.chainSpend;
+    if (!proof || bytesToHex(proof.txid) !== bytesToHex(txid)) return;
+    const canonical = (await rt.headerStore.getCanonicalHeaders([proof.height]))?.[0];
+    if (!canonical || bytesToHex(canonical.id) !== bytesToHex(proof.blockId)) return;
+    await this.updatePublisherFence([key], {
+      action: 'mined', kind: 'reclaim', txid, ticket: new Uint8Array(32),
+      chain: { height: proof.height, blockId: proof.blockId },
+    }, expected);
+  }
+
+  async claimDetachedReclaim(key, request, decision) {
+    const { mined } = decision;
+    if (!mined || bytesToHex(request.txid) !== bytesToHex(mined.txid)) return false;
+    const headerStore = this.runtime.headerStore;
+    const tip = await headerStore.getTip();
+    if (tip.height < mined.height) return false;
+    const canonical = (await headerStore.getCanonicalHeaders([mined.height]))?.[0];
+    if (!canonical || bytesToHex(canonical.id) === bytesToHex(mined.blockId)) return false;
+    const claim = await this.updatePublisherFence([key], {
+      ...request, action: 'retry',
+      chain: { height: mined.height, blockId: canonical.id, detachedId: mined.blockId },
+    }, bytesToHex(decision.state));
+    return claim?.granted === true;
+  }
+
+  async submitProtected(kind, txidHex, tx, anchor, validate) {
+    const rt = this.runtime;
+    if (!rt.protectedAuthorityStore) return rt.chain.broadcast(txidHex, tx);
+    const inputs = anchor ? [anchor] : requireOk(consumer.txInputOutpoints(tx), 'protected publisher inputs').outpoints;
+    const keys = inputs.map((point) => this.publisherFenceKey(point));
+    const request = { kind, txid: hexToBytes(txidHex), ticket: rt.entropy.randomBytes(32) };
+    const decision = await this.updatePublisherFence(keys, { ...request, action: 'claim' });
+    const granted = decision.granted ||
+      (kind === 'reclaim' && await this.claimDetachedReclaim(keys[0], request, decision));
+    if (!granted) {
+      const pending = decision.attempt;
+      if (pending) {
+        const pendingId = bytesToHex(pending.txid);
+        const status = await rt.chain.getStatus(pendingId);
+        if (processorAccepted(status, pendingId)) {
+          await this.updatePublisherFence([decision.key], { ...pending, action: 'accept' });
+        }
+      }
+      return null;
+    }
+    if (validate && !await validate()) {
+      await this.updatePublisherFence(keys, { ...request, action: 'reject' });
+      return { txidHex, rawStatus: 'REJECTED' };
+    }
+    // Network errors leave the durable attempt in flight. Only a response
+    // tied to this call can clear it after rejection. A later positive
+    // processor status can settle the very same transaction.
+    const response = await rt.chain.broadcast(txidHex, tx);
+    if (processorAccepted(response, txidHex)) {
+      await this.updatePublisherFence(keys, { ...request, action: 'accept' });
+    } else if (response?.txidHex === txidHex && response.rawStatus === 'REJECTED') {
+      await this.updatePublisherFence(keys, { ...request, action: 'reject' });
+    }
+    return response;
+  }
+
   async publishQueued(reference) {
     const rt = this.runtime;
     const snapshot = await rt.refreshChainEvidence();
@@ -643,7 +754,12 @@ export class ProtectedPayments {
     });
     let response;
     try {
-      response = await rt.chain.broadcast(txidHex, record.rootTx);
+      response = await this.submitProtected('root', txidHex, record.rootTx, record.anchor, async () => {
+        const ready = wallet.beginProtectedPublication({
+          state: snapshot.stateBytes, recordBytes, txid: hexToBytes(txidHex), consent: true, ...await this.clock(),
+        });
+        return ready.status === 'ok';
+      });
     } catch {
       return { txidHex, status: 'uncertain' };
     }
@@ -815,7 +931,7 @@ export class ProtectedPayments {
         if (!await this.saveBatchStatus(reference, txidHex, 'queued', 'uncertain')) break;
         let response;
         try {
-          response = await rt.chain.broadcast(txidHex, signedTx);
+          response = await this.submitProtected('child', txidHex, signedTx);
         } catch {
           break;
         }
@@ -925,10 +1041,14 @@ export class ProtectedPayments {
         ...snapshot.metadata, [METADATA_KEY]: { ...entries, [reference]: updated },
       });
     }
+    if (next.directive === 'reclaim-won') {
+      await this.noteMinedReclaim(record, next.nextStateBytes);
+    }
     if (next.directive === 'submit-reclaim') {
       const txidHex = txidOf(record.reclaimTx);
       await rt.checkBroadcastInputs(record.reclaimTx, txidHex);
-      await rt.chain.broadcast(txidHex, record.reclaimTx);
+      const response = await this.submitProtected('reclaim', txidHex, record.reclaimTx, record.anchor);
+      if (response === null) return { reference, directive: 'hold', phase };
     }
     return { reference, directive: next.directive, phase };
   }

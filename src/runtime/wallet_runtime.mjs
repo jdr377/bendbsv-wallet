@@ -109,6 +109,7 @@ export class WalletRuntime {
     chain,
     headerStore = null,
     approval = null,
+    protectedAuthorityStore = null,
     entropy = null,
     defaultOrigin = 'wallet://local',
     network = 'mainnet',
@@ -121,6 +122,7 @@ export class WalletRuntime {
       throw new Error('WalletRuntime requires { store, keys, chain } adapters');
     }
     this.store = store;
+    this.protectedAuthorityStore = protectedAuthorityStore;
     this.keys = keys;
     this.chain = chain;
     this.headerStore = headerStore ?? chain.headerStore ?? null;

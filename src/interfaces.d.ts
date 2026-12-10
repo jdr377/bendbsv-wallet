@@ -768,6 +768,8 @@ export type ProtectedPaymentReport = ProtectedPaymentTransition | { reference: s
 export declare class WalletRuntime {
   constructor(options: {
     store: WalletStore;
+    /** Durable linearizable CAS shared by every active protected publisher for this wallet. */
+    protectedAuthorityStore?: Pick<WalletStore, 'load' | 'commitCas'> | null;
     keys: KeyProvider;
     chain: ChainProvider;
     headerStore?: HeaderStore | null;
