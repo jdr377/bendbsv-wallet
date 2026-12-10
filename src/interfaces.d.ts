@@ -757,8 +757,8 @@ export interface WalletDistributionResult {
 
 export interface ProtectedPaymentTransition {
   reference: string;
-  directive: 'hold' | 'submit-reclaim' | 'root-won' | 'reclaim-won' | 'other-won';
-  phase: 'active' | 'revoking' | 'root-observed';
+  directive: 'hold' | 'submit-reclaim' | 'root-won' | 'reclaim-won' | 'other-won' | 'anchor-released';
+  phase: 'active' | 'revoking' | 'root-observed' | 'signable' | 'cancelling' | 'cancelled';
 }
 
 export type ProtectedPaymentReport = ProtectedPaymentTransition | { reference: string; error: string };
@@ -836,6 +836,10 @@ export declare class WalletRuntime {
   startProtectedPaymentMonitor(options?: { intervalMs?: number; onError?: (error: unknown) => void }): () => void;
   createProtectedPayment(options: { address: string; amountSatoshis: bigint; label: string; reference: string; peer?: WalletNetworkPeer | null; origin?: string }):
     Promise<{ reference: string; txidHex: string; signedTx: Uint8Array; atomicBeef: Uint8Array; deadline: bigint; mode: 'timestamp' | 'blockheight' }>;
+  prepareProtectedPayment(options: { address: string; amountSatoshis: bigint; label: string; reference: string; peer?: WalletNetworkPeer | null; origin?: string }):
+    Promise<{ reference: string; signableTransaction: Uint8Array; inputBeef: Uint8Array; deadline: bigint; mode: 'timestamp' | 'blockheight' }>;
+  signProtectedPayment(options: { reference: string; origin?: string; noSend?: true; sendWith?: [] }):
+    ReturnType<WalletRuntime['createProtectedPayment']>;
   reconcileProtectedPayments(): Promise<ProtectedPaymentReport[]>;
   abortProtectedPayment(reference: string, origin?: string): Promise<ProtectedPaymentTransition>;
   sweep(options: WalletDistributionOptions & { address: string }): Promise<WalletDistributionResult & { recipientAddress: string }>;

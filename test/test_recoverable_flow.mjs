@@ -1024,7 +1024,15 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
 {
   const sim = createSimChain({ policySatPerKb: 1000 });
   const headers = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
-  const keys = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '4a') });
+  const custody = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '4a') });
+  const requests = [];
+  const keys = {
+    ...custody,
+    signInput(request) {
+      requests.push(request);
+      return custody.signInput(request);
+    },
+  };
   const intervalMs = 60000;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bend-protected-'));
   const pathToWallet = path.join(tmp, 'wallet.json');
@@ -1114,15 +1122,54 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     assert.equal((await expiryReport()).directive, 'reclaim-won');
     assert.equal(await runtime.getBalance(), beforeProof + 500n);
 
+    mineNext = true;
+    const signedBefore = requests.length;
+    const prepared = await runtime.prepareProtectedPayment({
+      address, amountSatoshis: 450n, reference: 'sign-after-restart', label: 'p nosend expiry seconds 300', peer: sim.peer,
+    });
+    assert.equal(prepared.signableTransaction[41], 0);
+    assert.equal(requests.slice(signedBefore).some((request) =>
+      toHex(request.draftTx) === toHex(prepared.signableTransaction)), false);
+    const submittedBeforeSign = sentByWallet.length;
+    stop();
+    runtime = open();
+    stop = runtime.startProtectedPaymentMonitor({ intervalMs });
+    await assert.rejects(runtime.signProtectedPayment({ reference: prepared.reference, noSend: false }), { status: 'bad-argument' });
+    await assert.rejects(runtime.signProtectedPayment({ reference: prepared.reference, sendWith: ['irrelevant'] }), { status: 'bad-argument' });
+    const signed = await runtime.signProtectedPayment({ reference: prepared.reference });
+    assert.equal(signed.deadline, prepared.deadline);
+    assert.equal(requests.filter((request) => toHex(request.draftTx) === toHex(prepared.signableTransaction)).length, 1);
+    assert.equal(sentByWallet.length, submittedBeforeSign);
+    const signedSpv = await chain.getSpvOptions('atomic', { beefBytes: signed.atomicBeef });
+    assert.equal(consumer.verifySpvAtHeights(signed.atomicBeef, { ...signedSpv, headers: signedSpv.canonicalHeaders }).status, 'ok');
+    await assert.rejects(runtime.signProtectedPayment({ reference: prepared.reference }), { status: 'invalid-transition' });
+
+    mineNext = true;
+    const unsignedHeight = (await headers.getHeight()) + 2n;
+    const unsigned = await runtime.prepareProtectedPayment({
+      address, amountSatoshis: 400n, reference: 'unused-draft', label: `p nosend expiry blockheight ${unsignedHeight}`, peer: sim.peer,
+    });
+    const restrictedBalance = await runtime.getBalance();
+    const beforeUnsignedExpiry = sentByWallet.length;
+    sim.mineTx(buildFundingTx(0x7d, [{ satoshis: 1n, lockingScript: receive.lockingScript }]).rawTx);
+    await headers.syncFrom(sim.peer.headerSync);
+    assert.equal(await headers.getHeight(), unsigned.deadline);
+    const released = (await runtime.reconcileProtectedPayments()).find((item) => item.reference === unsigned.reference);
+    assert.equal(released.directive, 'anchor-released');
+    assert.equal(await runtime.getBalance(), restrictedBalance + 592n);
+    await assert.rejects(runtime.signProtectedPayment({ reference: unsigned.reference }), { status: 'invalid-transition' });
+    assert.equal(sentByWallet.length, beforeUnsignedExpiry);
+    assert.equal(requests.some((request) => toHex(request.draftTx) === toHex(unsigned.signableTransaction)), false);
+
     queuedOnly = true;
     await assert.rejects(runtime.createProtectedPayment({
       address, amountSatoshis: 600n, reference: 'queued-funding', label: 'p nosend expiry seconds 300',
     }), { status: 'missing-dependency' });
-    assert.deepEqual(Object.keys((await runtime.store.load()).metadata.protectedPayments177), ['finite-root', 'height-expiry']);
+    assert.deepEqual(Object.keys((await runtime.store.load()).metadata.protectedPayments177), ['finite-root', 'height-expiry', 'sign-after-restart', 'unused-draft']);
   } finally {
     stop();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 
-console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok browser_safe=ok');
+console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok browser_safe=ok');

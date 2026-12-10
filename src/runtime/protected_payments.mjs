@@ -61,18 +61,23 @@ export class ProtectedPayments {
     return { now: BigInt(Math.floor(Date.now() / 1000)), height: await this.runtime.getHeight() };
   }
 
-  async signSpend(snapshot, source, script, amount, rate, floor, beef, spv, reference, derivation) {
+  buildSpend(source, script, amount, rate, floor) {
     const built = requireOk(consumer.buildDistribution({
       mode: 'sweep', version: 2, satPerKb: rate, dustFloor: floor, outputScripts: [script],
       sources: [{ ...source, unlockingSize: 107 }],
     }), 'build anchor spend');
     if (built.outputTotal !== amount) throw new WalletError('invalid-receipt', 'anchor spend differs from its authorized value');
+    return built.rawTx;
+  }
+
+  async signSpend(snapshot, source, script, amount, rate, floor, beef, spv, reference, derivation) {
+    const draftTx = this.buildSpend(source, script, amount, rate, floor);
     const created = requireOk(wallet.createAction({
-      state: snapshot.stateBytes, reference, draftTx: built.rawTx, inputBeef: beef,
+      state: snapshot.stateBytes, reference, draftTx, inputBeef: beef,
       spv, noSend: true,
     }), 'stage anchor spend for signing');
     const sig = requireOk(await this.runtime.keys.signInput({
-      draftTx: built.rawTx, inputIndex: 0, sourceSatoshis: source.satoshis,
+      draftTx, inputIndex: 0, sourceSatoshis: source.satoshis,
       sourceLockingScript: source.lockingScript, expectedRecipientScript: script,
       expectedRecipientSatoshis: amount, derivation,
     }), 'sign protected anchor spend');
@@ -82,7 +87,7 @@ export class ProtectedPayments {
     }), 'verify signed anchor spend').signedTx;
   }
 
-  async create({ address, amountSatoshis, label, reference, peer = null, origin = this.runtime.defaultOrigin }) {
+  async create({ address, amountSatoshis, label, reference, peer = null, origin = this.runtime.defaultOrigin }, signable = false) {
     const rt = this.runtime;
     if (this.timer === null) throw new WalletError('missing-dependency', 'start the protected-payment monitor before prefunding');
     if (typeof reference !== 'string' || !reference || reference === '__proto__') {
@@ -130,21 +135,19 @@ export class ProtectedPayments {
     const reclaim = rt._deriveIndexedAddress('change', reclaimIndex);
     const reclaimScript = reclaim.lockingScript;
     const derivation = toSignerDerivation(key);
-    const rootTx = await this.signSpend(snapshot, anchorRow, recipientScript, amount, satPerKb, dustFloor, beef, spv,
-      'protected-root', derivation);
+    const rootTx = signable
+      ? this.buildSpend(anchorRow, recipientScript, amount, satPerKb, dustFloor)
+      : await this.signSpend(snapshot, anchorRow, recipientScript, amount, satPerKb, dustFloor, beef, spv,
+        'protected-root', derivation);
     const reclaimTx = await this.signSpend(snapshot, anchorRow, reclaimScript, quoted.reclaimSatoshis, satPerKb, dustFloor, beef, spv,
       'protected-reclaim', derivation);
     const currentSpv = await rt.chain.getSpvOptions('beef', { beefBytes: beef });
-    const sealed = requireOk(wallet.sealProtectedPayment({
+    const seal = signable ? wallet.prepareProtectedPayment : wallet.sealProtectedPayment;
+    const sealed = requireOk(seal({
       ...terms, ...await this.clock(), reclaimScript, state: snapshot.stateBytes, accepted: true,
       anchor, anchorScript: anchorRow.lockingScript, rootTx, reclaimTx, beef, spv: currentSpv,
     }), 'seal protected payment before release');
-    const txidHex = txidOf(rootTx);
-    const rootBeef = new Uint8Array(7 + rootTx.length);
-    rootBeef.set([2, 0, 0xbe, 0xef, 0, 1, 0]);
-    rootBeef.set(rootTx, 7);
-    const merged = requireOk(consumer.mergeBeef(beef, rootBeef), 'assemble protected payment ancestry');
-    const { atomicBeef } = requireOk(consumer.encodeAtomicBeef(hexToBytes(txidHex), merged.beef), 'bind protected payment BEEF');
+    const result = signable ? { signableTransaction: rootTx, inputBeef: beef } : this.delivery(rootTx, beef);
     if (Object.hasOwn(protectedRecords(snapshot.metadata), reference)) {
       throw new WalletError('duplicate-reference', 'protected reference already exists');
     }
@@ -164,17 +167,90 @@ export class ProtectedPayments {
     };
     await rt.store.commitCas(snapshot.version, sealed.nextStateBytes, [], metadata);
     const saved = wallet.decodeProtectedPayment(sealed.recordBytes);
-    return { reference, txidHex, signedTx: rootTx, atomicBeef, deadline: saved.deadline, mode: saved.mode };
+    return { reference, ...result, deadline: saved.deadline, mode: saved.mode };
+  }
+
+  delivery(rootTx, beef) {
+    const txidHex = txidOf(rootTx);
+    const rootBeef = new Uint8Array(7 + rootTx.length);
+    rootBeef.set([2, 0, 0xbe, 0xef, 0, 1, 0]);
+    rootBeef.set(rootTx, 7);
+    const merged = requireOk(consumer.mergeBeef(beef, rootBeef), 'assemble protected payment ancestry');
+    const { atomicBeef } = requireOk(consumer.encodeAtomicBeef(hexToBytes(txidHex), merged.beef), 'bind protected payment BEEF');
+    return { txidHex, signedTx: rootTx, atomicBeef };
+  }
+
+  async complete({ reference, origin = this.runtime.defaultOrigin, noSend = true, sendWith = [] }) {
+    if (noSend !== true || !Array.isArray(sendWith) || sendWith.length) {
+      throw new WalletError('bad-argument', 'protected signing requires noSend and carries no publication request');
+    }
+    const rt = this.runtime;
+    const loaded = await rt.store.load();
+    const entries = protectedRecords(loaded.metadata);
+    if (!Object.hasOwn(entries, reference)) throw new WalletError('unknown-reference', 'protected action');
+    const entry = entries[reference];
+    if (entry.origin !== origin) throw new WalletError('permission-denied', 'protected action origin');
+    await rt._requireApproval({ origin, action: 'createPayment', satoshis: BigInt(entry.amount) });
+
+    // Persist any expiry already reached before consulting custody.
+    const recordBytes = hexToBytes(entry.recordHex);
+    let snapshot = await rt.refreshChainEvidence();
+    let clock = await this.clock();
+    const canSign = wallet.canSignProtectedPayment({ state: snapshot.stateBytes, recordBytes, ...clock });
+    if (canSign.status !== 'ok') {
+      await this.step(reference, false);
+      requireOk(canSign, 'check protected signing deadline');
+    }
+    const record = wallet.decodeProtectedPayment(recordBytes);
+    const [report] = await rt._checkSpends([record.anchor], rt.chain.chainIndexer);
+    if (!report || report.spent) throw new WalletError('outpoint-not-spendable', 'protected funding anchor is unavailable');
+
+    const source = wallet.decodeWalletState(snapshot.stateBytes).outputs.find((row) =>
+      bytesToHex(row.txid) === bytesToHex(record.anchor.txid) && row.vout === record.anchor.vout);
+    const derivation = lookupDerivationForOutput(readRegistryFromMetadata(snapshot.metadata, rt._registryDefaults()), source);
+    if (!derivation) throw new WalletError('missing-dependency', 'protected anchor has no custody derivation');
+    const recipientScript = p2pkhAddressToLockingScript(entry.address, { network: rt.network }).lockingScript;
+    const sig = requireOk(await rt.keys.signInput({
+      draftTx: record.rootTx, inputIndex: 0, sourceSatoshis: source.satoshis,
+      sourceLockingScript: source.lockingScript, expectedRecipientScript: recipientScript,
+      expectedRecipientSatoshis: BigInt(entry.amount), derivation: toSignerDerivation(derivation),
+    }), 'sign held anchor');
+
+    const [confirmed] = await rt._checkSpends([record.anchor], rt.chain.chainIndexer);
+    if (!confirmed || confirmed.spent) throw new WalletError('outpoint-not-spendable', 'protected anchor was spent during signing');
+    const beef = await rt.chain.getInputBeef(bytesToHex(record.anchor.txid));
+    if (!beef?.length) throw new WalletError('missing-dependency', 'protected funding evidence is unavailable');
+    const spv = await rt.chain.getSpvOptions('beef', { beefBytes: beef });
+    snapshot = await rt.refreshChainEvidence();
+    const current = protectedRecords(snapshot.metadata);
+    if (current[reference]?.recordHex !== entry.recordHex) {
+      throw new WalletError('invalid-transition', 'protected action changed during signing');
+    }
+    clock = await this.clock();
+    const next = wallet.completeProtectedPayment({
+      state: snapshot.stateBytes, recordBytes, ...clock, unlockingScript: sig.unlockingScript, beef, spv,
+    });
+    if (next.status === 'invalid-transition') await this.step(reference, false);
+    requireOk(next, 'finalize protected payment');
+    const completed = wallet.decodeProtectedPayment(next.recordBytes);
+    const delivery = this.delivery(completed.rootTx, beef);
+    await rt.store.commitCas(snapshot.version, next.nextStateBytes, [], {
+      ...snapshot.metadata, [METADATA_KEY]: { ...current, [reference]: { ...entry, recordHex: bytesToHex(next.recordBytes) } },
+    });
+    return { reference, ...delivery, deadline: completed.deadline, mode: completed.mode };
   }
 
   async observation(record) {
     const rt = this.runtime;
-    const rootId = txidOf(record.rootTx);
+    const unsigned = record.phase === 'signable' || record.phase === 'cancelling';
+    const rootId = unsigned ? null : txidOf(record.rootTx);
     let status;
-    try {
-      status = await rt.chain.getStatus(rootId);
-    } catch {
-      status = null;
+    if (rootId) {
+      try {
+        status = await rt.chain.getStatus(rootId);
+      } catch {
+        status = null;
+      }
     }
     const known = status?.txidHex === rootId;
     const absent = known && (status.rawStatus === 'NOT_FOUND' || status.detail === 'not found' ||
@@ -184,7 +260,7 @@ export class ProtectedPayments {
     let spv = null;
     try {
       const [report] = await rt._checkSpends([record.anchor], rt.chain.chainIndexer);
-      if (report && !report.spent && absent && observation === 'unknown') {
+      if (report && !report.spent && (absent || unsigned) && observation === 'unknown') {
         observation = 'anchor-unspent';
       }
       if (report?.spent && /^[0-9a-f]{64}$/.test(report.spendingTxidHex ?? '')) {
@@ -206,6 +282,7 @@ export class ProtectedPayments {
     if (revoke && entry.origin !== origin) throw new WalletError('permission-denied', 'protected action origin');
     const recordBytes = hexToBytes(entry.recordHex);
     const record = wallet.decodeProtectedPayment(recordBytes);
+    if (record.phase === 'cancelled') return { reference, directive: 'hold', phase: record.phase };
     const { observation, atomicBeef, spv } = await this.observation(record);
     let state = snapshot.stateBytes;
     if (atomicBeef && spv) {

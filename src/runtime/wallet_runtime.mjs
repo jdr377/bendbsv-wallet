@@ -796,6 +796,14 @@ export class WalletRuntime {
     return this.protectedPayments.create(options);
   }
 
+  prepareProtectedPayment(options) {
+    return this.protectedPayments.create(options, true);
+  }
+
+  signProtectedPayment(options) {
+    return this.protectedPayments.complete(options);
+  }
+
   reconcileProtectedPayments() {
     return this.protectedPayments.tick();
   }
