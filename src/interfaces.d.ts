@@ -85,6 +85,7 @@ export interface ChainProvider {
     context?: { blockHeight?: bigint | null; beefBytes?: Uint8Array | null } | null,
   ): Promise<SpvOptions> | SpvOptions;
   getInputBeef(txidHex: string, policy?: { allowUnconfirmed?: boolean }): Promise<Uint8Array | null> | Uint8Array | null;
+  getStatus?(txidHex: string): Promise<{ txidHex: string; status: TxLifecycleStatus; rawStatus?: string } | null> | { txidHex: string; status: TxLifecycleStatus; rawStatus?: string } | null;
   getConfirmedBeef?(txidHex: string): Promise<Uint8Array | null> | Uint8Array | null;
   /** Canonical archive used to recheck persisted wallet evidence. */
   headerStore?: HeaderStore;
@@ -754,6 +755,14 @@ export interface WalletDistributionResult {
   events: AdapterEvent[];
 }
 
+export interface ProtectedPaymentTransition {
+  reference: string;
+  directive: 'hold' | 'submit-reclaim' | 'root-won' | 'reclaim-won' | 'other-won';
+  phase: 'active' | 'revoking' | 'root-observed';
+}
+
+export type ProtectedPaymentReport = ProtectedPaymentTransition | { reference: string; error: string };
+
 export declare class WalletRuntime {
   constructor(options: {
     store: WalletStore;
@@ -824,6 +833,11 @@ export declare class WalletRuntime {
     recipientAddress: string;
     events: AdapterEvent[];
   }>;
+  startProtectedPaymentMonitor(options?: { intervalMs?: number; onError?: (error: unknown) => void }): () => void;
+  createProtectedPayment(options: { address: string; amountSatoshis: bigint; label: string; reference: string; peer?: WalletNetworkPeer | null; origin?: string }):
+    Promise<{ reference: string; txidHex: string; signedTx: Uint8Array; atomicBeef: Uint8Array; deadline: bigint; mode: 'timestamp' | 'blockheight' }>;
+  reconcileProtectedPayments(): Promise<ProtectedPaymentReport[]>;
+  abortProtectedPayment(reference: string, origin?: string): Promise<ProtectedPaymentTransition>;
   sweep(options: WalletDistributionOptions & { address: string }): Promise<WalletDistributionResult & { recipientAddress: string }>;
   split(options: WalletDistributionOptions & {
     outpoint: { txidHex: string; vout: number };

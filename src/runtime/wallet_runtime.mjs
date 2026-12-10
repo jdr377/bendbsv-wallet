@@ -1,5 +1,6 @@
 import * as consumer from '@bendbsv/core/consumer';
 import * as wallet from '@bendbsv/core/wallet';
+import { ProtectedPayments } from './protected_payments.mjs';
 import {
   pubKeyToP2pkhAddress,
   p2pkhAddressToLockingScript,
@@ -23,6 +24,9 @@ import {
   buildBackupBundle,
   validateBackupBundle,
 } from './derivation_registry.mjs';
+
+const reclaimTag = new TextEncoder().encode('p nosend reclaim');
+const reclaimAwaitingProof = (row) => !row.confirmation && row.tags.some((tag) => bytesEq(tag, reclaimTag));
 
 const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 
@@ -135,6 +139,7 @@ export class WalletRuntime {
     this.defaultSatPerKb = defaultSatPerKb;
     this.minOutputSatoshis = BigInt(minOutputSatoshis);
     this._fundingLockCache = null;
+    this.protectedPayments = new ProtectedPayments(this);
   }
 
   _registryDefaults() {
@@ -461,8 +466,8 @@ export class WalletRuntime {
     const { outpoints } = unwrap(consumer.txInputOutpoints(rawTx), 'txInputOutpoints');
     const snapshot = await this.refreshChainEvidence();
     const confirmedSpenders = new Map(wallet.decodeWalletState(snapshot.stateBytes).outputs
-      .filter((output) => output.chainSpend)
-      .map((output) => [outpointKey(output.txid, output.vout), toHex(output.chainSpend.txid)]));
+      .filter((output) => output.chainSpend || reclaimAwaitingProof(output))
+      .map((output) => [outpointKey(output.txid, output.vout), output.chainSpend ? toHex(output.chainSpend.txid) : 'unconfirmed-reclaim']));
     const sending = txidHex.toLowerCase();
     if (outpoints.some((point) => {
       const known = confirmedSpenders.get(outpointKey(point.txid, point.vout));
@@ -482,7 +487,7 @@ export class WalletRuntime {
     let fundingScript;
     return state.outputs.flatMap((output) => {
       const key = outpointKey(output.txid, output.vout);
-      if (output.status !== 'unspent' || output.chainSpend || noSend.has(toHex(output.txid)) ||
+      if (output.status !== 'unspent' || output.chainSpend || reclaimAwaitingProof(output) || noSend.has(toHex(output.txid)) ||
           (requested && key !== requested) || (sourceBasket && !bytesEq(output.basket, sourceBasket))) return [];
       const registered = lookupDerivationForOutput(registry, output);
       if (registered) return [{ ...output, derivation: toSignerDerivation(registered) }];
@@ -569,6 +574,7 @@ export class WalletRuntime {
     recipientLock,
     amountSatoshis,
     distribution = null,
+    trackedRecipient = false,
     basket = null,
     satPerKb = null,
     minOutputSatoshis = null,
@@ -648,6 +654,14 @@ export class WalletRuntime {
     const newOutputs = tracked.map(({ outputIndex }) => ({
       outputIndex, basket: changeBasket, tags: [changeBasket], customInstructions: null,
     }));
+
+    let recipientOutputIndex = null;
+    if (trackedRecipient) {
+      const output = draftOutputs.find((row) => row.satoshis === amount && bytesEq(row.script, recipientLock));
+      if (!output) throw new WalletError('runtime-failed', 'could not locate dedicated funding in wallet draft');
+      recipientOutputIndex = output.index;
+      newOutputs.push({ outputIndex: recipientOutputIndex, basket: 'default' });
+    }
 
     const created = unwrap(wallet.createAction({
       state: snap1.stateBytes,
@@ -759,6 +773,7 @@ export class WalletRuntime {
       fee: signed.fee,
       change: built.change,
       changeOutputIndex,
+      ...(trackedRecipient ? { recipientOutputIndex } : {}),
       changeAddress: changeOutputIndex !== null ? change.address : null,
       changeDerivationIndex: changeOutputIndex !== null ? changeIndex : null,
       signedTx: signed.signedTx,
@@ -771,6 +786,23 @@ export class WalletRuntime {
         })),
       } : {}),
     };
+  }
+
+  startProtectedPaymentMonitor(options) {
+    return this.protectedPayments.start(options);
+  }
+
+  createProtectedPayment(options) {
+    return this.protectedPayments.create(options);
+  }
+
+  reconcileProtectedPayments() {
+    return this.protectedPayments.tick();
+  }
+
+  async abortProtectedPayment(reference, origin = this.defaultOrigin) {
+    await this._requireApproval({ origin, action: 'abortAction' });
+    return this.protectedPayments.step(reference, true, origin);
   }
 
   async sweep({ address, ...options }) {
@@ -1464,7 +1496,7 @@ export class WalletRuntime {
       basket: o.basket ?? new Uint8Array(0),
       tags: o.tags,
       satoshis: o.satoshis,
-      spendable: o.status === 'unspent' && !o.chainSpend && !noSend.has(toHex(o.txid)),
+      spendable: o.status === 'unspent' && !o.chainSpend && !reclaimAwaitingProof(o) && !noSend.has(toHex(o.txid)),
       createdAt: BigInt(idx + 1),
     }));
     const listed = unwrap(wallet.listOutputs({

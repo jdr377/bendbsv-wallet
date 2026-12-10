@@ -63,6 +63,7 @@ export function createPeerChainProvider({
     requiresFundingEvidence: true,
     chainIndexer: peer.chainIndexer,
     headerStore,
+    getStatus: peer.broadcaster?.getStatus ? (txid) => peer.broadcaster.getStatus(txid) : undefined,
 
     async getSpvOptions(mode, context = null) {
       if (context?.beefBytes?.length) return evidenceContext(mode, context.beefBytes);

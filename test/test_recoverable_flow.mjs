@@ -1020,4 +1020,109 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   assert.equal(store.load().outbox.length, 3);
 }
 
-console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok browser_safe=ok');
+/* === M4: Finite protected funding, restart, early revoke, and proved reclaim === */
+{
+  const sim = createSimChain({ policySatPerKb: 1000 });
+  const headers = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
+  const keys = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '4a') });
+  const intervalMs = 60000;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bend-protected-'));
+  const pathToWallet = path.join(tmp, 'wallet.json');
+  const sentByWallet = [];
+  let mineNext = true;
+  let queuedOnly = false;
+  let failOnce = false;
+  const broadcast = sim.peer.broadcaster.broadcast;
+  sim.peer.broadcaster.broadcast = async (tx) => {
+    sentByWallet.push(toHex(consumer.hash256(tx).digest));
+    if (failOnce) {
+      failOnce = false;
+      throw new Error('processor connection lost');
+    }
+    if (queuedOnly) return { accepted: true, txidHex: sentByWallet.at(-1), status: 'unproven', rawStatus: 'QUEUED' };
+    const response = broadcast(tx);
+    if (mineNext) {
+      mineNext = false;
+      sim.mineTx(tx);
+      await headers.syncFrom(sim.peer.headerSync);
+    }
+    return response;
+  };
+  const chain = createPeerChainProvider({ headerStore: headers, peer: sim.peer });
+  const open = () => new WalletRuntime({ store: new FileCasStore(pathToWallet), keys, chain });
+  let runtime = open();
+  let stop = runtime.startProtectedPaymentMonitor({ intervalMs });
+  try {
+    const receive = await runtime.createReceiveAddress();
+    const initial = buildFundingTx(0x7b, [{ satoshis: 12001n, lockingScript: receive.lockingScript }]);
+    const mined = sim.mineTx(initial.rawTx);
+    await headers.syncFrom(sim.peer.headerSync);
+    await runtime.internalizeDeposit({
+      atomicBeef: buildMinedAtomicBeef({ ...initial, bumpBytes: mined.bumpBytes }), index: receive.index,
+    });
+    const recipient = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '4b') });
+    const address = pubKeyToP2pkhAddress(recipient.identityPub, 'mainnet');
+    const root = await runtime.createProtectedPayment({
+      address, amountSatoshis: 600n, reference: 'finite-root', label: 'p nosend expiry seconds 300', peer: sim.peer,
+    });
+    assert.equal(sentByWallet.length, 1);
+    assert.equal(sim.rawTxs.has(root.txidHex), false);
+    const checked = await chain.getSpvOptions('atomic', { beefBytes: root.atomicBeef });
+    assert.equal(consumer.verifySpvAtHeights(root.atomicBeef, { ...checked, headers: checked.canonicalHeaders }).status, 'ok');
+    stop();
+
+    runtime = open();
+    stop = runtime.startProtectedPaymentMonitor({ intervalMs });
+    const balance = await runtime.getBalance();
+    assert.equal((await runtime.reconcileProtectedPayments())[0].directive, 'hold');
+    assert.equal((await runtime.abortProtectedPayment('finite-root')).directive, 'submit-reclaim');
+    assert.equal(sentByWallet.length, 2);
+    const reclaimId = sentByWallet[1];
+    assert.notEqual(root.txidHex, reclaimId);
+    assert.equal(await runtime.getBalance(), balance);
+    const reclaimTx = sim.rawTxs.get(reclaimId);
+    const proved = sim.mineTx(reclaimTx);
+    await headers.syncFrom(sim.peer.headerSync);
+    assert.equal((await runtime.reconcileProtectedPayments())[0].directive, 'reclaim-won');
+    assert.equal(await runtime.getBalance(), balance + 600n);
+    const credited = wallet.decodeWalletState((await runtime.store.load()).stateBytes).outputs.find((row) => toHex(row.txid) === reclaimId);
+    assert.equal(credited.confirmation.height, proved.height);
+    assert.equal(sentByWallet.length, 2);
+
+    mineNext = true;
+    const deadline = await headers.getHeight() + 2n;
+    const expiring = await runtime.createProtectedPayment({
+      address, amountSatoshis: 500n, reference: 'height-expiry',
+      label: `p nosend expiry blockheight ${deadline}`, peer: sim.peer,
+    });
+    const expiryReport = async () => (await runtime.reconcileProtectedPayments())
+      .find((result) => result.reference === 'height-expiry');
+    assert.equal((await expiryReport()).directive, 'hold');
+    assert.equal(sentByWallet.length, 3);
+    sim.mineTx(buildFundingTx(0x7c, [{ satoshis: 1n, lockingScript: receive.lockingScript }]).rawTx);
+    await headers.syncFrom(sim.peer.headerSync);
+    assert.equal(await headers.getHeight(), expiring.deadline);
+    failOnce = true;
+    assert.equal((await expiryReport()).error, 'protected-monitor-failed');
+    assert.equal((await expiryReport()).directive, 'submit-reclaim');
+    assert.equal(sentByWallet.length, 5);
+    assert.equal(sentByWallet[3], sentByWallet[4]);
+    assert.equal(sim.rawTxs.has(expiring.txidHex), false);
+    const beforeProof = await runtime.getBalance();
+    sim.mineTx(sim.rawTxs.get(sentByWallet[4]));
+    await headers.syncFrom(sim.peer.headerSync);
+    assert.equal((await expiryReport()).directive, 'reclaim-won');
+    assert.equal(await runtime.getBalance(), beforeProof + 500n);
+
+    queuedOnly = true;
+    await assert.rejects(runtime.createProtectedPayment({
+      address, amountSatoshis: 600n, reference: 'queued-funding', label: 'p nosend expiry seconds 300',
+    }), { status: 'missing-dependency' });
+    assert.deepEqual(Object.keys((await runtime.store.load()).metadata.protectedPayments177), ['finite-root', 'height-expiry']);
+  } finally {
+    stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok browser_safe=ok');
