@@ -109,7 +109,7 @@ export function createCompanionSignerDevice({
 
     signInput({
       draftTx, inputIndex, sourceSatoshis, sourceLockingScript,
-      expectedRecipientScript = null, expectedRecipientSatoshis = null,
+      expectedRecipientScript = null, expectedRecipientSatoshis = null, expectedOutputs = null,
       derivation = null, totalInputSatoshis = null,
     }) {
       const inspected = consumer.inspectRawTx(draftTx);
@@ -127,6 +127,10 @@ export function createCompanionSignerDevice({
           (o) => o.satoshis === expectedRecipientSatoshis && bytesEq(o.script, expectedRecipientScript),
         );
         if (!matched) return { status: 'signer-recipient-mismatch' };
+      }
+      if (expectedOutputs && (expectedOutputs.length !== outputs.length || outputs.some((output, index) =>
+        output.satoshis !== expectedOutputs[index].satoshis || !bytesEq(output.script, expectedOutputs[index].lockingScript)))) {
+        return { status: 'signer-recipient-mismatch' };
       }
       if (typeof confirmSpend === 'function' && !confirmSpend({ outputs, fee })) {
         return { status: 'signer-user-rejected' };

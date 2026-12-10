@@ -476,13 +476,14 @@ export class WalletRuntime {
     }
   }
 
-  _spendCandidates(state, registry, outpoint) {
+  _spendCandidates(state, registry, outpoint, sourceBasket) {
     const requested = outpoint ? outpointKey(outpoint.txidHex, outpoint.vout) : null;
     const noSend = new Set(state.noSendTxids.map(toHex));
     let fundingScript;
     return state.outputs.flatMap((output) => {
       const key = outpointKey(output.txid, output.vout);
-      if (output.status !== 'unspent' || output.chainSpend || noSend.has(toHex(output.txid)) || (requested && key !== requested)) return [];
+      if (output.status !== 'unspent' || output.chainSpend || noSend.has(toHex(output.txid)) ||
+          (requested && key !== requested) || (sourceBasket && !bytesEq(output.basket, sourceBasket))) return [];
       const registered = lookupDerivationForOutput(registry, output);
       if (registered) return [{ ...output, derivation: toSignerDerivation(registered) }];
       fundingScript ??= this._getFundingLockScript();
@@ -492,13 +493,13 @@ export class WalletRuntime {
     });
   }
 
-  async _fundDraft(candidates, options, allowUnconfirmed) {
+  async _fundDraft(candidates, { distribution = null, ...options }, allowUnconfirmed) {
     const proofRequired = this.chain.requiresFundingEvidence === true;
     const proofs = new Map();
     let eligible = candidates;
     let unavailableEvidence = null;
     while (eligible.length) {
-      const draft = consumer.buildTx({
+      const request = {
         ...options,
         sources: eligible.map((source) => ({
           txid: source.txid,
@@ -509,9 +510,12 @@ export class WalletRuntime {
           lockingScript: source.lockingScript,
           groupKey: new Uint8Array([1]),
         })),
-      });
+      };
+      const draft = distribution
+        ? consumer.buildDistribution({ ...request, ...distribution })
+        : consumer.buildTx(request);
       if (draft.status === 'insufficient-funds' && unavailableEvidence?.status === 'untrusted-anchor') throw unavailableEvidence;
-      const built = unwrap(draft, 'buildTx');
+      const built = unwrap(draft, distribution ? 'buildDistribution' : 'buildTx');
       const offered = new Map(eligible.map((output) => [outpointKey(output.txid, output.vout), output]));
       const { outpoints } = unwrap(consumer.txInputOutpoints(built.rawTx), 'txInputOutpoints');
       const selected = outpoints.map((input) => offered.get(outpointKey(input.txid, input.vout)));
@@ -541,8 +545,9 @@ export class WalletRuntime {
         inputBeef = inputBeef ? unwrap(consumer.mergeBeef(inputBeef, beef), 'mergeBeef').beef : beef;
       }
       if (proofRequired && missing.size) {
-        eligible = eligible.filter((output) => !missing.has(toHex(output.txid)));
         unavailableEvidence ??= new WalletError('missing-dependency', 'selected funding has no usable BEEF evidence');
+        if (distribution && allowUnconfirmed) throw unavailableEvidence;
+        eligible = eligible.filter((output) => !missing.has(toHex(output.txid)));
         if (!eligible.length) throw unavailableEvidence;
         continue;
       }
@@ -559,10 +564,12 @@ export class WalletRuntime {
     throw new WalletError('insufficient-funds', 'no spendable funding outputs');
   }
 
-  async _sendOutput({
+  async _executeSpend({
     reference = null,
     recipientLock,
     amountSatoshis,
+    distribution = null,
+    basket = null,
     satPerKb = null,
     minOutputSatoshis = null,
     changeBasket = 'change',
@@ -574,17 +581,17 @@ export class WalletRuntime {
     allowUnconfirmed = true,
     noSend = false,
   }) {
-    const amount = BigInt(amountSatoshis);
-    await this._requireApproval({ origin, action: 'createPayment', satoshis: amount });
+    const amount = distribution ? null : BigInt(amountSatoshis);
+    if (amount !== null) await this._requireApproval({ origin, action: 'createPayment', satoshis: amount });
 
     const policy = await this.getFeePolicy({ peer });
     const effectiveSatPerKb = satPerKb ?? policy.satPerKb;
     const effectiveMinOut = minOutputSatoshis != null ? BigInt(minOutputSatoshis) : policy.minOutputSatoshis;
-    if (amount < effectiveMinOut) {
+    if (amount !== null && amount < effectiveMinOut) {
       throw new WalletError('bad-argument', `amountSatoshis (${amount}) is below minOutputSatoshis (${effectiveMinOut})`);
     }
 
-    const ref = reference ?? `pay-${toHex(this.entropy.randomBytes(6))}`;
+    const ref = reference ?? `${distribution?.mode ?? 'pay'}-${toHex(this.entropy.randomBytes(6))}`;
 
     // 1. Load scoped working set + derivation registry from CAS store
     const snap1 = await this.refreshChainEvidence();
@@ -592,42 +599,55 @@ export class WalletRuntime {
     const registry1 = readRegistryFromMetadata(snap1.metadata, this._registryDefaults());
 
     const indexer = chainIndexer ?? peer?.chainIndexer ?? this.chain.chainIndexer;
+    const sourceBasket = typeof basket === 'string' ? new TextEncoder().encode(basket) : basket;
     const candidates = await this._excludeReportedSpends(
-      this._spendCandidates(state1, registry1, outpoint), indexer,
+      this._spendCandidates(state1, registry1, outpoint, sourceBasket), indexer,
     );
     if (candidates.length === 0 && outpoint) {
       throw new WalletError('outpoint-not-spendable', 'requested outpoint is unavailable');
     }
+    const ownedCount = distribution?.outputCount ?? 0;
     const changeIndex = registry1.nextChangeIndex;
-    const changeDerived = this._deriveIndexedAddress('change', changeIndex);
+    const deriveChange = (_, offset) => {
+      const index = changeIndex + offset;
+      return { index, ...this._deriveIndexedAddress('change', index) };
+    };
+    const destinations = Array.from({ length: ownedCount }, deriveChange);
+    const change = distribution ? null : deriveChange(null, 0);
+    const outputScripts = ownedCount ? destinations.map((entry) => entry.lockingScript) : [recipientLock];
     const { built, selected, inputBeef, explicitSources } = await this._fundDraft(candidates, {
       version: 2,
       locktime: 0,
       satPerKb: effectiveSatPerKb,
       dustFloor: effectiveMinOut,
       maxAttempts: 8,
-      changeScript: changeDerived.lockingScript,
-      secret: this.entropy.randomBytes(32),
-      recipients: [{ satoshis: amount, lockingScript: recipientLock }],
+      changeScript: change?.lockingScript,
+      secret: distribution ? undefined : this.entropy.randomBytes(32),
+      recipients: distribution ? undefined : [{ satoshis: amount, lockingScript: recipientLock }],
+      distribution: distribution ? { mode: distribution.mode, outputScripts } : null,
     }, allowUnconfirmed);
+    if (distribution) {
+      await this._requireApproval({ origin, action: 'createPayment', basket, satoshis: built.inputTotal });
+    }
 
-    // Inspect draft outputs so we record the exact change outputIndex even if buildTx shuffles outputs.
     const draftOutputs = parseRawTxOutputs(built.rawTx);
+    const tracked = destinations.map((destination) => {
+      const output = draftOutputs.find((row) => bytesEq(row.script, destination.lockingScript));
+      if (!output) throw new WalletError('runtime-failed', 'could not locate wallet distribution output');
+      return { ...destination, outputIndex: output.index, satoshis: output.satoshis };
+    });
     let changeOutputIndex = null;
-    if (built.change > 0n) {
-      const match = draftOutputs.find(
-        (o) => o.satoshis === built.change && bytesEq(o.script, changeDerived.lockingScript),
-      );
-      if (!match) {
-        throw new WalletError('runtime-failed', 'could not locate change output in buildTx draft');
-      }
-      changeOutputIndex = match.index;
+    if (change && built.change > 0n) {
+      const output = draftOutputs.find((row) => row.satoshis === built.change && bytesEq(row.script, change.lockingScript));
+      if (!output) throw new WalletError('runtime-failed', 'could not locate change output in buildTx draft');
+      changeOutputIndex = output.index;
+      tracked.push({ ...change, outputIndex: output.index, satoshis: output.satoshis });
     }
 
     const spv = await this.chain.getSpvOptions('beef', { beefBytes: inputBeef });
-    const newOutputs = changeOutputIndex !== null
-      ? [{ outputIndex: changeOutputIndex, basket: changeBasket, tags: [changeBasket], customInstructions: null }]
-      : [];
+    const newOutputs = tracked.map(({ outputIndex }) => ({
+      outputIndex, basket: changeBasket, tags: [changeBasket], customInstructions: null,
+    }));
 
     const created = unwrap(wallet.createAction({
       state: snap1.stateBytes,
@@ -642,22 +662,25 @@ export class WalletRuntime {
     }), 'createAction');
 
     let nextMeta1 = snap1.metadata;
-    if (changeOutputIndex !== null) {
-      registry1.nextChangeIndex = changeIndex + 1;
-      registry1.changeEntries.push({
-        index: changeIndex,
-        address: changeDerived.address,
-        keyId: changeDerived.deriv.keyId,
-        derivationPrefix: changeDerived.deriv.derivationPrefix,
-        derivationSuffix: changeDerived.deriv.derivationSuffix,
-        lockingScriptHex: changeDerived.lockingScriptHex,
-        scriptHashHex: changeDerived.scriptHashHex,
-        createdAt: Date.now(),
-      });
-      registerDerivationRecord(registry1, {
-        lockingScript: changeDerived.lockingScript,
-        derivation: changeDerived.deriv,
-      });
+    if (tracked.length) {
+      const createdAt = Date.now();
+      registry1.nextChangeIndex = changeIndex + tracked.length;
+      for (const destination of tracked) {
+        registry1.changeEntries.push({
+          index: destination.index,
+          address: destination.address,
+          keyId: destination.deriv.keyId,
+          derivationPrefix: destination.deriv.derivationPrefix,
+          derivationSuffix: destination.deriv.derivationSuffix,
+          lockingScriptHex: destination.lockingScriptHex,
+          scriptHashHex: destination.scriptHashHex,
+          createdAt,
+        });
+        registerDerivationRecord(registry1, {
+          lockingScript: destination.lockingScript,
+          derivation: destination.deriv,
+        });
+      }
       nextMeta1 = writeRegistryToMetadata(snap1.metadata, registry1);
     }
     await this.store.commitCas(snap1.version, created.nextStateBytes, [], nextMeta1);
@@ -673,7 +696,8 @@ export class WalletRuntime {
           sourceSatoshis: source.satoshis,
           sourceLockingScript: source.lockingScript,
           expectedRecipientScript: recipientLock,
-          expectedRecipientSatoshis: amount,
+          expectedRecipientSatoshis: amount ?? (distribution?.mode === 'sweep' ? built.outputTotal : null),
+          ...(distribution ? { expectedOutputs: draftOutputs.map(({ script, satoshis }) => ({ lockingScript: script, satoshis })) } : {}),
           derivation: source.derivation,
           totalInputSatoshis: built.inputTotal,
         });
@@ -703,13 +727,15 @@ export class WalletRuntime {
 
     const signedTxidHex = toHex(signed.txid);
     let nextMeta2 = snap2.metadata;
-    if (changeOutputIndex !== null) {
+    if (tracked.length) {
       const registry2 = readRegistryFromMetadata(snap2.metadata, this._registryDefaults());
-      registerDerivationRecord(registry2, {
-        lockingScript: changeDerived.lockingScript,
-        outpoint: outpointKey(signedTxidHex, changeOutputIndex),
-        derivation: changeDerived.deriv,
-      });
+      for (const destination of tracked) {
+        registerDerivationRecord(registry2, {
+          lockingScript: destination.lockingScript,
+          outpoint: outpointKey(signedTxidHex, destination.outputIndex),
+          derivation: destination.deriv,
+        });
+      }
       nextMeta2 = writeRegistryToMetadata(snap2.metadata, registry2);
     }
 
@@ -733,11 +759,37 @@ export class WalletRuntime {
       fee: signed.fee,
       change: built.change,
       changeOutputIndex,
-      changeAddress: changeOutputIndex !== null ? changeDerived.address : null,
+      changeAddress: changeOutputIndex !== null ? change.address : null,
       changeDerivationIndex: changeOutputIndex !== null ? changeIndex : null,
       signedTx: signed.signedTx,
       events: signed.events,
+      ...(distribution ? {
+        inputCount: selected.length,
+        outputSatoshis: built.outputTotal,
+        outputs: tracked.map(({ outputIndex, index, address, satoshis }) => ({
+          outputIndex, derivationIndex: index, address, satoshis,
+        })),
+      } : {}),
     };
+  }
+
+  async sweep({ address, ...options }) {
+    const recipientLock = p2pkhAddressToLockingScript(address, { network: this.network }).lockingScript;
+    const sent = await this._executeSpend({ ...options, recipientLock, distribution: { mode: 'sweep' } });
+    return { ...sent, recipientAddress: address };
+  }
+
+  async split({ outpoint, count, ...options }) {
+    if (!outpoint || typeof outpoint.txidHex !== 'string' || !/^[0-9a-f]{64}$/i.test(outpoint.txidHex) ||
+        !Number.isInteger(outpoint.vout) || outpoint.vout < 0 || outpoint.vout > 0xffffffff ||
+        !Number.isInteger(count) || count < 2 || count > consumer.limits.buildRecipients) {
+      throw new WalletError('bad-argument', 'split requires a valid outpoint and a supported output count of at least two');
+    }
+    return this._executeSpend({ ...options, outpoint, distribution: { mode: 'split', outputCount: count } });
+  }
+
+  async consolidate(options = {}) {
+    return this._executeSpend({ ...options, distribution: { mode: 'consolidate', outputCount: 1 } });
   }
 
   /**
@@ -760,7 +812,7 @@ export class WalletRuntime {
     noSend = false,
   }) {
     const parsed = p2pkhAddressToLockingScript(address, { network: this.network });
-    const res = await this._sendOutput({
+    const res = await this._executeSpend({
       reference,
       recipientLock: parsed.lockingScript,
       amountSatoshis,
@@ -812,7 +864,7 @@ export class WalletRuntime {
     const recipientHash = unwrap(consumer.hash160(brc29Pub), 'hash160(brc29Pub)').digest;
     const recipientLock = unwrap(consumer.p2pkhLockScript(recipientHash), 'p2pkhLockScript(recipient)').script;
 
-    const res = await this._sendOutput({
+    const res = await this._executeSpend({
       reference,
       recipientLock,
       amountSatoshis,

@@ -730,6 +730,30 @@ export declare class WalletError extends Error {
   readonly status: string;
 }
 
+export interface WalletDistributionOptions {
+  basket?: string | Uint8Array | null;
+  changeBasket?: string;
+  satPerKb?: number | null;
+  minOutputSatoshis?: bigint | null;
+  reference?: string;
+  origin?: string;
+  autoBroadcast?: boolean;
+  allowUnconfirmed?: boolean;
+  peer?: WalletNetworkPeer | null;
+  chainIndexer?: ChainIndexer | null;
+}
+
+export interface WalletDistributionResult {
+  txid: Uint8Array;
+  txidHex: string;
+  signedTx: Uint8Array;
+  fee: bigint;
+  inputCount: number;
+  outputSatoshis: bigint;
+  outputs: Array<{ outputIndex: number; derivationIndex: number; address: string; satoshis: bigint }>;
+  events: AdapterEvent[];
+}
+
 export declare class WalletRuntime {
   constructor(options: {
     store: WalletStore;
@@ -800,6 +824,12 @@ export declare class WalletRuntime {
     recipientAddress: string;
     events: AdapterEvent[];
   }>;
+  sweep(options: WalletDistributionOptions & { address: string }): Promise<WalletDistributionResult & { recipientAddress: string }>;
+  split(options: WalletDistributionOptions & {
+    outpoint: { txidHex: string; vout: number };
+    count: number;
+  }): Promise<WalletDistributionResult>;
+  consolidate(options?: WalletDistributionOptions): Promise<WalletDistributionResult>;
   sendBrc29Payment(options: {
     reference?: string;
     recipientPub: Uint8Array;

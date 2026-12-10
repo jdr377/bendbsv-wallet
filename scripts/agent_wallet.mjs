@@ -11,6 +11,9 @@
  *   node scripts/agent_wallet.mjs sync [--peer http://127.0.0.1:18080/1sat] [--header-archive <directory>]
  *   node scripts/agent_wallet.mjs balance
  *   node scripts/agent_wallet.mjs send <p2pkh-address> <satoshis> [--peer http://127.0.0.1:18080/1sat]
+ *   node scripts/agent_wallet.mjs sweep <p2pkh-address> [--basket <name>]
+ *   node scripts/agent_wallet.mjs split <txid> <vout> <count>
+ *   node scripts/agent_wallet.mjs consolidate [--basket <name>]
  *   node scripts/agent_wallet.mjs backup [--out backup.json]
  *   node scripts/agent_wallet.mjs recover --dir <new-directory> --seed-file <seed.local.json> [--backup backup.json] [--peer ...]
  */
@@ -289,6 +292,41 @@ if (cmd === 'init') {
     actionStatus: action.status,
     lastBroadcastStatus: action.lastBroadcastStatus,
   }, null, 2));
+} else if (['sweep', 'split', 'consolidate'].includes(cmd)) {
+  const [destination, outputIndex, count] = positional;
+  if (cmd === 'sweep' && positional.length !== 1) throw new Error('Usage: sweep <p2pkh-address> [--basket <name>]');
+  if (cmd === 'split' && (positional.length !== 3 || !/^[0-9a-f]{64}$/i.test(destination) || !/^\d+$/.test(outputIndex) || !/^\d+$/.test(count))) {
+    throw new Error('Usage: split <txid> <vout> <count>');
+  }
+  if (cmd === 'consolidate' && positional.length !== 0) throw new Error('Usage: consolidate [--basket <name>]');
+  const ctx = await openWalletContext(paths, { peerUrl });
+  try {
+    if (flags['sync-headers']) {
+      await ctx.reconciler.reconcileOnce({ syncHeaders: true, broadcast: false, pollProofs: false });
+    }
+    const options = { autoBroadcast: false, basket: typeof flags.basket === 'string' ? flags.basket : null };
+    let sent;
+    if (cmd === 'sweep') sent = await ctx.runtime.sweep({ ...options, address: destination });
+    else if (cmd === 'split') sent = await ctx.runtime.split({
+      ...options, outpoint: { txidHex: reverseHex(destination), vout: Number(outputIndex) }, count: Number(count),
+    });
+    else sent = await ctx.runtime.consolidate(options);
+    writeBackup(paths.backupFile, await ctx.runtime.exportBackup());
+    await ctx.reconciler.broadcastPending();
+    const action = await ctx.reconciler.getAction(sent.txidHex);
+    console.log(JSON.stringify({
+      txid: reverseHex(sent.txidHex),
+      inputCount: sent.inputCount,
+      feeSatoshis: sent.fee.toString(),
+      outputSatoshis: sent.outputSatoshis.toString(),
+      recipientAddress: sent.recipientAddress,
+      outputs: sent.outputs.map((output) => ({ ...output, satoshis: output.satoshis.toString() })),
+      actionStatus: action?.status,
+      lastBroadcastStatus: action?.lastBroadcastStatus,
+    }, null, 2));
+  } finally {
+    ctx.reconciler.close();
+  }
 } else if (cmd === 'backup') {
   const ctx = await openWalletContext(paths, { peerUrl });
   const backup = await ctx.runtime.exportBackup();
@@ -346,5 +384,5 @@ if (cmd === 'init') {
     balanceSatoshis: rep.balanceSatoshis.toString(),
   }, null, 2));
 } else {
-  console.log('Commands: init | address | sync | balance | send <addr> <sats> | backup | recover');
+  console.log('Commands: init | address | sync | balance | send <addr> <sats> | sweep <addr> | split <txid> <vout> <count> | consolidate | backup | recover');
 }

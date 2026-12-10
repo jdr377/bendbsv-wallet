@@ -953,4 +953,71 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   }
 }
 
-console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok browser_safe=ok');
+/* === M4: Split one proved output, consolidate the fresh outputs, sweep the result === */
+{
+  const sim = createSimChain({ policySatPerKb: 1001 });
+  const headers = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
+  const chain = createPeerChainProvider({ headerStore: headers, peer: sim.peer });
+  const device = createCompanionSignerDevice({ identityPriv: fromHex('00'.repeat(31) + '3a') });
+  const keys = createDelegatedKeyProvider(device);
+  const store = new MemoryCasStore();
+  const origin = 'wallet://distribution-test';
+  let approvals = [];
+  const approval = {
+    authorize(request) {
+      approvals.push(request);
+      return request.origin === origin ? 'authorized' : 'denied';
+    },
+  };
+  const newRuntime = () => new WalletRuntime({ store, keys, chain, approval, defaultOrigin: origin });
+  let runtime = newRuntime();
+  const deposit = await runtime.createReceiveAddress();
+  const funding = buildFundingTx(0x7a, [{ satoshis: 12001n, lockingScript: deposit.lockingScript }]);
+  const mined = sim.mineTx(funding.rawTx);
+  await headers.syncFrom(sim.peer.headerSync);
+  await runtime.internalizeDeposit({
+    atomicBeef: buildMinedAtomicBeef({ ...funding, bumpBytes: mined.bumpBytes }), index: deposit.index,
+  });
+  const fundingOutpoint = { txidHex: funding.txidHex, vout: 0 };
+  const before = store.load();
+  await assert.rejects(runtime.consolidate({ autoBroadcast: false }), { status: 'bad-argument' });
+  await assert.rejects(runtime.split({ outpoint: fundingOutpoint, count: 3, minOutputSatoshis: 5000n }),
+    { status: 'insufficient-funds' });
+  assert.equal(store.load().version, before.version);
+
+  const split = await runtime.split({ outpoint: fundingOutpoint, count: 3, autoBroadcast: false });
+  assert.equal(approvals.at(-1).satoshis, 12001n);
+  assert.equal(split.inputCount, 1);
+  assert.equal(split.outputSatoshis + split.fee, 12001n);
+  assert.equal(split.outputs.length, 3);
+  assert.equal(new Set(split.outputs.map((output) => output.address)).size, 3);
+  assert.equal(split.outputs.reduce((total, output) => total + output.satoshis, 0n), split.outputSatoshis);
+  assert.deepEqual(split.outputs.map((output, index) => output.satoshis - BigInt(index < Number(split.outputSatoshis % 3n))),
+    Array(3).fill(split.outputSatoshis / 3n));
+  sim.mineTx(split.signedTx);
+  await headers.syncFrom(sim.peer.headerSync);
+
+  // Fresh runtime must use the persisted derivations to sign all split inputs.
+  runtime = newRuntime();
+  const consolidated = await runtime.consolidate({ basket: 'change', autoBroadcast: false });
+  assert.equal(consolidated.inputCount, 3);
+  assert.equal(consolidated.outputSatoshis + consolidated.fee, split.outputSatoshis);
+  assert.equal(consolidated.outputs.length, 1);
+  assert.equal(consolidated.outputs[0].derivationIndex, split.outputs[2].derivationIndex + 1);
+  sim.mineTx(consolidated.signedTx);
+  await headers.syncFrom(sim.peer.headerSync);
+
+  const external = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '3b') });
+  const address = pubKeyToP2pkhAddress(external.identityPub, 'mainnet');
+  const swept = await runtime.sweep({ address, autoBroadcast: false });
+  assert.equal(swept.inputCount, 1);
+  assert.equal(swept.outputSatoshis + swept.fee, consolidated.outputSatoshis);
+  assert.deepEqual(swept.outputs, []);
+  assert.equal(swept.recipientAddress, address);
+  const [sweepOutput] = parseTxInputsAndOutputs(swept.signedTx).outputs;
+  assert.equal(lockingScriptToP2pkhAddress(sweepOutput.script, 'mainnet'), address);
+  assert.equal(await runtime.getBalance(), 0n);
+  assert.equal(store.load().outbox.length, 3);
+}
+
+console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok browser_safe=ok');
