@@ -418,6 +418,7 @@ export class WalletReconciler {
       ...sendOpts,
       peer: sendOpts.peer ?? this.peer,
       autoBroadcast: false,
+      noSend,
     });
 
     const snap = await this.runtime.store.load();
@@ -446,6 +447,7 @@ export class WalletReconciler {
       ...sendOpts,
       peer: sendOpts.peer ?? this.peer,
       autoBroadcast: false,
+      noSend,
     });
 
     const snap = await this.runtime.store.load();
@@ -469,8 +471,8 @@ export class WalletReconciler {
   }
 
   /**
-   * Scan active BRC-155 receive addresses via peer.chainIndexer, verify confirmed deposits
-   * via peer.proofSource + HeaderStore + Bend SPV, and internalize idempotently.
+   * Scan active BRC-155 receive addresses and internalize deposits only after Bend verifies
+   * a canonical inclusion proof or the pending transaction's ancestry.
    */
   async syncInboundOnce({ origin = undefined } = {}) {
     if (!this.peer.chainIndexer || !this.peer.proofSource) {
@@ -509,41 +511,38 @@ export class WalletReconciler {
           }
           if (trackedSet.has(opKey) || entry.seen?.includes(opKey)) continue;
 
-          const [rawTx, mp] = await Promise.all([
-            this.peer.proofSource.getRawTx(u.txidHex),
-            this.peer.proofSource.getMerklePath(u.txidHex),
-          ]);
-          if (!(rawTx instanceof Uint8Array) || rawTx.length === 0) continue;
-          if (!mp || !(mp.bumpBytes instanceof Uint8Array) || mp.bumpBytes.length === 0) continue;
+          const txidHex = String(u.txidHex).toLowerCase();
+          const mp = await this.peer.proofSource.getMerklePath?.(txidHex);
+          let atomicBeef;
+          let blockHeight = null;
+          let spvOptions;
+          if (mp?.bumpBytes instanceof Uint8Array && mp.bumpBytes.length > 0) {
+            const rawTx = await this.peer.proofSource.getRawTx?.(txidHex);
+            if (!(rawTx instanceof Uint8Array) || !rawTx.length) continue;
+            const hashed = consumer.hash256(rawTx);
+            if (hashed.status !== 'ok' || bytesToHex(hashed.digest) !== txidHex) continue;
+            blockHeight = readBumpBlockHeight(mp.bumpBytes);
+            if (blockHeight === null) continue;
 
-          const hashed = consumer.hash256(rawTx);
-          if (hashed.status !== 'ok' || bytesToHex(hashed.digest) !== String(u.txidHex).toLowerCase()) continue;
-
-          const blockHeight = readBumpBlockHeight(mp.bumpBytes);
-          if (blockHeight === null) continue;
-          const spvAnchor = await this.headerStore.getSpvAnchorForHeight(blockHeight);
-          if (!spvAnchor) continue;
-
-          const atomicBeef = buildMinedAtomicBeef({
-            txid: hexToBytes(u.txidHex),
-            rawTx,
-            bumpBytes: mp.bumpBytes,
-          });
+            atomicBeef = buildMinedAtomicBeef({ txid: hashed.digest, rawTx, bumpBytes: mp.bumpBytes });
+            const canonicalHeaders = await this.headerStore.getCanonicalHeaders?.([blockHeight]);
+            const anchor = canonicalHeaders ? { canonicalHeaders } : await this.headerStore.getSpvAnchorForHeight(blockHeight);
+            if (!anchor) continue;
+            spvOptions = { mode: 'atomic', ...anchor, flags: this.spvFlags, scriptWork: this.scriptWork };
+          } else {
+            if (!this.runtime.chain.requiresFundingEvidence) continue;
+            const beef = await this.runtime.chain.getInputBeef(txidHex);
+            if (!beef?.length) continue;
+            const encoded = consumer.encodeAtomicBeef(hexToBytes(txidHex), beef);
+            if (encoded.status !== 'ok') continue;
+            atomicBeef = encoded.atomicBeef;
+          }
           const res = await this.runtime.internalizeDeposit({
             atomicBeef,
             outputIndex: u.vout,
             role: 'receive',
             index: entry.index,
-            spvOptions: {
-              mode: 'atomic',
-              baseHeight: spvAnchor.baseHeight,
-              anchor: spvAnchor.anchor,
-              headers: spvAnchor.headers,
-              flags: this.spvFlags,
-              scriptWork: this.scriptWork,
-              minimumFee: 0n,
-              finality: null,
-            },
+            spvOptions,
             ...(origin ? { origin } : {}),
           });
           trackedSet.add(opKey);
@@ -557,10 +556,10 @@ export class WalletReconciler {
           };
           discovered.push(item);
           this._emit({
-            type: 'inbound-confirmed',
+            type: blockHeight === null ? 'inbound-pending' : 'inbound-confirmed',
             txidHex: res.txidHex,
             previousStatus: null,
-            status: 'completed',
+            status: blockHeight === null ? 'unproven' : 'completed',
             blockHeight,
             detail: `internalized ${res.satoshis} sats to ${entry.address} (index ${entry.index})`,
           });
@@ -787,6 +786,7 @@ export class WalletReconciler {
 
       let res;
       try {
+        await this.runtime.checkBroadcastInputs?.(rec.signedTx, rec.txidHex, this.peer.chainIndexer);
         res = await this.peer.broadcaster.broadcast(rec.signedTx);
       } catch (err) {
         // Transient network error: remain 'sending' and keep outbox undelivered for idempotent retry.
@@ -867,6 +867,7 @@ export class WalletReconciler {
       if (!reorgEvent || typeof reorgEvent.commonAncestorHeight !== 'bigint') {
         throw new WalletError('bad-argument', 'handleReorg requires a valid ReorgEvent');
       }
+      await this.runtime.refreshChainEvidence?.();
       const ancestorH = reorgEvent.commonAncestorHeight;
       const downgraded = [];
 
@@ -928,6 +929,9 @@ export class WalletReconciler {
     return this._withLock(async () => {
       await this._ensureLoaded();
       await this._syncFromWalletOutboxLocked();
+      let spendReconciliation;
+      if (pollProofs) spendReconciliation = await this.runtime.reconcileChainSpends?.(this.peer.chainIndexer);
+      else await this.runtime.refreshChainEvidence?.();
 
       let broadcastAttempted = 0;
       let broadcastAccepted = 0;
@@ -1019,6 +1023,7 @@ export class WalletReconciler {
       return {
         headersSynced,
         reorgsObserved,
+        spendReconciliation,
         broadcastAttempted,
         broadcastAccepted,
         promoted,

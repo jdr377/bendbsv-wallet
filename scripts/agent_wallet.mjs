@@ -218,7 +218,7 @@ if (cmd === 'init') {
   writeBackup(paths.backupFile, await ctx.runtime.exportBackup());
   const recRep = await ctx.reconciler.reconcileOnce();
   const inbRep = await ctx.reconciler.syncInboundOnce();
-  const bal = await ctx.runtime.getBalance();
+  const bal = await ctx.runtime.getBalanceBreakdown();
   const height = await ctx.runtime.getHeight();
   const backup = await ctx.runtime.exportBackup();
   writeBackup(paths.backupFile, backup);
@@ -233,14 +233,17 @@ if (cmd === 'init') {
       satoshis: d.satoshis.toString(),
       address: d.address,
       index: d.index,
-      blockHeight: d.blockHeight.toString(),
+      blockHeight: d.blockHeight?.toString() ?? null,
     })),
     inboundErrors: inbRep.errors,
-    balanceSatoshis: bal.toString(),
+    balanceSatoshis: bal.total.toString(),
+    confirmedSatoshis: bal.confirmed.toString(),
+    pendingSatoshis: bal.pending.toString(),
   }, null, 2));
 } else if (cmd === 'balance') {
   const ctx = await openWalletContext(paths, { peerUrl });
   const listed = await ctx.runtime.listOutputs();
+  const balances = await ctx.runtime.getBalanceBreakdown();
   const actions = await ctx.reconciler.listActions();
   const addrs = await ctx.runtime.listReceiveAddresses();
   ctx.reconciler.close();
@@ -248,7 +251,9 @@ if (cmd === 'init') {
     identityPubHex: ctx.derived.identityPubHex,
     keyScheme: ctx.seed.keyScheme,
     spendableOutputs: listed.total,
-    balanceSatoshis: listed.satoshis.toString(),
+    balanceSatoshis: balances.total.toString(),
+    confirmedSatoshis: balances.confirmed.toString(),
+    pendingSatoshis: balances.pending.toString(),
     receiveAddresses: addrs.map((a) => ({ index: a.index, address: a.address, seen: a.seen })),
     trackedActions: actions.map((a) => ({
       txid: reverseHex(a.txidHex),
@@ -263,7 +268,9 @@ if (cmd === 'init') {
     throw new Error('Usage: send <p2pkh-address> <satoshis>');
   }
   const ctx = await openWalletContext(paths, { peerUrl });
-  await ctx.reconciler.reconcileOnce({ syncHeaders: true, broadcast: false, pollProofs: false });
+  if (flags['sync-headers']) {
+    await ctx.reconciler.reconcileOnce({ syncHeaders: true, broadcast: false, pollProofs: false });
+  }
   const sent = await ctx.reconciler.sendToAddress({
     address: recipientAddress,
     amountSatoshis: BigInt(amountRaw),

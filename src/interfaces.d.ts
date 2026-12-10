@@ -1,5 +1,5 @@
 import type { ChainTip } from '@bendbsv/core/consumer';
-import type { SpvOptions, WalletWorkingSet as WalletState, AdapterEvent } from '@bendbsv/core/wallet';
+import type { WalletSpvOptions as SpvOptions, WalletWorkingSet as WalletState, AdapterEvent } from '@bendbsv/core/wallet';
 
 export interface OutboxEntry {
   id: number;
@@ -84,7 +84,12 @@ export interface ChainProvider {
     mode: 'beef' | 'atomic',
     context?: { blockHeight?: bigint | null; beefBytes?: Uint8Array | null } | null,
   ): Promise<SpvOptions> | SpvOptions;
-  getInputBeef(txidHex: string): Promise<Uint8Array | null> | Uint8Array | null;
+  getInputBeef(txidHex: string, policy?: { allowUnconfirmed?: boolean }): Promise<Uint8Array | null> | Uint8Array | null;
+  getConfirmedBeef?(txidHex: string): Promise<Uint8Array | null> | Uint8Array | null;
+  /** Canonical archive used to recheck persisted wallet evidence. */
+  headerStore?: HeaderStore;
+  requiresFundingEvidence?: boolean;
+  chainIndexer?: ChainIndexer;
   broadcast(txidHex: string, signedTx: Uint8Array): Promise<{ accepted: boolean; txidHex: string }> | { accepted: boolean; txidHex: string };
   rememberAtomicBeef?(txidHex: string, atomicBeef: Uint8Array): void;
 }
@@ -285,6 +290,7 @@ export declare class HeaderChainError extends Error {
 export interface HeaderStore {
   getTip(): Promise<ChainTip>;
   getHeight(): Promise<bigint>;
+  hasVerifiedMainnetHistory?(): Promise<boolean>;
   getHeaderForHeight(height: bigint): Promise<Uint8Array | null>;
   getHeaderRecord(height: bigint): Promise<StoredHeaderRecord | null>;
   getCanonicalHeaders?(heights: bigint[]): Promise<Array<{ height: bigint; id: Uint8Array; header: Uint8Array }> | null>;
@@ -323,6 +329,7 @@ export declare class MemoryHeaderStore implements HeaderStore {
   constructor(options?: { checkpoint?: HeaderCheckpoint });
   getTip(): Promise<ChainTip>;
   getHeight(): Promise<bigint>;
+  hasVerifiedMainnetHistory?(): Promise<boolean>;
   getHeaderForHeight(height: bigint): Promise<Uint8Array | null>;
   getHeaderRecord(height: bigint): Promise<StoredHeaderRecord | null>;
   getCanonicalHeaders?(heights: bigint[]): Promise<Array<{ height: bigint; id: Uint8Array; header: Uint8Array }> | null>;
@@ -408,7 +415,7 @@ export interface TrackedAction {
 }
 
 export interface ReconcilerEvent {
-  type: 'status-changed' | 'broadcast-status' | 'proof-rejected' | 'reorg-downgraded' | 'inbound-confirmed';
+  type: 'status-changed' | 'broadcast-status' | 'proof-rejected' | 'reorg-downgraded' | 'inbound-confirmed' | 'inbound-pending';
   txidHex: string;
   previousStatus: ActionStatus | null;
   status: ActionStatus;
@@ -417,7 +424,13 @@ export interface ReconcilerEvent {
   detail?: string;
 }
 
+export interface SpendReconciliationReport {
+  observed: string[];
+  rejected: Array<{ txidHex: string | null; reason: string }>;
+}
+
 export interface ReconcileReport {
+  spendReconciliation?: SpendReconciliationReport;
   headersSynced: bigint;
   reorgsObserved: ReorgEvent[];
   broadcastAttempted: number;
@@ -563,6 +576,8 @@ export declare class WalletReconciler {
     origin?: string;
     noSend?: boolean;
     autoBroadcast?: boolean;
+    /** Defaults to true for peer-backed spending. Pass false for mined funding only. */
+    allowUnconfirmed?: boolean;
   }): Promise<{
     txid: Uint8Array;
     txidHex: string;
@@ -583,6 +598,8 @@ export declare class WalletReconciler {
     origin?: string;
     noSend?: boolean;
     autoBroadcast?: boolean;
+    /** Defaults to true for peer-backed spending. Pass false for mined funding only. */
+    allowUnconfirmed?: boolean;
     outpoint?: { txidHex: string; vout: number } | null;
   }): Promise<{
     txid: Uint8Array;
@@ -603,7 +620,7 @@ export declare class WalletReconciler {
       satoshis: bigint;
       address: string;
       index: number;
-      blockHeight: bigint;
+      blockHeight: bigint | null;
     }>;
     skippedSpent: number;
     errors: Array<{ address: string; index: number; error: string }>;
@@ -765,6 +782,9 @@ export declare class WalletRuntime {
     reference?: string;
     origin?: string;
     autoBroadcast?: boolean;
+    /** Defaults to true for peer-backed spending. Pass false for mined funding only. */
+    allowUnconfirmed?: boolean;
+    noSend?: boolean;
     peer?: WalletNetworkPeer | null;
     chainIndexer?: ChainIndexer | null;
     outpoint?: { txidHex: string; vout: number } | null;
@@ -791,6 +811,9 @@ export declare class WalletRuntime {
     changeBasket?: string;
     origin?: string;
     autoBroadcast?: boolean;
+    /** Defaults to true for peer-backed spending. Pass false for mined funding only. */
+    allowUnconfirmed?: boolean;
+    noSend?: boolean;
     peer?: WalletNetworkPeer | null;
     chainIndexer?: ChainIndexer | null;
     outpoint?: { txidHex: string; vout: number } | null;
@@ -808,6 +831,7 @@ export declare class WalletRuntime {
     senderIdentityKey: Uint8Array;
     events: AdapterEvent[];
   }>;
+  checkBroadcastInputs(rawTx: Uint8Array, txidHex: string, indexer?: ChainIndexer): Promise<void>;
   drainOutbox(): Promise<OutboxEntry[]>;
   receiveBrc29Payment(options: {
     atomicBeef: Uint8Array;
@@ -872,6 +896,8 @@ export declare class WalletRuntime {
     offset?: number;
     origin?: string;
   }): Promise<{ total: number; satoshis: bigint; rows: Array<Record<string, unknown>> }>;
+  reconcileChainSpends(indexer?: ChainIndexer): Promise<SpendReconciliationReport>;
+  getBalanceBreakdown(basket?: string | Uint8Array | null, origin?: string): Promise<{ confirmed: bigint; pending: bigint; total: bigint }>;
   getBalance(basket?: string | null, origin?: string): Promise<bigint>;
   signMessage(options: { message: Uint8Array | string; verifierPub?: Uint8Array | null; origin?: string }): Promise<Uint8Array>;
   verifyMessage(options: { envelope: Uint8Array; message: Uint8Array | string }): Uint8Array;

@@ -90,7 +90,7 @@ function unwrap(result, context) {
  * Layer 3 BRC-100 Wallet Runtime.
  *
  * Delegates 100% of protocol rules, cryptography, Script verification, SPV,
- * BRC-43/77/78, and scoped WST1 state transitions to the installed @bendbsv/core
+ * BRC-43/77/78, and scoped wallet state transitions to the installed @bendbsv/core
  * dependency while coordinating swappable Layer 4 host adapters:
  *   - store:    atomic CAS persistence + durable outbox + atomic derivation metadata
  *   - keys:     BRC-42/43-capable KeyProvider (local or delegated companion signer)
@@ -119,7 +119,7 @@ export class WalletRuntime {
     this.store = store;
     this.keys = keys;
     this.chain = chain;
-    this.headerStore = headerStore;
+    this.headerStore = headerStore ?? chain.headerStore ?? null;
     this.approval = approval ?? { authorize: () => 'authorized' };
     this.entropy = entropy ?? {
       randomBytes(n) {
@@ -208,6 +208,13 @@ export class WalletRuntime {
   }
 
   /** BRC-100 getHeight(): returns canonical Bend-verified tip height. */
+  _observeInternalized(state, atomicBeef, spv) {
+    if (!spv.canonicalHeaders || !this.headerStore?.getCanonicalHeaders) return state;
+    const observed = wallet.observeMined({ state, atomicBeef, spv });
+    if (observed.status === 'missing-spend-evidence') return state;
+    return unwrap(observed, 'observe internalized funding').nextStateBytes;
+  }
+
   async getHeight() {
     if (!this.headerStore) {
       throw new WalletError('missing-dependency', 'WalletRuntime requires headerStore for getHeight()');
@@ -324,57 +331,235 @@ export class WalletRuntime {
     return readRegistryFromMetadata(snap.metadata, this._registryDefaults());
   }
 
-  async _selectSpendableOutput(outputs, { amountSatoshis, satPerKb, outpoint = null, chainIndexer = null }) {
-    let candidates = outputs.filter((o) => o.status === 'unspent');
-    if (outpoint) {
-      const wantTxid = String(outpoint.txidHex).toLowerCase();
-      const wantVout = Number(outpoint.vout);
-      candidates = candidates.filter((o) => toHex(o.txid) === wantTxid && o.vout === wantVout);
-      if (candidates.length === 0) {
-        throw new WalletError('outpoint-not-spendable', `requested outpoint ${wantTxid}.${wantVout} is not unspent`);
+  async _checkSpends(outputs, indexer) {
+    if (!indexer?.getSpends || outputs.length === 0) return null;
+    const requested = outputs.map((o) => ({ txidHex: toHex(o.txid), vout: o.vout }));
+    const results = await indexer.getSpends(requested);
+    if (!Array.isArray(results) || results.length !== requested.length) {
+      throw new WalletError('missing-dependency', 'indexer did not return a complete spend check');
+    }
+    const reports = new Map();
+    for (const result of results) {
+      if (!result || typeof result.spent !== 'boolean') {
+        throw new WalletError('invalid-receipt', 'malformed indexer spend check');
       }
+      reports.set(outpointKey(result.txidHex, result.vout), result);
     }
-    if (candidates.length === 0) {
-      throw new WalletError('insufficient-funds', 'no unspent funding UTXO in working set');
-    }
-
-    // Optional live spend check prevents trying to spend an externally spent UTXO.
-    if (chainIndexer?.getSpends) {
-      try {
-        const spendInfos = await chainIndexer.getSpends(
-          candidates.map((o) => ({ txidHex: toHex(o.txid), vout: o.vout })),
-        );
-        const spentSet = new Set(
-          spendInfos
-            .filter((s) => s && s.spent)
-            .map((s) => outpointKey(s.txidHex, s.vout)),
-        );
-        if (spentSet.size > 0) {
-          candidates = candidates.filter((o) => !spentSet.has(outpointKey(o.txid, o.vout)));
-        }
-      } catch {
-        // Ignore transient indexer error during pre-check; local WST1 state stays authoritative.
-      }
-    }
-
-    if (candidates.length === 0) {
-      throw new WalletError('insufficient-funds', 'all candidate UTXOs are already spent on chain');
-    }
-
-    const estFee = BigInt(Math.max(1, Math.ceil((226 * satPerKb) / 1000)));
-    const target = amountSatoshis + estFee;
-    const sufficient = candidates
-      .filter((o) => o.satoshis >= target)
-      .sort((a, b) => (a.satoshis < b.satoshis ? -1 : a.satoshis > b.satoshis ? 1 : 0));
-    if (sufficient.length > 0) {
-      return sufficient[0];
-    }
-    // Fall back to largest unspent UTXO so Bend buildTx computes exact size/fee and returns insufficient-funds if truly short.
-    candidates.sort((a, b) => (a.satoshis > b.satoshis ? -1 : a.satoshis < b.satoshis ? 1 : 0));
-    return candidates[0];
+    return requested.map((output) => {
+      const key = outpointKey(output.txidHex, output.vout);
+      if (!reports.has(key)) throw new WalletError('missing-dependency', `indexer omitted ${key}`);
+      return reports.get(key);
+    });
   }
 
-  async _sendSingleOutput({
+  async _excludeReportedSpends(outputs, indexer) {
+    const reports = await this._checkSpends(outputs, indexer);
+    return reports ? outputs.filter((_, i) => !reports[i].spent) : outputs;
+  }
+
+  async _updateWalletChainState(transition) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const snapshot = await this.store.load();
+      const stateBytes = await transition(snapshot.stateBytes);
+      if (bytesEq(snapshot.stateBytes, stateBytes)) return snapshot;
+      try {
+        const version = await this.store.commitCas(snapshot.version, stateBytes);
+        return { ...snapshot, version, stateBytes };
+      } catch (error) {
+        if (error?.code !== 'CAS_CONFLICT' || attempt === 3) throw error;
+      }
+    }
+  }
+
+  async refreshChainEvidence() {
+    return this._updateWalletChainState(async (stateBytes) => {
+      const state = wallet.decodeWalletState(stateBytes);
+      const heights = new Set();
+      for (const output of state.outputs) {
+        if (output.confirmation) heights.add(output.confirmation.height);
+        if (output.chainSpend) heights.add(output.chainSpend.height);
+      }
+      if (heights.size === 0) return stateBytes;
+      const headerStore = this.headerStore;
+      if (!headerStore?.getTip || !headerStore?.getCanonicalHeaders) {
+        throw new WalletError('missing-dependency', 'canonical header lookup is required to reconcile stored wallet evidence');
+      }
+
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const tip = await headerStore.getTip();
+        const retained = [...heights].filter((height) => height <= tip.height);
+        const snapshotHeights = [...new Set([...retained, tip.height])].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+        const headers = await headerStore.getCanonicalHeaders(snapshotHeights);
+        const currentTip = await headerStore.getTip();
+        if (tip.height !== currentTip.height || !bytesEq(tip.headerId, currentTip.headerId)) continue;
+        if (!headers || !bytesEq(headers.at(-1)?.id, tip.headerId)) {
+          throw new WalletError('missing-dependency', 'wallet evidence cannot be checked against the canonical header snapshot');
+        }
+        const canonicalHeaders = headers.filter(({ height }) => heights.has(height));
+        return unwrap(wallet.reconcileChain({
+          state: stateBytes, tipHeight: tip.height, canonicalHeaders,
+        }), 'reconcile wallet evidence').nextStateBytes;
+      }
+      throw new WalletError('untrusted-anchor', 'canonical header tip changed during wallet reconciliation');
+    });
+  }
+
+  async reconcileChainSpends(indexer = this.chain.chainIndexer) {
+    const snapshot = await this.refreshChainEvidence();
+    const rejected = [];
+    const observed = [];
+    if (typeof this.chain.getConfirmedBeef !== 'function') return { observed, rejected };
+    const state = wallet.decodeWalletState(snapshot.stateBytes);
+    const noSend = new Set(state.noSendTxids.map(toHex));
+    const pending = state.outputs.filter((o) => !o.confirmation && o.status !== 'spent' &&
+      !o.chainSpend && !noSend.has(toHex(o.txid)));
+    const txids = new Set(pending.map((o) => toHex(o.txid)));
+    const candidates = state.outputs.filter((o) => !o.chainSpend);
+    for (let start = 0; start < candidates.length; start += 64) {
+      try {
+        const reports = await this._checkSpends(candidates.slice(start, start + 64), indexer);
+        for (const report of reports ?? []) {
+          const txid = report.spendingTxidHex?.toLowerCase();
+          if (report.spent && /^[0-9a-f]{64}$/.test(txid)) txids.add(txid);
+        }
+      } catch (error) {
+        rejected.push({ txidHex: null, reason: error.status ?? 'spend-index-unavailable' });
+      }
+    }
+    for (const txidHex of txids) {
+      let atomicBeef;
+      try {
+        atomicBeef = await this.chain.getConfirmedBeef(txidHex);
+      } catch (error) {
+        rejected.push({ txidHex, reason: error.status ?? 'proof-source-unavailable' });
+        continue;
+      }
+      if (!atomicBeef) continue;
+      try {
+        const decoded = unwrap(consumer.decodeAtomicBeef(atomicBeef), 'decode mined wallet evidence');
+        if (toHex(decoded.subjectTxid) !== txidHex) {
+          throw new WalletError('invalid-receipt', 'mined evidence has a different transaction ID');
+        }
+        let changed = false;
+        await this._updateWalletChainState(async (stateBytes) => {
+          const spv = await this.chain.getSpvOptions('atomic', { beefBytes: atomicBeef });
+          const next = unwrap(wallet.observeMined({ state: stateBytes, atomicBeef, spv }), 'observe mined wallet transaction');
+          changed = !bytesEq(stateBytes, next.nextStateBytes);
+          return next.nextStateBytes;
+        });
+        if (changed) observed.push(txidHex);
+      } catch (error) {
+        if (!error.status) throw error;
+        rejected.push({ txidHex, reason: error.status });
+      }
+    }
+    await this.refreshChainEvidence();
+    return { observed, rejected };
+  }
+
+  async checkBroadcastInputs(rawTx, txidHex, indexer = this.chain.chainIndexer) {
+    const { outpoints } = unwrap(consumer.txInputOutpoints(rawTx), 'txInputOutpoints');
+    const snapshot = await this.refreshChainEvidence();
+    const confirmedSpenders = new Map(wallet.decodeWalletState(snapshot.stateBytes).outputs
+      .filter((output) => output.chainSpend)
+      .map((output) => [outpointKey(output.txid, output.vout), toHex(output.chainSpend.txid)]));
+    const sending = txidHex.toLowerCase();
+    if (outpoints.some((point) => {
+      const known = confirmedSpenders.get(outpointKey(point.txid, point.vout));
+      return known && known !== sending;
+    })) {
+      throw new WalletError('outpoint-not-spendable', 'canonical chain has a competing spend');
+    }
+    const reports = await this._checkSpends(outpoints, indexer);
+    if (reports?.some((result) => result.spent && result.spendingTxidHex?.toLowerCase() !== sending)) {
+      throw new WalletError('outpoint-not-spendable', 'indexer reports a competing spend before broadcast');
+    }
+  }
+
+  _spendCandidates(state, registry, outpoint) {
+    const requested = outpoint ? outpointKey(outpoint.txidHex, outpoint.vout) : null;
+    const noSend = new Set(state.noSendTxids.map(toHex));
+    let fundingScript;
+    return state.outputs.flatMap((output) => {
+      const key = outpointKey(output.txid, output.vout);
+      if (output.status !== 'unspent' || output.chainSpend || noSend.has(toHex(output.txid)) || (requested && key !== requested)) return [];
+      const registered = lookupDerivationForOutput(registry, output);
+      if (registered) return [{ ...output, derivation: toSignerDerivation(registered) }];
+      fundingScript ??= this._getFundingLockScript();
+      if (bytesEq(output.lockingScript, fundingScript)) return [{ ...output, derivation: null }];
+      if (requested) throw new WalletError('missing-derivation', `no signing derivation registered for ${key}`);
+      return [];
+    });
+  }
+
+  async _fundDraft(candidates, options, allowUnconfirmed) {
+    const proofRequired = this.chain.requiresFundingEvidence === true;
+    const proofs = new Map();
+    let eligible = candidates;
+    let unavailableEvidence = null;
+    while (eligible.length) {
+      const draft = consumer.buildTx({
+        ...options,
+        sources: eligible.map((source) => ({
+          txid: source.txid,
+          vout: source.vout,
+          satoshis: source.satoshis,
+          unlockingSize: 107,
+          sequence: 0xffffffff,
+          lockingScript: source.lockingScript,
+          groupKey: new Uint8Array([1]),
+        })),
+      });
+      if (draft.status === 'insufficient-funds' && unavailableEvidence?.status === 'untrusted-anchor') throw unavailableEvidence;
+      const built = unwrap(draft, 'buildTx');
+      const offered = new Map(eligible.map((output) => [outpointKey(output.txid, output.vout), output]));
+      const { outpoints } = unwrap(consumer.txInputOutpoints(built.rawTx), 'txInputOutpoints');
+      const selected = outpoints.map((input) => offered.get(outpointKey(input.txid, input.vout)));
+      if (!selected.length || selected.some((output) => !output)) {
+        throw new WalletError('invalid-receipt', 'Bend draft used an unexpected funding source');
+      }
+
+      const missing = new Set();
+      const explicit = new Map();
+      const selectedTxids = new Set(selected.map((output) => toHex(output.txid)));
+      let inputBeef = null;
+      for (const txidHex of selectedTxids) {
+        if (!proofs.has(txidHex)) {
+          try {
+            proofs.set(txidHex, await this.chain.getInputBeef(txidHex, { allowUnconfirmed }));
+          } catch (error) {
+            if (error.status !== 'untrusted-anchor') throw error;
+            unavailableEvidence = error;
+            proofs.set(txidHex, null);
+          }
+        }
+        const beef = proofs.get(txidHex);
+        if (!beef?.length) {
+          missing.add(txidHex);
+          continue;
+        }
+        inputBeef = inputBeef ? unwrap(consumer.mergeBeef(inputBeef, beef), 'mergeBeef').beef : beef;
+      }
+      if (proofRequired && missing.size) {
+        eligible = eligible.filter((output) => !missing.has(toHex(output.txid)));
+        unavailableEvidence ??= new WalletError('missing-dependency', 'selected funding has no usable BEEF evidence');
+        if (!eligible.length) throw unavailableEvidence;
+        continue;
+      }
+      for (const output of selected) {
+        const txid = toHex(output.txid);
+        if (!missing.has(txid)) continue;
+        if (!explicit.has(txid)) explicit.set(txid, { txid: output.txid, outputs: [] });
+        const rows = explicit.get(txid).outputs;
+        while (rows.length <= output.vout) rows.push({ satoshis: 0n, lockingScript: new Uint8Array() });
+        rows[output.vout] = { satoshis: output.satoshis, lockingScript: output.lockingScript };
+      }
+      return { built, selected, inputBeef, explicitSources: [...explicit.values()] };
+    }
+    throw new WalletError('insufficient-funds', 'no spendable funding outputs');
+  }
+
+  async _sendOutput({
     reference = null,
     recipientLock,
     amountSatoshis,
@@ -386,6 +571,8 @@ export class WalletRuntime {
     peer = null,
     chainIndexer = null,
     outpoint = null,
+    allowUnconfirmed = true,
+    noSend = false,
   }) {
     const amount = BigInt(amountSatoshis);
     await this._requireApproval({ origin, action: 'createPayment', satoshis: amount });
@@ -400,35 +587,20 @@ export class WalletRuntime {
     const ref = reference ?? `pay-${toHex(this.entropy.randomBytes(6))}`;
 
     // 1. Load scoped working set + derivation registry from CAS store
-    const snap1 = await this.store.load();
+    const snap1 = await this.refreshChainEvidence();
     const state1 = wallet.decodeWalletState(snap1.stateBytes);
     const registry1 = readRegistryFromMetadata(snap1.metadata, this._registryDefaults());
 
-    const spendable = await this._selectSpendableOutput(state1.outputs, {
-      amountSatoshis: amount,
-      satPerKb: effectiveSatPerKb,
-      outpoint,
-      chainIndexer: chainIndexer ?? peer?.chainIndexer ?? null,
-    });
-
-    // Resolve signing derivation for the selected UTXO BEFORE creating any draft!
-    const derivRec = lookupDerivationForOutput(registry1, spendable);
-    let signerDerivation = null;
-    if (derivRec) {
-      signerDerivation = toSignerDerivation(derivRec);
-    } else if (!bytesEq(spendable.lockingScript, this._getFundingLockScript())) {
-      throw new WalletError(
-        'missing-derivation',
-        `no signing derivation registered for outpoint ${outpointKey(spendable.txid, spendable.vout)}`,
-      );
+    const indexer = chainIndexer ?? peer?.chainIndexer ?? this.chain.chainIndexer;
+    const candidates = await this._excludeReportedSpends(
+      this._spendCandidates(state1, registry1, outpoint), indexer,
+    );
+    if (candidates.length === 0 && outpoint) {
+      throw new WalletError('outpoint-not-spendable', 'requested outpoint is unavailable');
     }
-
-    // Derive fresh deterministic BRC-155 change address (unlinkable & recoverable!)
     const changeIndex = registry1.nextChangeIndex;
     const changeDerived = this._deriveIndexedAddress('change', changeIndex);
-
-    // 2. Build unsigned draft tx via pure Bend buildTx
-    const built = unwrap(consumer.buildTx({
+    const { built, selected, inputBeef, explicitSources } = await this._fundDraft(candidates, {
       version: 2,
       locktime: 0,
       satPerKb: effectiveSatPerKb,
@@ -436,17 +608,8 @@ export class WalletRuntime {
       maxAttempts: 8,
       changeScript: changeDerived.lockingScript,
       secret: this.entropy.randomBytes(32),
-      sources: [{
-        txid: spendable.txid,
-        vout: spendable.vout,
-        satoshis: spendable.satoshis,
-        unlockingSize: 107,
-        sequence: 0xffffffff,
-        lockingScript: spendable.lockingScript,
-        groupKey: new Uint8Array([1]),
-      }],
       recipients: [{ satoshis: amount, lockingScript: recipientLock }],
-    }), 'buildTx');
+    }, allowUnconfirmed);
 
     // Inspect draft outputs so we record the exact change outputIndex even if buildTx shuffles outputs.
     const draftOutputs = parseRawTxOutputs(built.rawTx);
@@ -461,24 +624,10 @@ export class WalletRuntime {
       changeOutputIndex = match.index;
     }
 
-    // 3. Phase 1: wallet.createAction + atomic CAS commit (reserves outpoint + registers change key before signing)
-    const inputBeef = await this.chain.getInputBeef(toHex(spendable.txid));
     const spv = await this.chain.getSpvOptions('beef', { beefBytes: inputBeef });
     const newOutputs = changeOutputIndex !== null
       ? [{ outputIndex: changeOutputIndex, basket: changeBasket, tags: [changeBasket], customInstructions: null }]
       : [];
-
-    // When inputBeef is supplied, Bend extract_beef_bytes_sources populates ALL real outputs
-    // for every vout index (including vout > 0). Only supply explicit sources when inputBeef is absent.
-    let explicitSources = [];
-    if (!inputBeef || inputBeef.length === 0) {
-      const paddedOutputs = [];
-      for (let i = 0; i < spendable.vout; ++i) {
-        paddedOutputs.push({ satoshis: 0n, lockingScript: new Uint8Array(0) });
-      }
-      paddedOutputs.push({ satoshis: spendable.satoshis, lockingScript: spendable.lockingScript });
-      explicitSources = [{ txid: spendable.txid, outputs: paddedOutputs }];
-    }
 
     const created = unwrap(wallet.createAction({
       state: snap1.stateBytes,
@@ -487,8 +636,9 @@ export class WalletRuntime {
       inputBeef: inputBeef ?? new Uint8Array(0),
       spv,
       sources: explicitSources,
-      reserved: [{ txid: spendable.txid, vout: spendable.vout }],
+      reserved: spv.canonicalHeaders ? [] : selected.map(({ txid, vout }) => ({ txid, vout })),
       newOutputs,
+      noSend,
     }), 'createAction');
 
     let nextMeta1 = snap1.metadata;
@@ -512,34 +662,44 @@ export class WalletRuntime {
     }
     await this.store.commitCas(snap1.version, created.nextStateBytes, [], nextMeta1);
 
-    // 4. Spend-bound signing through KeyProvider (local OR isolated companion hardware signer)
-    const sigRes = this.keys.signInput({
-      draftTx: built.rawTx,
-      inputIndex: 0,
-      sourceSatoshis: spendable.satoshis,
-      sourceLockingScript: spendable.lockingScript,
-      expectedRecipientScript: recipientLock,
-      expectedRecipientSatoshis: amount,
-      derivation: signerDerivation,
-      totalInputSatoshis: spendable.satoshis,
-    });
-    if (!sigRes || sigRes.status !== 'ok') {
-      const snapAbort = await this.store.load();
-      const ab = wallet.abortAction(snapAbort.stateBytes, ref);
-      if (ab.status === 'ok') {
-        await this.store.commitCas(snapAbort.version, ab.nextStateBytes);
+    let snap2;
+    let signed;
+    try {
+      const spends = [];
+      for (const [inputIndex, source] of selected.entries()) {
+        const sig = await this.keys.signInput({
+          draftTx: built.rawTx,
+          inputIndex,
+          sourceSatoshis: source.satoshis,
+          sourceLockingScript: source.lockingScript,
+          expectedRecipientScript: recipientLock,
+          expectedRecipientSatoshis: amount,
+          derivation: source.derivation,
+          totalInputSatoshis: built.inputTotal,
+        });
+        if (sig?.status !== 'ok') {
+          throw new WalletError(sig?.status ?? 'signer-rejected', 'KeyProvider declined to sign draft');
+        }
+        spends.push({ inputIndex, unlockingScript: sig.unlockingScript });
       }
-      throw new WalletError(sigRes?.status ?? 'signer-rejected', 'KeyProvider declined to sign draft');
-    }
+      if ((await this._excludeReportedSpends(selected, indexer)).length !== selected.length) {
+        throw new WalletError('outpoint-not-spendable', 'external spend conflicted with the selected draft');
+      }
 
-    // 5. Phase 2: wallet.signAction (real Script verification!) + atomic CAS commit WITH outbox + change outpoint derivation
-    const snap2 = await this.store.load();
-    const signed = unwrap(wallet.signAction({
-      state: snap2.stateBytes,
-      reference: ref,
-      spends: [{ inputIndex: 0, unlockingScript: sigRes.unlockingScript }],
-      spv,
-    }), 'signAction');
+      // Resolve proofs again after signing so a reorg during custody cannot publish
+      // a child on ancestry that is no longer verifiable.
+      if (spv.canonicalHeaders) {
+        const current = await this.chain.getSpvOptions('beef', { beefBytes: inputBeef });
+        unwrap(consumer.verifySpvAtHeights(inputBeef, { ...current, headers: current.canonicalHeaders }), 'funding BEEF after signing');
+      }
+      snap2 = await this.refreshChainEvidence();
+      signed = unwrap(wallet.signAction({ state: snap2.stateBytes, reference: ref, spends, spv, noSend }), 'signAction');
+    } catch (error) {
+      const abort = await this.store.load();
+      const released = wallet.abortAction(abort.stateBytes, ref);
+      if (released.status === 'ok') await this.store.commitCas(abort.version, released.nextStateBytes);
+      throw error;
+    }
 
     const signedTxidHex = toHex(signed.txid);
     let nextMeta2 = snap2.metadata;
@@ -563,7 +723,7 @@ export class WalletRuntime {
       }));
     await this.store.commitCas(snap2.version, signed.nextStateBytes, outboxEntries, nextMeta2);
 
-    if (autoBroadcast) {
+    if (autoBroadcast && !noSend) {
       await this.drainOutbox();
     }
 
@@ -596,9 +756,11 @@ export class WalletRuntime {
     peer = null,
     chainIndexer = null,
     outpoint = null,
+    allowUnconfirmed = true,
+    noSend = false,
   }) {
     const parsed = p2pkhAddressToLockingScript(address, { network: this.network });
-    const res = await this._sendSingleOutput({
+    const res = await this._sendOutput({
       reference,
       recipientLock: parsed.lockingScript,
       amountSatoshis,
@@ -610,6 +772,8 @@ export class WalletRuntime {
       peer,
       chainIndexer,
       outpoint,
+      allowUnconfirmed,
+      noSend,
     });
     return {
       ...res,
@@ -631,6 +795,8 @@ export class WalletRuntime {
     peer = null,
     chainIndexer = null,
     outpoint = null,
+    allowUnconfirmed = true,
+    noSend = false,
   }) {
     const prefix = derivationPrefix ?? toHex(this.entropy.randomBytes(6));
     const suffix = derivationSuffix ?? toHex(this.entropy.randomBytes(6));
@@ -646,7 +812,7 @@ export class WalletRuntime {
     const recipientHash = unwrap(consumer.hash160(brc29Pub), 'hash160(brc29Pub)').digest;
     const recipientLock = unwrap(consumer.p2pkhLockScript(recipientHash), 'p2pkhLockScript(recipient)').script;
 
-    const res = await this._sendSingleOutput({
+    const res = await this._sendOutput({
       reference,
       recipientLock,
       amountSatoshis,
@@ -658,6 +824,8 @@ export class WalletRuntime {
       peer,
       chainIndexer,
       outpoint,
+      allowUnconfirmed,
+      noSend,
     });
 
     return {
@@ -674,7 +842,14 @@ export class WalletRuntime {
     for (const item of snap.outbox) {
       if (item.delivered) continue;
       if (item.kind === 'broadcast') {
-        await this.chain.broadcast(item.txidHex, item.signedTx);
+        try {
+          await this.checkBroadcastInputs(item.signedTx, item.txidHex);
+        } catch (error) {
+          if (error.status === 'outpoint-not-spendable') continue;
+          throw error;
+        }
+        const response = await this.chain.broadcast(item.txidHex, item.signedTx);
+        if (!response?.accepted) continue;
         await this.store.markDelivered(item.id);
         delivered.push(item);
       }
@@ -764,7 +939,8 @@ export class WalletRuntime {
       }
     }
     const nextMeta = writeRegistryToMetadata(snap.metadata, registry);
-    await this.store.commitCas(snap.version, ok.nextStateBytes, [], nextMeta);
+    const stateBytes = this._observeInternalized(ok.nextStateBytes, atomicBeef, spv);
+    await this.store.commitCas(snap.version, stateBytes, [], nextMeta);
     if (typeof this.chain.rememberAtomicBeef === 'function') {
       this.chain.rememberAtomicBeef(txidHex, atomicBeef);
     }
@@ -849,7 +1025,8 @@ export class WalletRuntime {
     }
 
     const nextMeta = writeRegistryToMetadata(snap.metadata, registry);
-    await this.store.commitCas(snap.version, ok.nextStateBytes, [], nextMeta);
+    const stateBytes = this._observeInternalized(ok.nextStateBytes, atomicBeef, spv);
+    await this.store.commitCas(snap.version, stateBytes, [], nextMeta);
     if (typeof this.chain.rememberAtomicBeef === 'function') {
       this.chain.rememberAtomicBeef(txidHex, atomicBeef);
     }
@@ -1226,15 +1403,16 @@ export class WalletRuntime {
     origin = this.defaultOrigin,
   } = {}) {
     const permission = await this.approval.authorize({ origin, action: 'listOutputs', basket });
-    const snap = await this.store.load();
+    const snap = permission === 'authorized' ? await this.refreshChainEvidence() : await this.store.load();
     const st = wallet.decodeWalletState(snap.stateBytes);
+    const noSend = new Set(st.noSendTxids.map(toHex));
     const rows = st.outputs.map((o, idx) => ({
       txid: o.txid,
       vout: o.vout,
       basket: o.basket ?? new Uint8Array(0),
       tags: o.tags,
       satoshis: o.satoshis,
-      spendable: o.status === 'unspent',
+      spendable: o.status === 'unspent' && !o.chainSpend && !noSend.has(toHex(o.txid)),
       createdAt: BigInt(idx + 1),
     }));
     const listed = unwrap(wallet.listOutputs({
@@ -1243,9 +1421,15 @@ export class WalletRuntime {
     return { total: listed.total, satoshis: listed.satoshis, rows: listed.rows };
   }
 
+  async getBalanceBreakdown(basket = null, origin = this.defaultOrigin) {
+    await this._requireApproval({ origin, action: 'listOutputs', basket });
+    const snap = await this.refreshChainEvidence();
+    const { confirmed, pending } = unwrap(wallet.balanceBreakdown(snap.stateBytes, basket), 'wallet balance');
+    return { confirmed, pending, total: confirmed + pending };
+  }
+
   async getBalance(basket = null, origin = this.defaultOrigin) {
-    const res = await this.listOutputs({ basket, origin });
-    return res.satoshis;
+    return (await this.getBalanceBreakdown(basket, origin)).total;
   }
 
   async signMessage({ message, verifierPub = null, origin = this.defaultOrigin }) {

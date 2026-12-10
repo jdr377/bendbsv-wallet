@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as consumer from '@bendbsv/core/consumer';
+import * as wallet from '@bendbsv/core/wallet';
 import {
   KEY_SCHEMES,
   WalletRuntime,
@@ -770,4 +771,186 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   assert.equal(typeof browserEntry.buildMinedBeef, 'function');
 }
 
-console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok browser_safe=ok');
+/* === M4: Spend across BRC-29 and an unconfirmed BRC-155 change output === */
+{
+  const sim = createSimChain();
+  const hdrs = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
+  // The trusted checkpoint and its verified descendants supply sparse SPV context.
+  assert.equal(await hdrs.hasVerifiedMainnetHistory(), false);
+  const lookup = hdrs.getCanonicalHeaders.bind(hdrs);
+  let omitProofHeaders = false;
+  hdrs.getCanonicalHeaders = (heights) => omitProofHeaders ? null : lookup(heights);
+
+  const receiver = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '23') });
+  const sender = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '24') });
+  const externalAddress = pubKeyToP2pkhAddress(sender.identityPub, 'mainnet');
+  const store = new MemoryCasStore();
+  const chain = createPeerChainProvider({ headerStore: hdrs, peer: sim.peer });
+  let spendDuringSigning = null;
+  const keys = {
+    ...receiver,
+    async signInput(options) {
+      const signature = await receiver.signInput(options);
+      if (spendDuringSigning) sim.spendsByOutpoint.set(spendDuringSigning, '44'.repeat(32));
+      return signature;
+    },
+  };
+  const runtime = new WalletRuntime({ store, keys, chain, headerStore: hdrs, entropy: deterministicEntropy('ca'.repeat(16)) });
+  const recv = await runtime.createReceiveAddress();
+  const prefix = 'm4', suffix = 'brc29';
+  const pub = sender.derivePublicKey({ securityLevel: 2, protocolName: '3241645161d8',
+    keyId: prefix + ' ' + suffix, counterparty: receiver.identityPub, forSelf: false });
+  const secondLock = consumer.p2pkhLockScript(consumer.hash160(pub).digest).script;
+
+  const first = buildFundingTx(0x31, [{ satoshis: 5000n, lockingScript: recv.lockingScript }]);
+  const second = buildFundingTx(0x32, [{ satoshis: 5000n, lockingScript: secondLock }]);
+  const external = buildFundingTx(0x33, [{ satoshis: 20000n, lockingScript: recv.lockingScript }]);
+  const firstProof = sim.mineTx(first.rawTx);
+  const secondProof = sim.mineTx(second.rawTx, 0x92);
+  const externalProof = sim.mineTx(external.rawTx, 0x93);
+  await hdrs.syncFrom(sim.peer.headerSync);
+  const atomicMined = (tx, proof) => buildMinedAtomicBeef({ txid: tx.txid, rawTx: tx.rawTx, bumpBytes: proof.bumpBytes });
+  await runtime.internalizeDeposit({ atomicBeef: atomicMined(first, firstProof), index: recv.index });
+  await runtime.receiveBrc29Payment({ atomicBeef: atomicMined(second, secondProof),
+    derivationPrefix: prefix, derivationSuffix: suffix, senderIdentityKey: sender.identityPub });
+  await runtime.internalizeDeposit({ atomicBeef: atomicMined(external, externalProof), index: recv.index });
+  sim.spendsByOutpoint.set(external.txidHex + '.0', '44'.repeat(32));
+
+  const parent = await runtime.sendToAddress({ reference: 'm4-parent', address: externalAddress,
+    amountSatoshis: 500n, outpoint: { txidHex: first.txidHex, vout: 0 }, autoBroadcast: false });
+  const inputBeef = concat(fromHex('0200beef01'), firstProof.bumpBytes, fromHex('020100'), first.rawTx,
+    Uint8Array.of(0), parent.signedTx);
+  const proof = consumer.encodeAtomicBeef(parent.txid, inputBeef);
+  assert.equal(proof.status, 'ok');
+  chain.rememberAtomicBeef(parent.txidHex, proof.atomicBeef);
+  const payment = { address: externalAddress, amountSatoshis: 8000n, autoBroadcast: false };
+  const snapshot = () => store.load();
+
+  await assert.rejects(runtime.sendToAddress({ ...payment, reference: 'm4-confirmed-only', allowUnconfirmed: false }),
+    { status: 'insufficient-funds' });
+  omitProofHeaders = true;
+  await assert.rejects(runtime.sendToAddress({ ...payment, reference: 'm4-absent-proof' }),
+    { status: 'missing-dependency' });
+  omitProofHeaders = false;
+
+  const before = await snapshot();
+  spendDuringSigning = second.txidHex + '.0';
+  await assert.rejects(runtime.sendToAddress({ ...payment, reference: 'm4-racing-spend', allowUnconfirmed: true }),
+    { status: 'outpoint-not-spendable' });
+  assert.equal((await snapshot()).outbox.length, before.outbox.length);
+  assert.equal(wallet.decodeWalletState((await snapshot()).stateBytes).outputs.filter((row) => row.status === 'reserved').length, 0);
+  sim.spendsByOutpoint.delete(spendDuringSigning);
+  spendDuringSigning = null;
+
+  const child = await runtime.sendToAddress({ ...payment, reference: 'm4-mixed' });
+  const spent = consumer.txInputOutpoints(child.signedTx);
+  assert.equal(spent.status, 'ok');
+  assert.deepEqual(new Set(spent.outpoints.map((o) => toHex(o.txid) + '.' + o.vout)),
+    new Set([parent.txidHex + '.' + parent.changeOutputIndex, second.txidHex + '.0']));
+  assert.equal((await snapshot()).outbox.length, before.outbox.length + 1);
+
+  const lateConflict = second.txidHex + '.0';
+  sim.spendsByOutpoint.set(lateConflict, '55'.repeat(32));
+  const reconciler = new WalletReconciler({ runtime, headerStore: hdrs, peer: sim.peer, store: new MemoryReconcilerStore() });
+  try {
+    await reconciler.broadcastPending();
+    assert.equal(sim.rawTxs.has(child.txidHex), false);
+    assert.equal((await snapshot()).outbox.find((item) => item.txidHex === child.txidHex).delivered, false);
+    sim.spendsByOutpoint.set(lateConflict, child.txidHex);
+    await reconciler.broadcastPending();
+    assert.equal(sim.rawTxs.has(child.txidHex), true);
+  } finally {
+    reconciler.close();
+  }
+}
+
+/* === M4: Verified spend observation survives restart and detaches on a reorg === */
+{
+  const sim = createSimChain();
+  const fork = createSimChain();
+  const headers = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
+  assert.equal(await headers.hasVerifiedMainnetHistory(), false);
+  const keys = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '2a') });
+  const chain = createPeerChainProvider({ headerStore: headers, peer: sim.peer });
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bend-m4-reconcile-'));
+  const filename = path.join(tmp, 'wallet.json');
+  let runtime = new WalletRuntime({ store: new FileCasStore(filename), keys, chain });
+  const reconciler = new WalletReconciler({ runtime, headerStore: headers, peer: sim.peer, store: new MemoryReconcilerStore() });
+  let receivingReconciler;
+  try {
+    const recv = await runtime.createReceiveAddress();
+    const funding = buildFundingTx(0x6a, [{ satoshis: 9000n, lockingScript: recv.lockingScript }]);
+    const fundingProof = sim.mineTx(funding.rawTx);
+    fork.mineTx(funding.rawTx);
+    await headers.syncFrom(sim.peer.headerSync);
+    await runtime.internalizeDeposit({
+      atomicBeef: buildMinedAtomicBeef({ ...funding, bumpBytes: fundingProof.bumpBytes }),
+      index: recv.index,
+    });
+    assert.deepEqual(await runtime.getBalanceBreakdown(), { confirmed: 9000n, pending: 0n, total: 9000n });
+
+    const snapshot = await runtime.store.load();
+    const other = new WalletRuntime({
+      store: new MemoryCasStore(snapshot.stateBytes, snapshot.metadata), keys, chain,
+    });
+    const recipient = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '2b') });
+    const receiving = new WalletRuntime({ store: new MemoryCasStore(), keys: recipient, chain });
+    receivingReconciler = new WalletReconciler({
+      runtime: receiving, headerStore: headers, peer: sim.peer, store: new MemoryReconcilerStore(),
+    });
+    const inboundAddress = await receiving.createReceiveAddress();
+    const externalPayment = await other.sendToAddress({
+      address: inboundAddress.address,
+      amountSatoshis: 5000n,
+      autoBroadcast: false,
+    });
+    const pendingBeef = consumer.encodeAtomicBeef(externalPayment.txid,
+      concat(fromHex('0200beef01'), fundingProof.bumpBytes, fromHex('020100'),
+        funding.rawTx, Uint8Array.of(0), externalPayment.signedTx));
+    assert.equal(pendingBeef.status, 'ok');
+    const recipientVout = parseTxInputsAndOutputs(externalPayment.signedTx).outputs.find((output) =>
+      toHex(output.script) === toHex(inboundAddress.lockingScript)).vout;
+    sim.peer.proofSource.getBeef = (txid) => txid === externalPayment.txidHex ? pendingBeef.atomicBeef : null;
+    const originalGetUtxos = sim.peer.chainIndexer.getUtxosByScriptHash;
+    sim.peer.chainIndexer.getUtxosByScriptHash = (address) => address === inboundAddress.address
+      ? [{ txidHex: externalPayment.txidHex, vout: recipientVout }]
+      : originalGetUtxos(address);
+
+    const inbound = await receivingReconciler.syncInboundOnce();
+    assert.deepEqual(inbound.errors, []);
+    assert.equal(inbound.discovered[0].blockHeight, null);
+    assert.deepEqual(await receiving.getBalanceBreakdown(), { confirmed: 0n, pending: 5000n, total: 5000n });
+
+    const outpoint = funding.txidHex + '.0';
+    sim.spendsByOutpoint.set(outpoint, externalPayment.txidHex);
+    await reconciler.reconcileOnce({ broadcast: false });
+    assert.equal(await runtime.getBalance(), 9000n);
+
+    const mined = sim.mineTx(externalPayment.signedTx);
+    const observed = await reconciler.reconcileOnce({ broadcast: false });
+    assert.deepEqual(observed.spendReconciliation.observed, [mined.txidHex]);
+    await receivingReconciler.reconcileOnce({ broadcast: false });
+    assert.deepEqual(await receiving.getBalanceBreakdown(), { confirmed: 5000n, pending: 0n, total: 5000n });
+    sim.spendsByOutpoint.clear();
+    runtime = new WalletRuntime({ store: new FileCasStore(filename), keys, chain });
+    assert.equal(await runtime.getBalance(), 0n);
+    await assert.rejects(runtime.checkBroadcastInputs(externalPayment.signedTx, '01'.repeat(32)),
+      { status: 'outpoint-not-spendable' });
+    assert.equal(wallet.decodeWalletState((await runtime.store.load()).stateBytes).outputs[0].chainSpend.height, mined.height);
+
+    // Longer fork retains the funding block and excludes the spender.
+    fork.mineTx(buildFundingTx(0x6b, [{ satoshis: 1n, lockingScript: recv.lockingScript }]).rawTx);
+    fork.mineTx(buildFundingTx(0x6c, [{ satoshis: 1n, lockingScript: recv.lockingScript }]).rawTx);
+    const reorg = await headers.syncFrom(fork.peer.headerSync);
+    assert.equal(reorg.reorgs[0].commonAncestorHeight, fundingProof.height);
+    assert.deepEqual(await runtime.getBalanceBreakdown(), { confirmed: 9000n, pending: 0n, total: 9000n });
+    assert.equal(wallet.decodeWalletState((await runtime.store.load()).stateBytes).outputs[0].chainSpend, undefined);
+    assert.deepEqual(await receiving.getBalanceBreakdown(), { confirmed: 0n, pending: 5000n, total: 5000n });
+  } finally {
+    reconciler.close();
+    receivingReconciler?.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok browser_safe=ok');

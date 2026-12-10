@@ -454,6 +454,11 @@ export class VerifiedHeaderStore {
     return cloneTip(this._tip);
   }
 
+  async hasVerifiedMainnetHistory() {
+    await this._ensureLoaded();
+    return this._isMainnet() && this._mainnetState !== null;
+  }
+
   async getHeight() {
     await this._ensureLoaded();
     return this._tip.height;

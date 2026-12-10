@@ -1,6 +1,6 @@
 import * as consumer from '@bendbsv/core/consumer';
 import { WalletError } from '../runtime/wallet_runtime.mjs';
-import { buildMinedBeef, readFirstBumpHeightFromBeef } from '../runtime/atomic_beef.mjs';
+import { buildMinedBeef } from '../runtime/atomic_beef.mjs';
 import { bytesToHex } from '../runtime/header_store.mjs';
 
 /**
@@ -21,35 +21,55 @@ export function createPeerChainProvider({
     throw new WalletError('bad-argument', 'createPeerChainProvider requires { headerStore }');
   }
 
-  // Cache fetched mined input BEEFs in memory during a session to avoid duplicate fetches.
-  const inputBeefCache = new Map();
+  const pendingEvidence = new Map();
+
+  async function evidenceContext(mode, beefBytes, finality = null) {
+    if (!headerStore.getCanonicalHeaders) {
+      throw new WalletError('missing-dependency', 'canonical header lookup is unavailable');
+    }
+    const required = consumer.beefRequiredHeights(beefBytes);
+    if (required.status !== 'ok') throw new WalletError(required.status, 'could not read BEEF proof heights');
+    if (required.heights.length > consumer.limits.headers) {
+      throw new WalletError('resource-limit', 'BEEF requires more headers than the SPV bridge limit');
+    }
+    const canonicalHeaders = await headerStore.getCanonicalHeaders(required.heights);
+    if (!canonicalHeaders) throw new WalletError('missing-dependency', 'BEEF requires a header absent from the canonical store');
+    return { mode, canonicalHeaders, flags: spvFlags, scriptWork, minimumFee, finality };
+  }
+
+  function bareAtomic(expected, bytes) {
+    const result = consumer.decodeAtomicBeef(bytes);
+    if (result.status !== 'ok') throw new WalletError(result.status, 'could not decode subject-bound input BEEF');
+    if (bytesToHex(result.subjectTxid) !== expected) {
+      throw new WalletError('invalid-receipt', 'input BEEF subject differs from the requested transaction');
+    }
+    return result.beef;
+  }
+
+  async function getMinedEvidence(txidHex) {
+    const source = peer.proofSource;
+    if (!source?.getRawTx || !source?.getMerklePath) return null;
+    const mp = await source.getMerklePath(txidHex);
+    if (!mp?.bumpBytes?.length) return null;
+    const rawTx = await source.getRawTx(txidHex);
+    const hashed = rawTx?.length ? consumer.hash256(rawTx) : null;
+    if (hashed?.status !== 'ok' || bytesToHex(hashed.digest) !== txidHex) {
+      throw new WalletError('invalid-receipt', `ProofSource rawTx hash mismatch for ${txidHex}`);
+    }
+    return { txid: hashed.digest, beef: buildMinedBeef({ rawTx, bumpBytes: mp.bumpBytes }) };
+  }
 
   return {
+    requiresFundingEvidence: true,
+    chainIndexer: peer.chainIndexer,
+    headerStore,
+
     async getSpvOptions(mode, context = null) {
-      let targetHeight = context?.blockHeight ?? null;
-      if (targetHeight === null && context?.beefBytes instanceof Uint8Array) {
-        targetHeight = readFirstBumpHeightFromBeef(context.beefBytes);
-      }
-      if (targetHeight === null) {
-        targetHeight = await headerStore.getHeight();
-      }
+      if (context?.beefBytes?.length) return evidenceContext(mode, context.beefBytes);
+      const targetHeight = context?.blockHeight ?? await headerStore.getHeight();
       const spvAnchor = await headerStore.getSpvAnchorForHeight(targetHeight);
-      if (!spvAnchor) {
-        throw new WalletError(
-          'missing-dependency',
-          `header at height ${targetHeight} is not present in canonical HeaderStore`,
-        );
-      }
-      return {
-        mode,
-        baseHeight: spvAnchor.baseHeight,
-        anchor: spvAnchor.anchor,
-        headers: spvAnchor.headers,
-        flags: spvFlags,
-        scriptWork,
-        minimumFee,
-        finality: null,
-      };
+      if (!spvAnchor) throw new WalletError('missing-dependency', `canonical header ${targetHeight} is unavailable`);
+      return { mode, ...spvAnchor, flags: spvFlags, scriptWork, minimumFee, finality: null };
     },
 
     async verifyPeerBeef(txidHex, { mode = 'atomic', finality = null } = {}) {
@@ -61,55 +81,31 @@ export function createPeerChainProvider({
       }
       const beef = await peer.proofSource.getBeef(expected);
       if (!beef) throw new WalletError('missing-dependency', 'peer has no BEEF for the requested transaction');
-      const required = consumer.beefRequiredHeights(beef);
-      if (required.status !== 'ok') throw new WalletError(required.status, 'could not read BEEF proof heights');
-      if (required.heights.length > consumer.limits.headers) {
-        throw new WalletError('resource-limit', 'BEEF requires more headers than the SPV bridge limit');
-      }
-      const headers = await headerStore.getCanonicalHeaders(required.heights);
-      if (!headers) throw new WalletError('missing-dependency', 'BEEF requires a header absent from the canonical store');
-      const result = consumer.verifySpvAtHeights(beef, {
-        mode, headers, flags: spvFlags, scriptWork, minimumFee, finality,
-      });
+      const options = await evidenceContext(mode, beef, finality);
+      const result = consumer.verifySpvAtHeights(beef, { ...options, headers: options.canonicalHeaders });
       if (result.status !== 'ok') throw new WalletError(result.status, 'Bend rejected peer BEEF');
       if (bytesToHex(result.txid) !== expected) throw new WalletError('invalid-receipt', 'BEEF subject differs from the requested transaction');
       return { ...result, beef };
     },
 
-    async getInputBeef(txidHex) {
+    async getConfirmedBeef(txidHex) {
+      const evidence = await getMinedEvidence(String(txidHex).toLowerCase());
+      if (!evidence) return null;
+      const result = consumer.encodeAtomicBeef(evidence.txid, evidence.beef);
+      if (result.status !== 'ok') throw new WalletError(result.status, 'could not bind mined BEEF to its transaction');
+      return result.atomicBeef;
+    },
+
+    async getInputBeef(txidHex, { allowUnconfirmed = true } = {}) {
       const norm = String(txidHex).toLowerCase();
-      if (inputBeefCache.has(norm)) {
-        return inputBeefCache.get(norm).slice();
-      }
-
-      // 1. Prefer locally SPV-verified proof package from WalletReconciler if available.
-      if (reconciler?.getProofPackage) {
-        const pkg = await reconciler.getProofPackage(norm);
-        if (pkg && pkg.atomicBeef instanceof Uint8Array && pkg.atomicBeef.length > 36) {
-          const innerBeef = pkg.atomicBeef.slice(36);
-          inputBeefCache.set(norm, innerBeef);
-          return innerBeef.slice();
-        }
-      }
-
-      // 2. Fetch raw tx + BUMP from peer ProofSource and compose canonical BRC-62 BEEF V2.
-      if (peer.proofSource?.getRawTx && peer.proofSource?.getMerklePath) {
-        const [rawTx, mp] = await Promise.all([
-          peer.proofSource.getRawTx(norm),
-          peer.proofSource.getMerklePath(norm),
-        ]);
-        if (rawTx instanceof Uint8Array && rawTx.length > 0 && mp?.bumpBytes instanceof Uint8Array && mp.bumpBytes.length > 0) {
-          const h = consumer.hash256(rawTx);
-          if (h.status !== 'ok' || bytesToHex(h.digest) !== norm) {
-            throw new WalletError('invalid-receipt', `ProofSource rawTx hash mismatch for ${norm}`);
-          }
-          const beef = buildMinedBeef({ rawTx, bumpBytes: mp.bumpBytes });
-          inputBeefCache.set(norm, beef);
-          return beef.slice();
-        }
-      }
-
-      return null;
+      const mined = await getMinedEvidence(norm);
+      if (mined) return mined.beef;
+      if (!allowUnconfirmed) return null;
+      const fresh = await peer.proofSource?.getBeef?.(norm);
+      if (fresh?.length) return bareAtomic(norm, fresh);
+      const pkg = reconciler?.getProofPackage ? await reconciler.getProofPackage(norm) : null;
+      if (pkg?.atomicBeef?.length) return bareAtomic(norm, pkg.atomicBeef);
+      return pendingEvidence.get(norm)?.slice() ?? null;
     },
 
     async broadcast(txidHex, signedTx, options = {}) {
@@ -126,11 +122,10 @@ export function createPeerChainProvider({
       };
     },
 
-    /** Prime the local input BEEF cache (e.g. from an already-verified Atomic BEEF). */
+    /** Retain the transaction graph. Wallet actions recheck it against live canonical headers. */
     rememberAtomicBeef(txidHex, atomicBeef) {
-      if (atomicBeef instanceof Uint8Array && atomicBeef.length > 36) {
-        inputBeefCache.set(String(txidHex).toLowerCase(), atomicBeef.slice(36));
-      }
+      const expected = String(txidHex).toLowerCase();
+      pendingEvidence.set(expected, bareAtomic(expected, atomicBeef));
     },
   };
 }
