@@ -9,3 +9,7 @@ find_package(BendBSV 2.0 REQUIRED)
 add_executable(wallet_shell wallet_shell.c)
 target_link_libraries(wallet_shell PRIVATE BendBSV::bendbsv)
 target_compile_options(wallet_shell PRIVATE -Wall -Wextra -Werror)
+
+add_executable(header_archive header_archive.c)
+target_link_libraries(header_archive PRIVATE BendBSV::bendbsv)
+target_compile_options(header_archive PRIVATE -Wall -Wextra -Werror)

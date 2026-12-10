@@ -3,7 +3,7 @@ import { bytesToHex, hexToBytes } from '../runtime/header_store.mjs';
 export { bytesToHex, hexToBytes };
 
 export class PeerHttpError extends Error {
-  constructor(message, { statusCode = 0, code = 'HTTP_ERROR', url = '', bodyText = '', retryable = false } = {}) {
+  constructor(message, { statusCode = 0, code = 'HTTP_ERROR', url = '', bodyText = '', retryable = false, retryAfter = null } = {}) {
     super(message);
     this.name = 'PeerHttpError';
     this.statusCode = statusCode;
@@ -11,6 +11,7 @@ export class PeerHttpError extends Error {
     this.url = url;
     this.bodyText = bodyText;
     this.retryable = retryable;
+    this.retryAfter = retryAfter;
   }
 }
 

@@ -3,6 +3,7 @@ vendor/
 .scratch/
 .agent-wallet/
 native-c/wallet_shell
+native-c/header_archive
 native-c/build/
 *.o
 *.tgz

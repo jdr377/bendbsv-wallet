@@ -47,3 +47,18 @@ See [native-c/README.md](native-c/README.md) for the pure C99 reference wallet s
 ## Capability Disclosure & Host Assumptions
 
 This kit inherits all protocol guarantees, resource bounds, and target limits from the installed `@bendbsv/core/capabilities.json` / `libbendbsv` release. Callers choosing custom adapters remain responsible for authenticated block-header anchors, CSPRNG entropy, secure key storage, and backup/recovery UX.
+
+
+## Local mainnet header archive
+
+`node scripts/sync_headers.mjs --dir <archive-directory> --peer http://127.0.0.1:18080/1sat` starts from the built-in Genesis header and resumes at the last committed height. The Workbench's **Sync Genesis headers** button does the same against its 1Sat proxy, with its binary records in IndexedDB. Pause preserves committed ranges.
+
+Each wallet makes one request at a time, with at least one second between request starts by default. The self-hosted range route accepts up to 2,000 requested 80-byte headers per download. Bend verifies those bytes in its smaller ABI batches. The downloader honors `Retry-After` and uses capped exponential backoff with jitter for transient failures. Catch-up belongs on a bulk-capable peer. The per-height WhatsOnChain fallback is for point lookups and short windows.
+
+Node and the native C tool share the BHA2 binary archive. Each immutable generation stores the start height, record count, internal-order tip hash, 256-bit chainwork, contiguous raw headers, and Bend's difficulty state for the segment tip. Genesis uses the existing BHA1 frame. Legacy BHA1 ranges are read and replayed before their work enters live validation. A winning fork starts from the verified state at its common ancestor and publishes the replacement headers and state in one generation.
+
+Use `--native-archive <absolute header_archive path> --native-worker <absolute bendbsv-worker path>` with the downloader to have the native C process verify and publish each update. The JS side checks that the native generation's tip and work agree. The native `audit` command replays expected BSV mainnet difficulty, proof of work and cumulative work from Genesis using bounded Bend batches. It compares the resulting tip and work at each retained segment boundary.
+
+Live appends and reorgs verify expected BSV mainnet difficulty in both implementations. Run the native `audit` to replay the whole snapshot from Genesis. Genesis-backed IndexedDB stores commit the same Bend state with canonical headers and the tip in one transaction. On upgrade they replay existing records once, and later opens resume from the stored state.
+
+The Agent Wallet uses a Genesis archive for new wallets. Pass `--header-archive <directory>` to reuse a synced archive from either writer. Existing wallets with `headers.json` continue using that explicitly anchored store until pointed at an archive. Use a Bend core build that exports `headerChainVerifyMainnetBatch`.

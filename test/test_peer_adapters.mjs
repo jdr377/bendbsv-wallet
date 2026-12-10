@@ -193,6 +193,11 @@ function readReqBody(req) {
       res.end();
       return;
     }
+    if (u.pathname === `/1sat/beef/${SAMPLE_TXID_DISPLAY}`) {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(Buffer.from('0200beef000100' + toHex(SAMPLE_TX), 'hex'));
+      return;
+    }
     if (u.pathname === `/1sat/beef/${SAMPLE_TXID_DISPLAY}/proof`) {
       res.writeHead(200, { 'content-type': 'application/octet-stream' });
       res.end(Buffer.from(SAMPLE_BUMP));
@@ -315,6 +320,11 @@ function readReqBody(req) {
     assert.equal(toHex(mp.bumpBytes), toHex(SAMPLE_BUMP));
     const raw = await peer.proofSource.getRawTx(SAMPLE_TXID_HEX);
     assert.equal(toHex(raw), toHex(SAMPLE_TX));
+    const beef = await peer.proofSource.getBeef(SAMPLE_TXID_HEX);
+    assert.equal(toHex(beef), '0200beef000100' + toHex(SAMPLE_TX));
+    assert.equal(await peer.proofSource.getBeef('00'.repeat(32)), null);
+    assert.deepEqual((await hs.getCanonicalHeaders([0n, 3n])).map((entry) => entry.height), [0n, 3n]);
+    assert.equal(await hs.getCanonicalHeaders([0n, 999n]), null);
 
     const utxos = await peer.chainIndexer.getUtxosByScriptHash('1TestAddr');
     assert.equal(utxos.length, 1);

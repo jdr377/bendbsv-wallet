@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>IndexedDB header resume test</title>
+<script type="importmap">
+{"imports":{"@bendbsv/core/consumer":"../node_modules/@bendbsv/core/esm/consumer.mjs"}}
+</script>
+<body>RUNNING
+<script type="module">
+import { exerciseIndexedDbMainnet } from './header_indexeddb_resume.mjs';
+const params = new URLSearchParams(location.search);
+const dbName = params.get('db') ?? crypto.randomUUID();
+const phase = params.get('phase') ?? 'start';
+try {
+  const fixture = await (await fetch('./fixtures/header-mainnet-fork.json')).json();
+  await exerciseIndexedDbMainnet({ indexedDB, dbName }, fixture, phase);
+  if (phase === 'resume') {
+    document.body.textContent = 'INDEXEDDB_MAINNET_RESUME_OK browser_reload=2 tie=kept wrong_target=rejected reorg=ok append=ok stale_commit=rejected';
+  } else {
+    params.set('db', dbName);
+    params.set('phase', phase === 'start' ? 'reorg' : 'resume');
+    location.replace('?' + params);
+  }
+} catch (error) {
+  document.body.textContent = 'INDEXEDDB_MAINNET_RESUME_FAILED ' + error.stack;
+}
+</script>
+</body>
+</html>

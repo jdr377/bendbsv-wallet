@@ -175,6 +175,21 @@ export function createCompositePeer({
           return null;
         },
 
+        async getBeef(txidHex) {
+          const sources = proofSources.filter((source) => typeof source.getBeef === 'function');
+          let lastError;
+          for (const source of sources) {
+            try {
+              const beef = await source.getBeef(txidHex);
+              if (beef instanceof Uint8Array && beef.length > 0) return beef;
+            } catch (error) {
+              lastError = error;
+            }
+          }
+          if (lastError && sources.length === 1) throw lastError;
+          return null;
+        },
+
         async getRawTx(txidHex) {
           let lastErr = null;
           for (const ps of proofSources) {

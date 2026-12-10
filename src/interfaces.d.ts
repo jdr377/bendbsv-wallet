@@ -104,7 +104,15 @@ export interface HeaderTipInfo {
   header?: Uint8Array;
 }
 
+export declare function createPacedHeaderSync(source: HeaderSync, options?: {
+  intervalMs?: number;
+  retries?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): HeaderSync;
+
 export interface HeaderSync {
+  maxBatchSize?: number;
   getTip(): Promise<HeaderTipInfo> | HeaderTipInfo;
   getHeaders(fromHeight: bigint, count: number): Promise<Uint8Array[]> | Uint8Array[];
   subscribeTips?(onTip: (tip: HeaderTipInfo) => void): Promise<() => void> | (() => void);
@@ -174,6 +182,7 @@ export interface MerklePathResult {
 }
 
 export interface ProofSource {
+  getBeef?(txidHex: string): Promise<Uint8Array | null> | Uint8Array | null;
   getMerklePath(txidHex: string): Promise<MerklePathResult | null> | MerklePathResult | null;
   getRawTx(txidHex: string): Promise<Uint8Array | null> | Uint8Array | null;
 }
@@ -278,6 +287,7 @@ export interface HeaderStore {
   getHeight(): Promise<bigint>;
   getHeaderForHeight(height: bigint): Promise<Uint8Array | null>;
   getHeaderRecord(height: bigint): Promise<StoredHeaderRecord | null>;
+  getCanonicalHeaders?(heights: bigint[]): Promise<Array<{ height: bigint; id: Uint8Array; header: Uint8Array }> | null>;
   findHeightByHash(headerId: Uint8Array | string): Promise<bigint | null>;
   getSpvAnchorForHeight(height: bigint): Promise<{
     baseHeight: bigint;
@@ -297,7 +307,12 @@ export interface HeaderStore {
   >;
   syncFrom(
     headerSync: HeaderSync,
-    options?: { batchSize?: number; maxBatches?: number; reorgSearchWindow?: number },
+    options?: {
+      batchSize?: number;
+      maxBatches?: number;
+      reorgSearchWindow?: number;
+      onProgress?: (event: { height: bigint; target: bigint; appendedCount: bigint }) => void;
+    },
   ): Promise<HeaderSyncReport>;
   onReorg(listener: (event: ReorgEvent) => void): () => void;
 }
@@ -310,6 +325,7 @@ export declare class MemoryHeaderStore implements HeaderStore {
   getHeight(): Promise<bigint>;
   getHeaderForHeight(height: bigint): Promise<Uint8Array | null>;
   getHeaderRecord(height: bigint): Promise<StoredHeaderRecord | null>;
+  getCanonicalHeaders?(heights: bigint[]): Promise<Array<{ height: bigint; id: Uint8Array; header: Uint8Array }> | null>;
   findHeightByHash(headerId: Uint8Array | string): Promise<bigint | null>;
   getSpvAnchorForHeight(height: bigint): Promise<{
     baseHeight: bigint;
@@ -325,9 +341,26 @@ export declare class MemoryHeaderStore implements HeaderStore {
   >;
   syncFrom(
     headerSync: HeaderSync,
-    options?: { batchSize?: number; maxBatches?: number; reorgSearchWindow?: number },
+    options?: {
+      batchSize?: number;
+      maxBatches?: number;
+      reorgSearchWindow?: number;
+      onProgress?: (event: { height: bigint; target: bigint; appendedCount: bigint }) => void;
+    },
   ): Promise<HeaderSyncReport>;
   onReorg(listener: (event: ReorgEvent) => void): () => void;
+}
+
+export declare class FileHeaderArchive extends MemoryHeaderStore {
+  constructor(directory: string, options?: {
+    publishWithNative?: (request: {
+      directory: string;
+      previousTip: ChainTip | null;
+      first: bigint;
+      headers: Uint8Array[];
+    }) => Promise<void> | void;
+  });
+  readonly directory: string;
 }
 
 export declare class FileHeaderStore extends MemoryHeaderStore {
@@ -484,7 +517,12 @@ export declare function createPeerChainProvider(options: {
   spvFlags?: number;
   scriptWork?: number;
   minimumFee?: bigint;
-}): ChainProvider;
+}): ChainProvider & {
+  verifyPeerBeef(txidHex: string, options?: {
+    mode?: 'beef' | 'atomic';
+    finality?: { height: bigint; medianTimePast: bigint } | null;
+  }): Promise<{ status: 'ok'; txid: Uint8Array; totalFeeLE: Uint8Array; beef: Uint8Array }>;
+};
 
 export declare class WalletReconciler {
   constructor(options: {
@@ -632,7 +670,12 @@ export declare function createDirectArcPeer(options: {
 export interface CompositePeer extends WalletNetworkPeer {
   syncBestHeaders(
     headerStore: HeaderStore,
-    options?: { batchSize?: number; maxBatches?: number; reorgSearchWindow?: number },
+    options?: {
+      batchSize?: number;
+      maxBatches?: number;
+      reorgSearchWindow?: number;
+      onProgress?: (event: { height: bigint; target: bigint; appendedCount: bigint }) => void;
+    },
   ): Promise<{
     tip: ChainTip;
     reports: Array<{ peerIndex: number; report: HeaderSyncReport }>;

@@ -55,6 +55,9 @@ function proxyRequest(req, res, upstreamBase, suffix) {
         'cache-control': 'no-store',
       };
       if (upRes.headers['content-length']) headers['content-length'] = upRes.headers['content-length'];
+      for (const name of ['retry-after', 'x-start-height', 'x-header-count']) {
+        if (upRes.headers[name] !== undefined) headers[name] = upRes.headers[name];
+      }
       res.writeHead(upRes.statusCode ?? 502, headers);
       upRes.pipe(res);
     },

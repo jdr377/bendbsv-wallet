@@ -126,22 +126,25 @@ export function create1SatStackPeer({
         url,
         bodyText: text.slice(0, 512),
         retryable: isRetryableHttpStatus(res.status),
+        retryAfter: res.headers?.get?.('retry-after') ?? null,
       });
     }
     return safeParseJson(text, url);
   }
 
   const headerSync = {
-    async getTip() {
+    maxBatchSize: 2000,
+
+    async getTip({ signal } = {}) {
       const url = `${root}/chaintracks/tip`;
-      const json = await fetchJson(url);
+      const json = await fetchJson(url, { signal });
       return parseTipPayload(json, url, httpTxidOrder);
     },
 
-    async getHeaders(fromHeight, count) {
+    async getHeaders(fromHeight, count, { signal } = {}) {
       if (count <= 0) return [];
       const url = `${root}/chaintracks/headers?height=${fromHeight.toString()}&count=${count}`;
-      const res = await fetchImpl(url, { headers: makeAuthHeaders(apiKey) });
+      const res = await fetchImpl(url, { headers: makeAuthHeaders(apiKey), signal });
       if (!res.ok) {
         const bodyText = await res.text().catch(() => '');
         throw new PeerHttpError(`1sat-stack headers HTTP ${res.status} for ${url}`, {
@@ -150,12 +153,20 @@ export function create1SatStackPeer({
           url,
           bodyText: bodyText.slice(0, 512),
           retryable: isRetryableHttpStatus(res.status),
+          retryAfter: res.headers?.get?.('retry-after') ?? null,
         });
       }
       const ct = String(res.headers?.get?.('content-type') ?? '').toLowerCase();
+      const declaredStart = res.headers?.get?.('x-start-height');
+      const declaredCount = res.headers?.get?.('x-header-count');
+      if ((declaredStart != null && declaredStart !== fromHeight.toString()) ||
+          (declaredCount != null && (!/^\d+$/.test(declaredCount) || Number(declaredCount) > count))) {
+        throw new PeerHttpError('1sat-stack returned a different header range', { code: 'MALFORMED_HEADER', url });
+      }
       if (ct.includes('application/octet-stream')) {
         const buf = new Uint8Array(await res.arrayBuffer());
-        if (buf.length % 80 !== 0) {
+        if (buf.length % 80 !== 0 || buf.length > count * 80 ||
+            (declaredCount != null && buf.length !== Number(declaredCount) * 80)) {
           throw new PeerHttpError(`1sat-stack returned ${buf.length} header bytes (not multiple of 80)`, {
             statusCode: res.status, code: 'MALFORMED_HEADER', url,
           });
@@ -187,6 +198,7 @@ export function create1SatStackPeer({
           statusCode: res.status, code: 'MALFORMED_JSON', url,
         });
       }
+      if (list.length > count) throw new PeerHttpError('1sat-stack returned excess headers', { code: 'MALFORMED_HEADER', url });
       return list.map((item) => decodeHeader80(item));
     },
 
@@ -334,43 +346,37 @@ export function create1SatStackPeer({
       : {}),
   };
 
+  async function fetchProofBytes(txidHex, suffix, label) {
+    const wireId = toWireHex(txidHex, httpTxidOrder);
+    const url = `${root}/beef/${wireId}${suffix}`;
+    const res = await fetchImpl(url, { headers: makeAuthHeaders(apiKey) });
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      const bodyText = await res.text().catch(() => '');
+      throw new PeerHttpError(`1sat-stack ${label} HTTP ${res.status} for ${url}`, {
+        statusCode: res.status,
+        code: 'HTTP_ERROR',
+        url,
+        bodyText: bodyText.slice(0, 512),
+        retryable: isRetryableHttpStatus(res.status),
+      });
+    }
+    const bytes = await readBinaryOrHexBody(res, url);
+    return bytes.length > 0 ? bytes : null;
+  }
+
   const proofSource = {
     async getMerklePath(txidHex) {
-      const wireId = toWireHex(txidHex, httpTxidOrder);
-      const url = `${root}/beef/${wireId}/proof`;
-      const res = await fetchImpl(url, { headers: makeAuthHeaders(apiKey) });
-      if (res.status === 404) return null;
-      if (!res.ok) {
-        const bodyText = await res.text().catch(() => '');
-        throw new PeerHttpError(`1sat-stack proof HTTP ${res.status} for ${url}`, {
-          statusCode: res.status,
-          code: 'HTTP_ERROR',
-          url,
-          bodyText: bodyText.slice(0, 512),
-          retryable: isRetryableHttpStatus(res.status),
-        });
-      }
-      const bumpBytes = await readBinaryOrHexBody(res, url);
-      return bumpBytes.length > 0 ? { bumpBytes } : null;
+      const bumpBytes = await fetchProofBytes(txidHex, '/proof', 'proof');
+      return bumpBytes ? { bumpBytes } : null;
     },
 
-    async getRawTx(txidHex) {
-      const wireId = toWireHex(txidHex, httpTxidOrder);
-      const url = `${root}/beef/${wireId}/tx`;
-      const res = await fetchImpl(url, { headers: makeAuthHeaders(apiKey) });
-      if (res.status === 404) return null;
-      if (!res.ok) {
-        const bodyText = await res.text().catch(() => '');
-        throw new PeerHttpError(`1sat-stack raw tx HTTP ${res.status} for ${url}`, {
-          statusCode: res.status,
-          code: 'HTTP_ERROR',
-          url,
-          bodyText: bodyText.slice(0, 512),
-          retryable: isRetryableHttpStatus(res.status),
-        });
-      }
-      const raw = await readBinaryOrHexBody(res, url);
-      return raw.length > 0 ? raw : null;
+    getRawTx(txidHex) {
+      return fetchProofBytes(txidHex, '/tx', 'raw tx');
+    },
+
+    getBeef(txidHex) {
+      return fetchProofBytes(txidHex, '', 'BEEF');
     },
   };
 
@@ -387,6 +393,7 @@ export function create1SatStackPeer({
           url,
           bodyText: bodyText.slice(0, 512),
           retryable: isRetryableHttpStatus(res.status),
+          retryAfter: res.headers?.get?.('retry-after') ?? null,
         });
       }
       const ct = String(res.headers?.get?.('content-type') ?? '').toLowerCase();

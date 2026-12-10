@@ -46,6 +46,7 @@ export { IndexedDbCasStore } from './src/adapters/store_indexeddb_cas.mjs';
 
 export { MemoryHeaderStore } from './src/adapters/header_store_memory.mjs';
 export { IndexedDbHeaderStore } from './src/adapters/header_store_indexeddb.mjs';
+export { createPacedHeaderSync } from './src/runtime/header_download.mjs';
 
 export { createLocalKeyProvider } from './src/adapters/custody_local.mjs';
 export { createCompanionSignerDevice, createDelegatedKeyProvider } from './src/adapters/custody_delegated.mjs';

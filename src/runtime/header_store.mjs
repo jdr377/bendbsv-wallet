@@ -62,6 +62,11 @@ function cloneTip(tip) {
   };
 }
 
+function sameTip(a, b) {
+  return a.height === b.height && bytesEqual(a.headerId, b.headerId) &&
+    bytesEqual(a.cumulativeWork, b.cumulativeWork);
+}
+
 function validateCheckpoint(cp) {
   if (!cp || typeof cp !== 'object') {
     throw new HeaderChainError('bad-argument', 'checkpoint must be an object');
@@ -111,24 +116,31 @@ export const MAINNET_GENESIS_CHECKPOINT = Object.freeze({
   cumulativeWork: hexToBytes('0000000000000000000000000000000000000000000000000000000100010001'),
 });
 
-/**
- * Bend-verified persistent PoW header-chain store.
- *
- * Every header linkage check, compact nBits PoW target check, 256-bit
- * cumulative chainwork update, and competing-fork reorg decision executes
- * inside @bendbsv/core (`headerChainVerifyBatch` / `headerChainCompareFork`).
- * Never advances canonical tip or emits a reorg event without a Bend `ok` verdict.
- */
+// The opaque state begins with the 72-byte Bend chain tip and its wire version.
+export function mainnetStateMatchesTip(state, tip) {
+  if (!(state instanceof Uint8Array)) return false;
+  if (tip.height === 0n) return state.length === 0 && sameTip(tip, MAINNET_GENESIS_CHECKPOINT);
+  const count = tip.height >= 146n ? 147 : Number(tip.height) + 1;
+  return state.length === 77 + count * 40 && state[72] === 1 &&
+    new DataView(state.buffer, state.byteOffset, state.byteLength).getBigUint64(0, true) === tip.height &&
+    bytesEqual(state.subarray(8, 40), tip.headerId) &&
+    bytesEqual(state.subarray(40, 72), tip.cumulativeWork);
+}
+
+/** Genesis stores verify the mainnet schedule. Explicit checkpoints use anchored PoW. */
 export class VerifiedHeaderStore {
   constructor({ backend, checkpoint = MAINNET_GENESIS_CHECKPOINT } = {}) {
-    if (!backend || typeof backend.load !== 'function' || typeof backend.save !== 'function') {
+    if (!backend || typeof backend.load !== 'function' ||
+        (typeof backend.save !== 'function' && typeof backend.commit !== 'function')) {
       throw new HeaderChainError('bad-argument', 'VerifiedHeaderStore requires a persistence backend');
     }
     this._backend = backend;
     this._initialCheckpoint = validateCheckpoint(checkpoint);
     this._loaded = false;
+    this._loading = null;
     this._checkpoint = null;
     this._tip = null;
+    this._mainnetState = null;
     /** @type {Map<bigint, { height: bigint, header: Uint8Array, headerId: Uint8Array, cumulativeWork: Uint8Array | null }>} */
     this._headers = new Map();
     /** @type {Map<string, bigint>} */
@@ -146,14 +158,51 @@ export class VerifiedHeaderStore {
 
   async _ensureLoaded() {
     if (this._loaded) return;
+    if (!this._loading) this._loading = this._load();
+    try {
+      await this._loading;
+    } finally {
+      this._loading = null;
+    }
+  }
+
+  async _load() {
     const raw = await this._backend.load();
     if (raw) {
       this._hydrate(raw);
+      if (this._isMainnet() && this._mainnetState === null) await this._qualifyLegacyHistory();
     } else {
       this._initFromCheckpoint(this._initialCheckpoint);
-      await this._backend.save(this._serialize());
+      if (this._backend.commit) {
+        await this._backend.commit({
+          previousTip: null, metadata: this._serialize(), added: [...this._headers.values()], removed: [],
+        });
+        this._headers.clear();
+        this._byHash.clear();
+      } else {
+        await this._backend.save(this._serialize());
+      }
     }
     this._loaded = true;
+  }
+
+  _getRecord(height) {
+    return this._backend.getRecord ? this._backend.getRecord(height) : this._headers.get(height);
+  }
+
+  _isMainnet() {
+    return sameTip(this._checkpoint, MAINNET_GENESIS_CHECKPOINT);
+  }
+
+  async _commitRecords(previousTip, nextTip, added, removed = [], state = null) {
+    const metadata = this._serialize(nextTip, state);
+    await this._backend.commit({ previousTip, metadata, added, removed }).catch((error) => {
+      // A durable compare-and-swap conflict requires reloading on the next operation.
+      this._loaded = false;
+      throw error;
+    });
+    this._tip = cloneTip(nextTip);
+    this._mainnetState = state;
   }
 
   _initFromCheckpoint(cp) {
@@ -171,6 +220,7 @@ export class VerifiedHeaderStore {
     this._headers = new Map();
     this._byHash = new Map();
     this._byHash.set(bytesToHex(cp.headerId), cp.height);
+    this._mainnetState = this._isMainnet() ? new Uint8Array() : null;
     if (cp.header) {
       this._headers.set(cp.height, {
         height: cp.height,
@@ -181,7 +231,7 @@ export class VerifiedHeaderStore {
     }
   }
 
-  _serialize() {
+  _serialize(tip = this._tip, state = this._mainnetState) {
     const entries = [...this._headers.values()]
       .sort((a, b) => (a.height < b.height ? -1 : a.height > b.height ? 1 : 0))
       .map((rec) => ({
@@ -189,6 +239,7 @@ export class VerifiedHeaderStore {
         headerHex: bytesToHex(rec.header),
         headerIdHex: bytesToHex(rec.headerId),
         cumulativeWorkHex: rec.cumulativeWork ? bytesToHex(rec.cumulativeWork) : null,
+        ...(rec.difficultyState ? { difficultyStateHex: bytesToHex(rec.difficultyState) } : {}),
       }));
     return {
       schema: 1,
@@ -199,11 +250,12 @@ export class VerifiedHeaderStore {
         headerHex: this._checkpoint.header ? bytesToHex(this._checkpoint.header) : null,
       },
       tip: {
-        height: this._tip.height.toString(),
-        headerIdHex: bytesToHex(this._tip.headerId),
-        cumulativeWorkHex: bytesToHex(this._tip.cumulativeWork),
+        height: tip.height.toString(),
+        headerIdHex: bytesToHex(tip.headerId),
+        cumulativeWorkHex: bytesToHex(tip.cumulativeWork),
       },
       headers: entries,
+      ...(state ? { difficultyStateHex: bytesToHex(state) } : {}),
     };
   }
 
@@ -217,12 +269,16 @@ export class VerifiedHeaderStore {
       cumulativeWork: hexToBytes(doc.checkpoint.cumulativeWorkHex),
       header: doc.checkpoint.headerHex ? hexToBytes(doc.checkpoint.headerHex) : null,
     };
-    this._checkpoint = cp;
+    this._checkpoint = validateCheckpoint(cp);
     this._tip = {
       height: BigInt(doc.tip.height),
       headerId: hexToBytes(doc.tip.headerIdHex),
       cumulativeWork: hexToBytes(doc.tip.cumulativeWorkHex),
     };
+    this._mainnetState = doc.difficultyStateHex == null ? null : hexToBytes(doc.difficultyStateHex);
+    if (this._mainnetState && (!this._isMainnet() || !mainnetStateMatchesTip(this._mainnetState, this._tip))) {
+      throw new HeaderChainError('invalid-format', 'mainnet difficulty state does not match the persisted tip');
+    }
     this._headers = new Map();
     this._byHash = new Map();
     this._byHash.set(bytesToHex(cp.headerId), cp.height);
@@ -231,16 +287,94 @@ export class VerifiedHeaderStore {
       const header = hexToBytes(item.headerHex);
       const headerId = hexToBytes(item.headerIdHex);
       const cumulativeWork = item.cumulativeWorkHex ? hexToBytes(item.cumulativeWorkHex) : null;
-      this._headers.set(h, { height: h, header, headerId, cumulativeWork });
+      const difficultyState = item.difficultyStateHex == null ? null : hexToBytes(item.difficultyStateHex);
+      this._headers.set(h, { height: h, header, headerId, cumulativeWork, difficultyState });
       this._byHash.set(bytesToHex(headerId), h);
     }
+  }
+
+  _verifyMainnet(parent, headers) {
+    if (headers.length === 0) return parent;
+    if (typeof consumer.headerChainVerifyMainnetBatch !== 'function') {
+      throw new HeaderChainError('unsupported', 'installed Bend core lacks mainnet difficulty verification');
+    }
+    const result = consumer.headerChainVerifyMainnetBatch(parent.state, headers);
+    if (result.status !== 'ok') {
+      throw new HeaderChainError(result.status,
+        `Bend mainnet difficulty verification rejected headers from height ${parent.tip.height + 1n}: ${result.status}`);
+    }
+    return result;
+  }
+
+  async _replayMainnet(base, height, onBoundary) {
+    let verified = base;
+    while (verified.tip.height < height) {
+      const first = verified.tip.height + 1n;
+      const remaining = height - first + 1n;
+      const limit = BigInt(consumer.limits.headers);
+      const maximum = Number(remaining < limit ? remaining : limit);
+      const count = this._backend.replayBatchSize?.(first, maximum) ?? maximum;
+      const heights = Array.from({ length: count }, (_, i) => first + BigInt(i));
+      const records = this._backend.getRecords
+        ? await this._backend.getRecords(heights)
+        : heights.map((h) => this._headers.get(h));
+      if (records.some((record) => !record)) {
+        throw new HeaderChainError('missing-dependency', `missing canonical headers at ${first}`);
+      }
+      verified = this._verifyMainnet(verified, records.map((record) => record.header));
+      const last = records.at(-1);
+      if (!bytesEqual(verified.tip.headerId, last.headerId) ||
+          (last.cumulativeWork && !bytesEqual(verified.tip.cumulativeWork, last.cumulativeWork))) {
+        throw new HeaderChainError('invalid-receipt', 'replayed mainnet headers disagree with archived ID or chainwork');
+      }
+      onBoundary?.({ ...last, cumulativeWork: verified.tip.cumulativeWork, difficultyState: verified.state });
+    }
+    return verified;
+  }
+
+  async _qualifyLegacyHistory() {
+    const previousTip = cloneTip(this._tip);
+    const boundaries = [];
+    const verified = await this._replayMainnet(
+      { tip: this._checkpoint, state: new Uint8Array() }, this._tip.height,
+      (record) => { if (this._backend.updateDifficulty || !this._backend.commit) boundaries.push(record); },
+    );
+    if (!sameTip(previousTip, verified.tip)) {
+      throw new HeaderChainError('invalid-receipt', 'replayed mainnet headers disagree with legacy tip');
+    }
+    if (this._backend.updateDifficulty) {
+      await this._backend.updateDifficulty(previousTip, this._serialize(verified.tip, verified.state), boundaries);
+    } else if (!this._backend.commit) {
+      for (const record of boundaries) this._headers.set(record.height, record);
+      await this._backend.save(this._serialize(verified.tip, verified.state));
+    }
+    this._mainnetState = verified.state;
+  }
+
+  async _mainnetAt(height) {
+    if (height === this._tip.height) return { tip: this._tip, state: this._mainnetState };
+    let base = { tip: this._checkpoint, state: new Uint8Array() };
+    if (this._backend.getDifficultyCheckpoint) {
+      base = await this._backend.getDifficultyCheckpoint(height) ?? base;
+    } else {
+      for (let h = height; h > 0n; --h) {
+        const record = await this._getRecord(h);
+        if (!record?.difficultyState) continue;
+        base = { tip: record, state: record.difficultyState };
+        break;
+      }
+    }
+    if (!mainnetStateMatchesTip(base.state, base.tip)) {
+      throw new HeaderChainError('invalid-format', 'archived difficulty state does not match its branch');
+    }
+    return this._replayMainnet(base, height);
   }
 
   /**
    * Resolve exact Bend-computed ChainTip (including cumulativeWork) for any canonical height.
    * Uses Bend `headerChainVerifyBatch` from the nearest cached work boundary if needed — zero JS PoW math.
    */
-  _resolveTipAtHeight(height) {
+  async _resolveTipAtHeight(height) {
     if (height < this._checkpoint.height || height > this._tip.height) {
       throw new HeaderChainError('bad-argument', `height ${height} outside canonical range [${this._checkpoint.height}, ${this._tip.height}]`);
     }
@@ -252,7 +386,7 @@ export class VerifiedHeaderStore {
         cumulativeWork: this._checkpoint.cumulativeWork.slice(),
       };
     }
-    const targetRec = this._headers.get(height);
+    const targetRec = await this._getRecord(height);
     if (!targetRec) {
       throw new HeaderChainError('bad-argument', `missing canonical header at height ${height}`);
     }
@@ -266,7 +400,7 @@ export class VerifiedHeaderStore {
     // Walk back to the nearest height with Bend-computed cumulativeWork (at most 1 batch back).
     let baseH = height - 1n;
     while (baseH > this._checkpoint.height) {
-      const rec = this._headers.get(baseH);
+      const rec = await this._getRecord(baseH);
       if (rec?.cumulativeWork) break;
       baseH -= 1n;
     }
@@ -278,7 +412,7 @@ export class VerifiedHeaderStore {
         cumulativeWork: this._checkpoint.cumulativeWork.slice(),
       };
     } else {
-      const baseRec = this._headers.get(baseH);
+      const baseRec = await this._getRecord(baseH);
       stageTip = {
         height: baseRec.height,
         headerId: baseRec.headerId.slice(),
@@ -291,7 +425,7 @@ export class VerifiedHeaderStore {
       const slice = [];
       const end = cursor + BigInt(maxChunk) - 1n < height ? cursor + BigInt(maxChunk) - 1n : height;
       for (let h = cursor; h <= end; h += 1n) {
-        const rec = this._headers.get(h);
+        const rec = await this._getRecord(h);
         if (!rec) throw new HeaderChainError('bad-argument', `missing canonical header at height ${h}`);
         slice.push(rec.header);
       }
@@ -300,7 +434,7 @@ export class VerifiedHeaderStore {
         throw new HeaderChainError(res.status, `Bend tip resolution failed at height ${cursor}: ${res.status}`);
       }
       stageTip = res.tip;
-      const endRec = this._headers.get(end);
+      const endRec = this._backend.getRecord ? null : this._headers.get(end);
       if (endRec) endRec.cumulativeWork = res.tip.cumulativeWork.slice();
       cursor = end + 1n;
     }
@@ -330,7 +464,7 @@ export class VerifiedHeaderStore {
       throw new HeaderChainError('bad-argument', 'height must be a non-negative bigint');
     }
     await this._ensureLoaded();
-    const rec = this._headers.get(height);
+    const rec = await this._getRecord(height);
     return rec ? rec.header.slice() : null;
   }
 
@@ -339,7 +473,7 @@ export class VerifiedHeaderStore {
       throw new HeaderChainError('bad-argument', 'height must be a non-negative bigint');
     }
     await this._ensureLoaded();
-    const rec = this._headers.get(height);
+    const rec = await this._getRecord(height);
     if (!rec) return null;
     return {
       height: rec.height,
@@ -355,8 +489,24 @@ export class VerifiedHeaderStore {
       ? bytesToHex(headerId)
       : (typeof headerId === 'string' ? headerId.toLowerCase() : null);
     if (!hex || hex.length !== 64) return null;
-    const h = this._byHash.get(hex);
+    const h = this._backend.findHeight ? await this._backend.findHeight(hex) : this._byHash.get(hex);
     return h !== undefined ? h : null;
+  }
+
+  async getCanonicalHeaders(heights) {
+    const snapshot = async () => {
+      await this._ensureLoaded();
+      const records = this._backend.getRecords ?
+        await this._backend.getRecords(heights) : heights.map((height) => this._headers.get(height));
+      if (records.some((record) => !record)) return null;
+      return records.map((record) => ({
+        height: record.height,
+        id: record.headerId.slice(),
+        header: record.header.slice(),
+      }));
+    };
+    // Archive backends supply a consistent read without blocking on network sync.
+    return this._backend.getRecords ? snapshot() : this._withLock(snapshot);
   }
 
   async getSpvAnchorForHeight(height) {
@@ -364,7 +514,7 @@ export class VerifiedHeaderStore {
       throw new HeaderChainError('bad-argument', 'height must be a non-negative bigint');
     }
     await this._ensureLoaded();
-    const rec = this._headers.get(height);
+    const rec = await this._getRecord(height);
     if (!rec) return null;
     return {
       baseHeight: rec.height,
@@ -387,12 +537,14 @@ export class VerifiedHeaderStore {
     const maxChunk = consumer.limits.headers;
     const startTip = cloneTip(this._tip);
     let stageTip = cloneTip(startTip);
+    let state = this._mainnetState;
     const stagedRecords = [];
     let lastSingleBatchWork = null;
 
     for (let offset = 0; offset < headers.length; offset += maxChunk) {
       const chunk = headers.slice(offset, offset + maxChunk);
-      const res = consumer.headerChainVerifyBatch(stageTip, chunk);
+      const res = state ? this._verifyMainnet({ tip: stageTip, state }, chunk)
+        : consumer.headerChainVerifyBatch(stageTip, chunk);
       if (res.status !== 'ok') {
         throw new HeaderChainError(res.status, `Bend headerChainVerifyBatch rejected batch: ${res.status}`);
       }
@@ -402,28 +554,36 @@ export class VerifiedHeaderStore {
         // Bend verified chunk[i+1].prev_block == hash256(chunk[i]), and res.tip.headerId == hash256(chunk[last]).
         const headerId = i + 1 < chunk.length ? chunk[i + 1].slice(4, 36) : res.tip.headerId.slice();
         const cumulativeWork = i + 1 === chunk.length ? res.tip.cumulativeWork.slice() : null;
-        stagedRecords.push({ height: h, header: chunk[i], headerId, cumulativeWork });
+        const difficultyState = cumulativeWork ? res.state : undefined;
+        stagedRecords.push({ height: h, header: chunk[i], headerId, cumulativeWork, difficultyState });
       }
       stageTip = res.tip;
-      lastSingleBatchWork = offset === 0 && chunk.length === headers.length ? res.batchWork.slice() : null;
+      state = res.state ?? null;
+      lastSingleBatchWork = offset === 0 && chunk.length === headers.length ? res.batchWork?.slice() : null;
     }
 
-    // Commit staged records atomically with rollback if persistence fails.
-    const prevTip = this._tip;
-    for (const rec of stagedRecords) {
-      this._headers.set(rec.height, rec);
-      this._byHash.set(bytesToHex(rec.headerId), rec.height);
-    }
-    this._tip = cloneTip(stageTip);
-    try {
-      await this._backend.save(this._serialize());
-    } catch (err) {
+    if (this._backend.commit) {
+      await this._commitRecords(startTip, stageTip, stagedRecords, [], state);
+    } else {
+      // Commit staged records atomically with rollback if persistence fails.
+      const prevTip = this._tip;
       for (const rec of stagedRecords) {
-        this._headers.delete(rec.height);
-        this._byHash.delete(bytesToHex(rec.headerId));
+        this._headers.set(rec.height, rec);
+        this._byHash.set(bytesToHex(rec.headerId), rec.height);
       }
-      this._tip = prevTip;
-      throw err;
+      this._tip = cloneTip(stageTip);
+      try {
+        await this._backend.save(this._serialize(stageTip, state));
+        this._mainnetState = state;
+      } catch (err) {
+        for (const rec of stagedRecords) {
+          this._headers.delete(rec.height);
+          this._byHash.delete(bytesToHex(rec.headerId));
+        }
+        this._tip = prevTip;
+        throw err;
+      }
+
     }
 
     const batchWork = lastSingleBatchWork ?? bigIntToBeBytes32(
@@ -457,17 +617,26 @@ export class VerifiedHeaderStore {
       throw new HeaderChainError('bad-argument', `commonAncestorHeight ${commonAncestorHeight} out of range`);
     }
 
-    const currentBranch = [];
-    for (let h = commonAncestorHeight + 1n; h <= this._tip.height; h += 1n) {
-      const rec = this._headers.get(h);
-      if (!rec) throw new HeaderChainError('bad-argument', `missing canonical header at height ${h}`);
-      currentBranch.push(rec.header);
-    }
-    if (currentBranch.length > consumer.limits.headers || candidateHeaders.length > consumer.limits.headers) {
+    if (this._tip.height - commonAncestorHeight > BigInt(consumer.limits.headers) ||
+        candidateHeaders.length > consumer.limits.headers) {
       throw new HeaderChainError('resource-limit', `fork branch exceeds consumer header limit (${consumer.limits.headers})`);
     }
-
-    const ancestorTip = this._resolveTipAtHeight(commonAncestorHeight);
+    const currentBranch = [];
+    for (let h = commonAncestorHeight + 1n; h <= this._tip.height; h += 1n) {
+      const record = await this._getRecord(h);
+      if (!record) throw new HeaderChainError('bad-argument', `missing canonical header at height ${h}`);
+      currentBranch.push(record.header);
+    }
+    const parent = this._isMainnet() ? await this._mainnetAt(commonAncestorHeight) : null;
+    const ancestorTip = parent?.tip ?? await this._resolveTipAtHeight(commonAncestorHeight);
+    let qualifiedCandidate;
+    if (parent) {
+      const current = this._verifyMainnet(parent, currentBranch);
+      if (!sameTip(current.tip, this._tip)) {
+        throw new HeaderChainError('invalid-receipt', 'archived branch disagrees with Bend mainnet verification');
+      }
+      qualifiedCandidate = this._verifyMainnet(parent, candidateHeaders);
+    }
     const res = consumer.headerChainCompareFork(ancestorTip, currentBranch, candidateHeaders);
     if (res.status !== 'ok') {
       throw new HeaderChainError(res.status, `Bend headerChainCompareFork rejected fork: ${res.status}`);
@@ -479,13 +648,17 @@ export class VerifiedHeaderStore {
         candidateTip: cloneTip(res.candidateTip),
       };
     }
+    if (qualifiedCandidate && !sameTip(res.newTip, qualifiedCandidate.tip)) {
+      throw new HeaderChainError('invalid-receipt', 'Bend fork choice disagrees with the qualified candidate tip');
+    }
+    const state = qualifiedCandidate?.state ?? null;
 
     // Reorg approved by Bend: atomically detach old branch > commonAncestorHeight and install candidate branch.
     const previousTip = cloneTip(this._tip);
     const detachedRecords = [];
     const detachedHeaders = [];
     for (let h = commonAncestorHeight + 1n; h <= this._tip.height; h += 1n) {
-      const rec = this._headers.get(h);
+      const rec = await this._getRecord(h);
       if (rec) {
         detachedRecords.push(rec);
         detachedHeaders.push({ height: rec.height, headerIdHex: bytesToHex(rec.headerId) });
@@ -501,32 +674,39 @@ export class VerifiedHeaderStore {
       const cumulativeWork = i + 1 === candidateHeaders.length
         ? res.newTip.cumulativeWork.slice()
         : null;
-      replacementRecords.push({ height: h, header: candidateHeaders[i], headerId, cumulativeWork });
+      const difficultyState = cumulativeWork ? state : undefined;
+      replacementRecords.push({ height: h, header: candidateHeaders[i], headerId, cumulativeWork, difficultyState });
     }
 
-    for (const rec of detachedRecords) {
-      this._headers.delete(rec.height);
-      this._byHash.delete(bytesToHex(rec.headerId));
-    }
-    for (const rec of replacementRecords) {
-      this._headers.set(rec.height, rec);
-      this._byHash.set(bytesToHex(rec.headerId), rec.height);
-    }
-    this._tip = cloneTip(res.newTip);
-
-    try {
-      await this._backend.save(this._serialize());
-    } catch (err) {
-      for (const rec of replacementRecords) {
+    if (this._backend.commit) {
+      await this._commitRecords(previousTip, res.newTip, replacementRecords, detachedRecords, state);
+    } else {
+      for (const rec of detachedRecords) {
         this._headers.delete(rec.height);
         this._byHash.delete(bytesToHex(rec.headerId));
       }
-      for (const rec of detachedRecords) {
+      for (const rec of replacementRecords) {
         this._headers.set(rec.height, rec);
         this._byHash.set(bytesToHex(rec.headerId), rec.height);
       }
-      this._tip = previousTip;
-      throw err;
+      this._tip = cloneTip(res.newTip);
+
+      try {
+        await this._backend.save(this._serialize(res.newTip, state));
+        this._mainnetState = state;
+      } catch (err) {
+        for (const rec of replacementRecords) {
+          this._headers.delete(rec.height);
+          this._byHash.delete(bytesToHex(rec.headerId));
+        }
+        for (const rec of detachedRecords) {
+          this._headers.set(rec.height, rec);
+          this._byHash.set(bytesToHex(rec.headerId), rec.height);
+        }
+        this._tip = previousTip;
+        throw err;
+      }
+
     }
 
     const event = {
@@ -563,7 +743,7 @@ export class VerifiedHeaderStore {
         const ext = await this._appendHeadersLocked(headers);
         return { kind: 'extended', ...ext };
       }
-      const ancHeight = this._byHash.get(prevHex);
+      const ancHeight = this._backend.findHeight ? await this._backend.findHeight(prevHex) : this._byHash.get(prevHex);
       if (ancHeight !== undefined) {
         const outcome = await this._evaluateForkLocked(ancHeight, headers);
         if (outcome.decision === 'reorg') {
@@ -579,37 +759,57 @@ export class VerifiedHeaderStore {
     });
   }
 
-  async _findCommonAncestorFromPeer(headerSync, reorgSearchWindow) {
-    const windowBig = BigInt(Math.min(reorgSearchWindow, consumer.limits.headers));
+  async _findCommonAncestorFromPeer(headerSync, reorgSearchWindow, peerHeight) {
+    const windowBig = BigInt(Math.min(reorgSearchWindow, consumer.limits.headers - 1));
     const minH = this._tip.height - windowBig > this._checkpoint.height
       ? this._tip.height - windowBig
       : this._checkpoint.height;
-    for (let h = this._tip.height; h >= minH; h -= 1n) {
-      const peerHdrs = await headerSync.getHeaders(h, 1);
-      if (Array.isArray(peerHdrs) && peerHdrs.length >= 1 && peerHdrs[0] instanceof Uint8Array && peerHdrs[0].length === 80) {
-        const localRec = this._headers.get(h);
-        if (localRec && bytesEqual(peerHdrs[0], localRec.header)) {
-          return h;
+    const high = peerHeight < this._tip.height ? peerHeight : this._tip.height;
+    if (high < minH) return null;
+    let upper = Number(high - minH + 1n);
+    const perRequest = Math.min(upper, headerSync.maxBatchSize ?? upper);
+    while (upper > 0) {
+      const lower = Math.max(0, upper - perRequest);
+      const start = minH + BigInt(lower);
+      const count = upper - lower;
+      const peerHeaders = await headerSync.getHeaders(start, count);
+      if (!Array.isArray(peerHeaders) || peerHeaders.length > count) {
+        throw new HeaderChainError('invalid-receipt', 'peer returned an invalid reorg search range');
+      }
+      for (let i = peerHeaders.length - 1; i >= 0; i -= 1) {
+        const height = start + BigInt(i);
+        const local = await this._getRecord(height);
+        const remote = peerHeaders[i];
+        if (!(remote instanceof Uint8Array) || remote.length !== 80) {
+          throw new HeaderChainError('invalid-receipt', 'peer returned an invalid header in reorg search');
         }
-        if (!localRec && h === this._checkpoint.height) {
-          const hashed = consumer.hash256(peerHdrs[0]);
-          if (hashed.status === 'ok' && bytesEqual(hashed.digest, this._checkpoint.headerId)) {
-            return h;
-          }
+        if (local && bytesEqual(remote, local.header)) return height;
+        if (!local && height === this._checkpoint.height) {
+          const hash = consumer.hash256(remote);
+          if (hash.status === 'ok' && bytesEqual(hash.digest, this._checkpoint.headerId)) return height;
         }
       }
-      if (h === 0n) break;
+      upper = lower;
     }
     return null;
   }
 
-  syncFrom(headerSync, { batchSize = consumer.limits.headers, maxBatches = 1024, reorgSearchWindow = 64 } = {}) {
+  syncFrom(headerSync, { batchSize = consumer.limits.headers, maxBatches = 1024, reorgSearchWindow = 64, onProgress } = {}) {
     return this._withLock(async () => {
       await this._ensureLoaded();
       if (!headerSync || typeof headerSync.getTip !== 'function' || typeof headerSync.getHeaders !== 'function') {
         throw new HeaderChainError('bad-argument', 'syncFrom requires a HeaderSync provider');
       }
-      const step = Math.max(1, Math.min(batchSize, consumer.limits.headers));
+      const peerBatchSize = headerSync.maxBatchSize ?? 2000;
+      if (!Number.isSafeInteger(peerBatchSize) || peerBatchSize < 1 ||
+          !Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 2000 ||
+          !Number.isSafeInteger(maxBatches) || maxBatches < 1 ||
+          !Number.isSafeInteger(reorgSearchWindow) || reorgSearchWindow < 1) {
+        throw new HeaderChainError('bad-argument', 'invalid header sync limits');
+      }
+      // The network range and Bend ABI batch have separate limits. Each downloaded
+      // range is verified in bounded Bend chunks before a store commit.
+      const step = Math.min(batchSize, peerBatchSize);
       const previousHeight = this._tip.height;
       const reorgs = [];
       let appendedCount = 0n;
@@ -628,13 +828,13 @@ export class VerifiedHeaderStore {
           return { previousHeight, tip: cloneTip(this._tip), appendedCount, reorgs };
         }
         // Probe whether peer's header at peerTip.height matches our canonical header.
-        const localAtPeer = this._headers.get(peerTip.height);
+        const localAtPeer = await this._getRecord(peerTip.height);
         const peerAtTip = await headerSync.getHeaders(peerTip.height, 1);
         if (localAtPeer && peerAtTip?.length >= 1 && bytesEqual(localAtPeer.header, peerAtTip[0])) {
           return { previousHeight, tip: cloneTip(this._tip), appendedCount, reorgs };
         }
         // Peer is on a competing branch (possibly shorter with higher difficulty): evaluate via Bend!
-        const ancH = await this._findCommonAncestorFromPeer(headerSync, reorgSearchWindow);
+        const ancH = await this._findCommonAncestorFromPeer(headerSync, reorgSearchWindow, peerTip.height);
         if (ancH === null) {
           throw new HeaderChainError('invalid-receipt', 'could not locate common ancestor within reorg search window');
         }
@@ -653,7 +853,10 @@ export class VerifiedHeaderStore {
         const remaining = peerTip.height - this._tip.height;
         const want = remaining < BigInt(step) ? Number(remaining) : step;
         const batch = await headerSync.getHeaders(this._tip.height + 1n, want);
-        if (!Array.isArray(batch) || batch.length === 0) break;
+        if (!Array.isArray(batch) || batch.length > want) {
+          throw new HeaderChainError('invalid-receipt', 'peer returned more than the requested header range');
+        }
+        if (batch.length === 0) break;
 
         if (!(batch[0] instanceof Uint8Array) || batch[0].length !== 80) {
           throw new HeaderChainError('bad-argument', 'HeaderSync.getHeaders returned non-80-byte header');
@@ -662,11 +865,12 @@ export class VerifiedHeaderStore {
         if (prevHex === bytesToHex(this._tip.headerId)) {
           const ext = await this._appendHeadersLocked(batch);
           appendedCount += ext.addedCount;
+          onProgress?.({ height: ext.tip.height, target: peerTip.height, appendedCount });
           continue;
         }
 
         // Batch did not link to local tip: locate common ancestor and let Bend decide fork choice!
-        const ancH = await this._findCommonAncestorFromPeer(headerSync, reorgSearchWindow);
+        const ancH = await this._findCommonAncestorFromPeer(headerSync, reorgSearchWindow, peerTip.height);
         if (ancH === null) {
           throw new HeaderChainError('invalid-receipt', 'peer headers diverge without a common ancestor in search window');
         }

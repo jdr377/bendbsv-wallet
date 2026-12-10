@@ -31,6 +31,7 @@ import {
   MAINNET_GENESIS_CHECKPOINT,
   createLocalKeyProvider,
   create1SatStackPeer,
+  createPeerChainProvider,
   reverseHex,
 } from '../index.mjs';
 
@@ -99,6 +100,9 @@ assert.equal(completed.status, 'completed');
 assert.equal(completed.blockHeight, 170n);
 const proofPkg = await reconciler.getProofPackage(SATOSHI_TX_INTERNAL);
 assert.ok(proofPkg && proofPkg.atomicBeef.length > 300);
+const peerBeef = await createPeerChainProvider({ headerStore: genesisStore, peer })
+  .verifyPeerBeef(SATOSHI_TX_INTERNAL);
+assert.equal(toHex(peerBeef.txid), SATOSHI_TX_INTERNAL);
 reconciler.close();
 
 /* 2. Live Mainnet Tip Window Sync (tip - window .. live tip) + Disk Persistence */

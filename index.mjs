@@ -47,7 +47,9 @@ export { IndexedDbCasStore } from './src/adapters/store_indexeddb_cas.mjs';
 
 export { MemoryHeaderStore } from './src/adapters/header_store_memory.mjs';
 export { FileHeaderStore } from './src/adapters/header_store_file.mjs';
+export { FileHeaderArchive } from './src/adapters/header_archive_file.mjs';
 export { IndexedDbHeaderStore } from './src/adapters/header_store_indexeddb.mjs';
+export { createPacedHeaderSync } from './src/runtime/header_download.mjs';
 
 export { FileReconcilerStore } from './src/adapters/reconciler_store_file.mjs';
 

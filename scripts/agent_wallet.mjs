@@ -8,7 +8,7 @@
  * Usage:
  *   node scripts/agent_wallet.mjs init [--scheme brc75-v1|brc157-v1] [--dir .agent-wallet]
  *   node scripts/agent_wallet.mjs address [--label "..."]
- *   node scripts/agent_wallet.mjs sync [--peer http://127.0.0.1:18080/1sat]
+ *   node scripts/agent_wallet.mjs sync [--peer http://127.0.0.1:18080/1sat] [--header-archive <directory>]
  *   node scripts/agent_wallet.mjs balance
  *   node scripts/agent_wallet.mjs send <p2pkh-address> <satoshis> [--peer http://127.0.0.1:18080/1sat]
  *   node scripts/agent_wallet.mjs backup [--out backup.json]
@@ -16,7 +16,6 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import * as consumer from '@bendbsv/core/consumer';
 import {
   KEY_SCHEMES,
   generateMnemonicWallet,
@@ -25,6 +24,8 @@ import {
   WalletReconciler,
   FileCasStore,
   FileHeaderStore,
+  FileHeaderArchive,
+  createPacedHeaderSync,
   FileReconcilerStore,
   createLocalKeyProvider,
   createApprovalPolicy,
@@ -56,13 +57,15 @@ function parseArgs(argv) {
   return { cmd, positional, flags };
 }
 
-function walletPaths(dataDir) {
+function walletPaths(dataDir, headerArchive) {
   const dir = path.resolve(dataDir);
   return {
     dir,
     seedFile: path.join(dir, 'seed.local.json'),
     casFile: path.join(dir, 'wallet.cas.json'),
     headersFile: path.join(dir, 'headers.json'),
+    headersArchive: path.resolve(headerArchive ?? path.join(dir, 'headers')),
+    useSharedArchive: headerArchive != null,
     reconcilerFile: path.join(dir, 'reconciler.json'),
     backupFile: path.join(dir, 'backup.json'),
   };
@@ -91,7 +94,7 @@ function writeBackup(filePath, backup) {
   }
 }
 
-async function openWalletContext(paths, { peerUrl, windowBlocks = 128 }) {
+async function openWalletContext(paths, { peerUrl }) {
   const seed = loadSeed(paths);
   const derived = deriveRootKeyFromMnemonic({
     mnemonic: seed.mnemonic,
@@ -100,28 +103,12 @@ async function openWalletContext(paths, { peerUrl, windowBlocks = 128 }) {
     profileIndex: seed.profileIndex ?? 0,
   });
 
-  const peer = create1SatStackPeer({ baseUrl: peerUrl });
-
-  // Bootstrap FileHeaderStore if missing using a window checkpoint supplied by the configured peer.
-  let headerStore;
-  if (fs.existsSync(paths.headersFile)) {
-    headerStore = new FileHeaderStore(paths.headersFile);
-  } else {
-    const tip = await peer.headerSync.getTip();
-    const cpHeight = tip.height > BigInt(windowBlocks) ? tip.height - BigInt(windowBlocks) : 0n;
-    const hdrs = await peer.headerSync.getHeaders(cpHeight, 1);
-    if (hdrs.length !== 1) throw new Error(`Failed to fetch checkpoint header at height ${cpHeight}`);
-    const h = consumer.hash256(hdrs[0]);
-    if (h.status !== 'ok') throw new Error(`hash256 failed: ${h.status}`);
-    headerStore = new FileHeaderStore(paths.headersFile, {
-      checkpoint: {
-        height: cpHeight,
-        header: hdrs[0],
-        headerId: h.digest,
-        cumulativeWork: new Uint8Array(32),
-      },
-    });
-  }
+  const networkPeer = create1SatStackPeer({ baseUrl: peerUrl });
+  const legacy = !paths.useSharedArchive && fs.existsSync(paths.headersFile);
+  const headerStore = legacy ? new FileHeaderStore(paths.headersFile) : new FileHeaderArchive(paths.headersArchive);
+  const peer = legacy ? networkPeer : {
+    ...networkPeer, headerSync: createPacedHeaderSync(networkPeer.headerSync),
+  };
 
   const store = new FileCasStore(paths.casFile);
   const keys = createLocalKeyProvider({ identityPriv: derived.identityPriv });
@@ -177,7 +164,7 @@ async function openWalletContext(paths, { peerUrl, windowBlocks = 128 }) {
 const { cmd, positional, flags } = parseArgs(process.argv);
 const dataDir = typeof flags.dir === 'string' ? flags.dir : path.join(process.cwd(), '.agent-wallet');
 const peerUrl = typeof flags.peer === 'string' ? flags.peer : 'http://127.0.0.1:18080/1sat';
-const paths = walletPaths(dataDir);
+const paths = walletPaths(dataDir, typeof flags['header-archive'] === 'string' ? flags['header-archive'] : undefined);
 
 if (cmd === 'init') {
   if (fs.existsSync(paths.seedFile) && !flags.force) {

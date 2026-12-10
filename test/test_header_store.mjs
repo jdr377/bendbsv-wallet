@@ -13,6 +13,7 @@ import {
   VerifiedHeaderStore,
   MemoryHeaderStore,
   FileHeaderStore,
+  FileHeaderArchive,
   IndexedDbHeaderStore,
   HeaderChainError,
   MAINNET_GENESIS_CHECKPOINT,
@@ -21,6 +22,7 @@ import {
   MemoryCasStore,
   MemoryChainProvider,
   createLocalKeyProvider,
+  createPacedHeaderSync,
 } from '../index.mjs';
 import * as browserEntry from '../browser.mjs';
 
@@ -107,12 +109,13 @@ const CAND_BROKEN = fromHex(
 
 function createFakeIndexedDB() {
   const dbs = new Map();
+  const versions = new Map();
   return {
-    open(name) {
+    open(name, version = 1) {
       const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
       queueMicrotask(() => {
         let stores = dbs.get(name);
-        const isNew = !stores;
+        const shouldUpgrade = version > (versions.get(name) ?? 0);
         if (!stores) { stores = new Map(); dbs.set(name, stores); }
         const db = {
           objectStoreNames: { contains: (s) => stores.has(s) },
@@ -145,6 +148,17 @@ function createFakeIndexedDB() {
                     });
                     return r;
                   },
+                  delete(k) {
+                    pending += 1;
+                    const r = { onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      if (!aborted) map.delete(k);
+                      r.onsuccess?.();
+                      pending -= 1;
+                      queueMicrotask(maybeComplete);
+                    });
+                    return r;
+                  },
                   put(val) {
                     pending += 1;
                     const r = { result: undefined, onsuccess: null, onerror: null };
@@ -160,11 +174,15 @@ function createFakeIndexedDB() {
                 };
               },
             };
+            queueMicrotask(maybeComplete);
             return tx;
           },
         };
         req.result = db;
-        if (isNew) req.onupgradeneeded?.();
+        if (shouldUpgrade) {
+          versions.set(name, version);
+          req.onupgradeneeded?.();
+        }
         req.onsuccess?.();
       });
       return req;
@@ -402,13 +420,70 @@ try {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
+/* Binary archive reopens without rewriting the Genesis or earlier range files. */
+{
+  const archiveDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bendbsv-header-archive-'));
+  try {
+    const source = makeMockHeaderSync(new Map([[0n, MAINNET_GENESIS_CHECKPOINT.header],
+      [1n, MAINNET_BLK_1], [2n, MAINNET_BLK_2], [3n, MAINNET_BLK_3]]));
+    const first = new FileHeaderArchive(archiveDir);
+    await first.syncFrom(source, { batchSize: 2, maxBatches: 1 });
+    const before = fs.readdirSync(archiveDir).sort().map((name) => [
+      name, fs.readFileSync(path.join(archiveDir, name)),
+    ]);
+    assert.equal(before.length, 2);
+    const restored = new FileHeaderArchive(archiveDir);
+    assert.equal(await restored.getHeight(), 2n);
+    assert.equal(toHex(await restored.getHeaderForHeight(1n)), toHex(MAINNET_BLK_1));
+    await restored.syncFrom(source);
+    assert.equal(await restored.getHeight(), 3n);
+    assert.equal(await restored.findHeightByHash(MAINNET_BLK_1_ID), 1n);
+    for (const [name, bytes] of before) assert.deepEqual(fs.readFileSync(path.join(archiveDir, name)), bytes);
+  } finally {
+    fs.rmSync(archiveDir, { recursive: true, force: true });
+  }
+}
+
 // 3. IndexedDbHeaderStore (fake standards-faithful IDBFactory + restart)
 const fakeIdb = createFakeIndexedDB();
+{
+  const { exerciseIndexedDbMainnet } = await import('./header_indexeddb_resume.mjs');
+  const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/header-mainnet-fork.json', import.meta.url), 'utf-8'));
+  for (const phase of ['start', 'reorg', 'resume']) {
+    await exerciseIndexedDbMainnet({ indexedDB: fakeIdb, dbName: 'real-mainnet-fork' }, fixture, phase);
+  }
+}
 await runBackendSuite(
   'indexeddb',
   (key, cp) => new IndexedDbHeaderStore({ dbName: 'w3-headers', key, indexedDB: fakeIdb, checkpoint: cp }),
   (key) => new IndexedDbHeaderStore({ dbName: 'w3-headers', key, indexedDB: fakeIdb }),
 );
+
+/* A v1 snapshot can be reopened and resumed as transactional binary data. */
+{
+  let oldSnapshot;
+  const legacy = new VerifiedHeaderStore({
+    backend: { load: () => null, save: (snapshot) => { oldSnapshot = structuredClone(snapshot); } },
+  });
+  await legacy.appendHeaders([MAINNET_BLK_1]);
+  await new Promise((resolve, reject) => {
+    const req = fakeIdb.open('legacy-header-db', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('header_chains', { keyPath: 'id' });
+    req.onerror = reject;
+    req.onsuccess = () => {
+      const tx = req.result.transaction('header_chains', 'readwrite');
+      tx.oncomplete = resolve;
+      tx.onerror = reject;
+      tx.objectStore('header_chains').put({ id: 'mainnet', snapshot: { ...oldSnapshot, difficultyStateHex: undefined, headers: oldSnapshot.headers.map(({ difficultyStateHex, ...record }) => record) } });
+    };
+  });
+  const migrated = new IndexedDbHeaderStore({ dbName: 'legacy-header-db', indexedDB: fakeIdb });
+  assert.equal(await migrated.getHeight(), 1n);
+  await migrated.appendHeaders([MAINNET_BLK_2]);
+  const reopened = new IndexedDbHeaderStore({ dbName: 'legacy-header-db', indexedDB: fakeIdb });
+  assert.equal(await reopened.getHeight(), 2n);
+  assert.equal(toHex(await reopened.getHeaderForHeight(1n)), toHex(MAINNET_BLK_1));
+}
 
 /* === 4. Batch work exact check + corrupt checkpoint rejection + persistence failure rollback === */
 {
@@ -475,6 +550,47 @@ await runBackendSuite(
   assert.equal(typeof browserEntry.HeaderChainError, 'function');
   assert.equal(browserEntry.MAINNET_GENESIS_CHECKPOINT.height, 0n);
   assert.equal('FileHeaderStore' in browserEntry, false);
+}
+
+/* Transport throttling is exercised with a fake clock and no network. */
+{
+  let now = 100;
+  const started = [];
+  let active = 0;
+  let peak = 0;
+  let tries = 0;
+  const source = {
+    async getTip() {
+      active++;
+      peak = Math.max(active, peak);
+      started.push(['tip', now]);
+      await Promise.resolve();
+      active--;
+      return { height: 3n };
+    },
+    async getHeaders(height, count) {
+      active++;
+      peak = Math.max(active, peak);
+      started.push(['headers', now, height, count]);
+      await Promise.resolve();
+      active--;
+      if (tries++ === 0) throw Object.assign(new Error('rate limited'), {
+        statusCode: 429, retryable: true, retryAfter: '3',
+      });
+      return [MAINNET_BLK_1];
+    },
+  };
+  const paced = createPacedHeaderSync(source, {
+    now: () => now,
+    sleep: async (ms) => { now += ms; },
+  });
+  await Promise.all([paced.getTip(), paced.getHeaders(1n, 2000), paced.getTip()]);
+  assert.equal(peak, 1);
+  assert.deepEqual(started, [
+    ['tip', 100], ['headers', 1100, 1n, 2000],
+    ['headers', 4100, 1n, 2000], ['tip', 5100],
+  ]);
+  assert.throws(() => paced.getHeaders(1n, 2001), RangeError);
 }
 
 console.log('HEADER_STORE_OK backends=3/3 mainnet_sync=ok reorg=ok persistence=ok negative_controls=ok browser_safe=ok');

@@ -78,6 +78,7 @@ function createHttpHeaderSync({
 
   if (headerServiceMode === 'woc') {
     return {
+      maxBatchSize: 1,
       async getTip() {
         const url = `${root}/chain/info`;
         const json = await fetchJson(url);

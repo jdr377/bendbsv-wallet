@@ -13,6 +13,7 @@ import {
   createDelegatedKeyProvider,
   createBrowserExtensionWallet,
   create1SatStackPeer,
+  createPacedHeaderSync,
   createDirectArcPeer,
   reverseHex,
   webCryptoEntropy,
@@ -88,6 +89,7 @@ let alice = null;
 let bob = null;
 let headerStore = null;
 let reconciler = null;
+let archiveSync = null;
 let lastMsgMode = null; // 'brc77' | 'brc78'
 
 function getActivePeer() {
@@ -125,13 +127,13 @@ function getActivePeer() {
   };
 }
 
-function buildNetworkEngines(checkpoint = MAINNET_GENESIS_CHECKPOINT, headerKey = 'mainnet-genesis') {
+function buildNetworkEngines() {
   if (reconciler) reconciler.close();
   headerStore = new IndexedDbHeaderStore({
     dbName: HDR_DB_NAME,
-    key: headerKey,
+    key: 'mainnet-genesis',
     indexedDB: window.indexedDB,
-    checkpoint,
+    checkpoint: MAINNET_GENESIS_CHECKPOINT,
   });
   const recStore = new IndexedDbReconcilerStore({
     dbName: REC_DB_NAME,
@@ -184,42 +186,49 @@ async function refreshNetworkUI() {
 }
 
 async function onSyncLiveTip() {
+  if (archiveSync) {
+    archiveSync.abort();
+    return;
+  }
+  if ($('peer-mode').value !== '1sat-stack') {
+    log('Select 1Sat Stack to sync consecutive mainnet header ranges.', 'log-warn');
+    return;
+  }
   const peer = getActivePeer();
-  $('net-badge').textContent = 'syncing live tip…';
+  const controller = new AbortController();
+  archiveSync = controller;
+  const button = $('btn-sync-tip');
+  button.textContent = 'Pause header sync';
+  $('peer-mode').disabled = true;
   $('net-badge').className = 'badge warn';
+  $('net-badge').textContent = 'Syncing Genesis archive';
   try {
-    const liveTip = await peer.headerSync.getTip();
-    const win = liveTip.height > 16n ? 16n : liveTip.height;
-    const cpH = liveTip.height - win;
-    const cpHdrs = await peer.headerSync.getHeaders(cpH, 1);
-    if (!cpHdrs.length) throw new Error(`peer returned no checkpoint header at height ${cpH}`);
-    const cpHash = consumer.hash256(cpHdrs[0]);
-    if (cpHash.status !== 'ok') throw new Error(`hash256 failed: ${cpHash.status}`);
-
-    const t0 = performance.now();
-    // Fresh live-window store anchored at tip - 16
-    const winKey = `live-window-${cpH}`;
-    buildNetworkEngines({
-      height: cpH,
-      header: cpHdrs[0],
-      headerId: cpHash.digest,
-      cumulativeWork: new Uint8Array(32),
-    }, winKey);
-    const rep = await headerStore.syncFrom(peer.headerSync, { batchSize: 64 });
-    const dt = (performance.now() - t0).toFixed(0);
-    $('net-badge').textContent = `verified tip #${rep.tip.height}`;
-    $('net-badge').className = 'badge ok';
-    log(
-      `Synced ${rep.appendedCount} live mainnet headers (${cpH} → ${rep.tip.height}) in ${dt} ms via pure Bend PoW!\n` +
-      `  Tip (display): ${reverseHex(toHex(rep.tip.headerId))}\n` +
-      `  Window work:   0x${toHex(rep.tip.cumulativeWork).replace(/^0+/, '')}`,
-      'log-ok',
-    );
+    buildNetworkEngines();
+    const store = headerStore;
+    const paced = createPacedHeaderSync(peer.headerSync, { signal: controller.signal });
+    const rep = await store.syncFrom(paced, {
+      batchSize: 2000,
+      onProgress: ({ height, target }) => {
+        $('net-height').textContent = height.toString();
+        $('net-badge').textContent = `${height} / ${target} headers`;
+      },
+    });
+    $('net-badge').textContent = `PoW checked to #${rep.tip.height}`;
+    log(`Saved ${rep.appendedCount} headers in IndexedDB. Mainnet difficulty and proof of work checked.`, 'log-info');
     await refreshNetworkUI();
-  } catch (err) {
-    $('net-badge').textContent = 'sync failed';
-    $('net-badge').className = 'badge err';
-    log(`Live tip sync failed: ${err.message}`, 'log-err');
+  } catch (error) {
+    if (controller.signal.aborted) {
+      $('net-badge').textContent = 'Header sync paused';
+      await refreshNetworkUI();
+    } else {
+      $('net-badge').textContent = 'Header sync failed';
+      $('net-badge').className = 'badge err';
+      log(error.message, 'log-err');
+    }
+  } finally {
+    archiveSync = null;
+    button.textContent = 'Sync Genesis headers';
+    $('peer-mode').disabled = false;
   }
 }
 
@@ -230,7 +239,7 @@ async function onSync170AndVerifySatoshi() {
   $('net-badge').textContent = 'syncing 0 → 170…';
   $('net-badge').className = 'badge warn';
   try {
-    buildNetworkEngines(MAINNET_GENESIS_CHECKPOINT, 'mainnet-genesis');
+    buildNetworkEngines();
     const curH = await headerStore.getHeight();
     if (curH < 170n) {
       const t0 = performance.now();
@@ -282,17 +291,9 @@ async function onVerifyMainnetTx() {
     const b = mp.bumpBytes;
     const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
     const blkH = b[0] < 0xfd ? BigInt(b[0]) : b[0] === 0xfd ? BigInt(dv.getUint16(1, true)) : BigInt(dv.getUint32(1, true));
-    let anchor = await headerStore.getSpvAnchorForHeight(blkH);
+    const anchor = await headerStore.getSpvAnchorForHeight(blkH);
     if (!anchor) {
-      const hdrs = await peer.headerSync.getHeaders(blkH, 1);
-      if (!hdrs.length) throw new Error(`peer returned no header at block height ${blkH}`);
-      const hHash = consumer.hash256(hdrs[0]);
-      buildNetworkEngines({
-        height: blkH,
-        header: hdrs[0],
-        headerId: hHash.digest,
-        cumulativeWork: new Uint8Array(32),
-      }, `tx-block-${blkH}`);
+      throw new Error(`Block ${blkH} is missing from the verified archive. Sync Genesis headers before verifying this transaction.`);
     }
     await reconciler.registerAction({ txidHex: internalHex, reference: `spv-${displayHex.slice(0, 8)}`, status: 'unproven' });
     const t0 = performance.now();

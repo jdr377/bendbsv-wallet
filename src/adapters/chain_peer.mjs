@@ -52,6 +52,30 @@ export function createPeerChainProvider({
       };
     },
 
+    async verifyPeerBeef(txidHex, { mode = 'atomic', finality = null } = {}) {
+      const expected = String(txidHex).toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(expected)) throw new WalletError('bad-argument', 'invalid BEEF transaction ID');
+      if (!peer.proofSource?.getBeef || !headerStore.getCanonicalHeaders ||
+          typeof consumer.beefRequiredHeights !== 'function' || typeof consumer.verifySpvAtHeights !== 'function') {
+        throw new WalletError('missing-dependency', 'peer BEEF, canonical header lookup, and the M3 core exports are required');
+      }
+      const beef = await peer.proofSource.getBeef(expected);
+      if (!beef) throw new WalletError('missing-dependency', 'peer has no BEEF for the requested transaction');
+      const required = consumer.beefRequiredHeights(beef);
+      if (required.status !== 'ok') throw new WalletError(required.status, 'could not read BEEF proof heights');
+      if (required.heights.length > consumer.limits.headers) {
+        throw new WalletError('resource-limit', 'BEEF requires more headers than the SPV bridge limit');
+      }
+      const headers = await headerStore.getCanonicalHeaders(required.heights);
+      if (!headers) throw new WalletError('missing-dependency', 'BEEF requires a header absent from the canonical store');
+      const result = consumer.verifySpvAtHeights(beef, {
+        mode, headers, flags: spvFlags, scriptWork, minimumFee, finality,
+      });
+      if (result.status !== 'ok') throw new WalletError(result.status, 'Bend rejected peer BEEF');
+      if (bytesToHex(result.txid) !== expected) throw new WalletError('invalid-receipt', 'BEEF subject differs from the requested transaction');
+      return { ...result, beef };
+    },
+
     async getInputBeef(txidHex) {
       const norm = String(txidHex).toLowerCase();
       if (inputBeefCache.has(norm)) {
