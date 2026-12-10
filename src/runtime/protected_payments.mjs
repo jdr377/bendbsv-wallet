@@ -8,6 +8,7 @@ import {
 } from './derivation_registry.mjs';
 
 const METADATA_KEY = 'protectedPayments177';
+const BATCH_KEY = 'protectedBatches177';
 const ACCEPTED = new Set([
   'ACCEPTED', 'ACCEPTED_BY_NETWORK', 'SEEN_ON_NETWORK', 'SEEN_MULTIPLE_NODES', 'MINED', 'CONFIRMED', 'IMMUTABLE',
 ]);
@@ -34,6 +35,71 @@ export class ProtectedPayments {
     this.runtime = runtime;
     this.timer = null;
     this.poll = null;
+  }
+
+  backup(snapshot) {
+    return {
+      version: 1,
+      stateHex: bytesToHex(snapshot.stateBytes),
+      records: structuredClone(protectedRecords(snapshot.metadata)),
+      batches: structuredClone(snapshot.metadata?.[BATCH_KEY] ?? {}),
+      pending: snapshot.outbox
+        .filter((item) => item.kind === 'broadcast' && !item.delivered)
+        .map((item) => ({ txidHex: item.txidHex, signedTxHex: bytesToHex(item.signedTx) })),
+    };
+  }
+
+  restore(snapshot, saved, metadata) {
+    if (snapshot.outbox.length || bytesToHex(snapshot.stateBytes) !== bytesToHex(wallet.encodeWalletState(wallet.emptyWalletState())) ||
+        Object.keys(protectedRecords(snapshot.metadata)).length || Object.keys(snapshot.metadata?.[BATCH_KEY] ?? {}).length) {
+      throw new WalletError('invalid-transition', 'full wallet restore requires an empty authoritative store');
+    }
+    const isRecordMap = (value) => value && typeof value === 'object' && !Array.isArray(value);
+    const isHex = (value) => typeof value === 'string' && /^(?:[0-9a-f]{2})+$/.test(value);
+    if (!saved || saved.version !== 1 || !isHex(saved.stateHex) || !isRecordMap(saved.records) ||
+        !isRecordMap(saved.batches) || !Array.isArray(saved.pending)) {
+      throw new WalletError('invalid-format', 'invalid private protected-state backup');
+    }
+    const stateBytes = hexToBytes(saved.stateHex);
+    wallet.decodeWalletState(stateBytes);
+    const protectedIds = new Set();
+    for (const entry of Object.values(saved.records)) {
+      if (!entry || !isHex(entry.recordHex) || typeof entry.origin !== 'string') {
+        throw new WalletError('invalid-format', 'invalid protected backup record');
+      }
+      const recordBytes = hexToBytes(entry.recordHex);
+      const record = wallet.decodeProtectedPayment(recordBytes);
+      requireOk(wallet.advanceProtectedPayment({
+        state: stateBytes, recordBytes, now: 0n, height: 0n, observation: 'unknown',
+      }), 'match restored protected record to its anchor');
+      const rootId = txidOf(record.rootTx);
+      protectedIds.add(rootId);
+      protectedIds.add(txidOf(record.reclaimTx));
+      if (entry.publication && entry.publication.txidHex !== rootId) {
+        throw new WalletError('invalid-format', 'protected backup publication differs from the root');
+      }
+    }
+    for (const batch of Object.values(saved.batches)) {
+      if (!batch || !Array.isArray(batch.roots) || !Array.isArray(batch.children) || !isHex(batch.beefHex) ||
+          batch.roots.some((reference) => !Object.hasOwn(saved.records, reference) || saved.records[reference].origin !== batch.origin) ||
+          batch.children.some((bytes) => !isHex(bytes))) {
+        throw new WalletError('invalid-format', 'invalid protected backup batch');
+      }
+      for (const child of batch.children) protectedIds.add(txidOf(hexToBytes(child)));
+    }
+    const outbox = saved.pending.map((item) => {
+      if (!item || !isHex(item.signedTxHex)) throw new WalletError('invalid-format', 'invalid backup outbox item');
+      const signedTx = hexToBytes(item.signedTxHex);
+      const txidHex = txidOf(signedTx);
+      if (item.txidHex !== txidHex || protectedIds.has(txidHex)) {
+        throw new WalletError('invalid-format', 'invalid backup outbox transaction ID');
+      }
+      return { kind: 'broadcast', txidHex, signedTx };
+    });
+    return {
+      stateBytes, outbox,
+      metadata: { ...metadata, [METADATA_KEY]: structuredClone(saved.records), [BATCH_KEY]: structuredClone(saved.batches) },
+    };
   }
 
   start({ intervalMs = 5000, onError = () => {} } = {}) {
@@ -87,19 +153,33 @@ export class ProtectedPayments {
     }), 'verify signed anchor spend').signedTx;
   }
 
-  async create({ address, amountSatoshis, label, reference, peer = null, origin = this.runtime.defaultOrigin }, signable = false) {
+  async create({ address, amountSatoshis, label, reference, batch = false, peer = null, origin = this.runtime.defaultOrigin, callerInputs, callerBeef }, signable = false) {
     const rt = this.runtime;
     if (this.timer === null) throw new WalletError('missing-dependency', 'start the protected-payment monitor before prefunding');
-    if (typeof reference !== 'string' || !reference || reference === '__proto__') {
+    if (typeof reference !== 'string' || !reference || reference === '__proto__' || typeof batch !== 'boolean') {
       throw new WalletError('bad-argument', 'protected payment requires a stable reference');
     }
     const amount = BigInt(amountSatoshis);
     const recipientScript = p2pkhAddressToLockingScript(address, { network: rt.network }).lockingScript;
     const { satPerKb, minOutputSatoshis: dustFloor } = await rt.getFeePolicy({ peer });
     const terms = { label, amount, satPerKb, dustFloor, recipientScript };
+    const mixed = callerInputs !== undefined || callerBeef !== undefined;
+    if (mixed && (!signable || !Array.isArray(callerInputs) || !(callerBeef instanceof Uint8Array))) {
+      throw new WalletError('bad-argument', 'caller inputs require two-phase signing and funding BEEF');
+    }
+    let quoteInputs = {};
+    if (mixed) {
+      // The core validates descriptors and independently resolves them from this evidence.
+      const snapshot = await rt.refreshChainEvidence();
+      quoteInputs = {
+        callerInputs, state: snapshot.stateBytes, beef: callerBeef,
+        spv: await rt.chain.getSpvOptions('beef', { beefBytes: callerBeef }),
+      };
+    }
     const quoted = requireOk(wallet.quoteProtectedPayment({
-      ...terms, reclaimScript: recipientScript, ...await this.clock(),
+      ...terms, reclaimScript: recipientScript, ...await this.clock(), ...quoteInputs,
     }), 'quote finite protected payment');
+    if (mixed) await this.requireUnspent(callerInputs);
     await rt._requireApproval({ origin, action: 'createPayment', satoshis: quoted.anchorSatoshis });
 
     if (Object.hasOwn(protectedRecords((await rt.store.load()).metadata), reference)) {
@@ -135,19 +215,25 @@ export class ProtectedPayments {
     const reclaim = rt._deriveIndexedAddress('change', reclaimIndex);
     const reclaimScript = reclaim.lockingScript;
     const derivation = toSignerDerivation(key);
-    const rootTx = signable
+    const rootTx = mixed ? undefined : signable
       ? this.buildSpend(anchorRow, recipientScript, amount, satPerKb, dustFloor)
       : await this.signSpend(snapshot, anchorRow, recipientScript, amount, satPerKb, dustFloor, beef, spv,
         'protected-root', derivation);
     const reclaimTx = await this.signSpend(snapshot, anchorRow, reclaimScript, quoted.reclaimSatoshis, satPerKb, dustFloor, beef, spv,
       'protected-reclaim', derivation);
-    const currentSpv = await rt.chain.getSpvOptions('beef', { beefBytes: beef });
+    if (mixed) await this.requireUnspent([anchor, ...callerInputs]);
+    const fundingBeef = mixed ? requireOk(consumer.mergeBeef(beef, callerBeef), 'merge anchor and caller funding').beef : beef;
+    const currentSpv = await rt.chain.getSpvOptions('beef', { beefBytes: fundingBeef });
     const seal = signable ? wallet.prepareProtectedPayment : wallet.sealProtectedPayment;
     const sealed = requireOk(seal({
       ...terms, ...await this.clock(), reclaimScript, state: snapshot.stateBytes, accepted: true,
-      anchor, anchorScript: anchorRow.lockingScript, rootTx, reclaimTx, beef, spv: currentSpv,
+      anchor, anchorScript: anchorRow.lockingScript, rootTx, reclaimTx, beef: fundingBeef, spv: currentSpv,
+      ...(mixed ? { callerInputs } : {}),
     }), 'seal protected payment before release');
-    const result = signable ? { signableTransaction: rootTx, inputBeef: beef } : this.delivery(rootTx, beef);
+    const saved = wallet.decodeProtectedPayment(sealed.recordBytes);
+    const result = signable
+      ? { signableTransaction: saved.rootTx, inputBeef: fundingBeef }
+      : this.delivery(saved.rootTx, fundingBeef);
     if (Object.hasOwn(protectedRecords(snapshot.metadata), reference)) {
       throw new WalletError('duplicate-reference', 'protected reference already exists');
     }
@@ -163,10 +249,13 @@ export class ProtectedPayments {
     const metadata = writeRegistryToMetadata(snapshot.metadata, registry);
     metadata[METADATA_KEY] = {
       ...protectedRecords(metadata),
-      [reference]: { origin, label, address, amount: amount.toString(), recordHex: bytesToHex(sealed.recordBytes) },
+      [reference]: {
+        origin, label, address, amount: amount.toString(), recordHex: bytesToHex(sealed.recordBytes),
+        ...(batch ? { batch } : {}),
+        ...(mixed ? { callerBeefHex: bytesToHex(callerBeef), callerSatoshis: quoted.callerSatoshis.toString() } : {}),
+      },
     };
     await rt.store.commitCas(snapshot.version, sealed.nextStateBytes, [], metadata);
-    const saved = wallet.decodeProtectedPayment(sealed.recordBytes);
     return { reference, ...result, deadline: saved.deadline, mode: saved.mode };
   }
 
@@ -180,7 +269,14 @@ export class ProtectedPayments {
     return { txidHex, signedTx: rootTx, atomicBeef };
   }
 
-  async complete({ reference, origin = this.runtime.defaultOrigin, noSend = true, sendWith = [] }) {
+  async requireUnspent(inputs) {
+    const reports = await this.runtime._checkSpends(inputs, this.runtime.chain.chainIndexer);
+    if (!reports || reports.some((item) => item.spent)) {
+      throw new WalletError('outpoint-not-spendable', 'protected payment input is unavailable');
+    }
+  }
+
+  async complete({ reference, origin = this.runtime.defaultOrigin, noSend = true, sendWith = [], callerSpends, callerBeef }) {
     if (noSend !== true || !Array.isArray(sendWith) || sendWith.length) {
       throw new WalletError('bad-argument', 'protected signing requires noSend and carries no publication request');
     }
@@ -202,8 +298,18 @@ export class ProtectedPayments {
       requireOk(canSign, 'check protected signing deadline');
     }
     const record = wallet.decodeProtectedPayment(recordBytes);
-    const [report] = await rt._checkSpends([record.anchor], rt.chain.chainIndexer);
-    if (!report || report.spent) throw new WalletError('outpoint-not-spendable', 'protected funding anchor is unavailable');
+    const mixed = record.signedSizeBudget !== undefined;
+    const { outpoints } = requireOk(consumer.txInputOutpoints(record.rootTx), 'read protected input list');
+    if (mixed ? !Array.isArray(callerSpends) || callerSpends.length !== outpoints.length - 1
+      : callerSpends !== undefined || callerBeef !== undefined) {
+      throw new WalletError('bad-argument', 'completion requires one unlocking script per committed caller input');
+    }
+    if (mixed && callerSpends.some((spend) =>
+      !Number.isInteger(spend?.inputIndex) || spend.inputIndex < 1 || spend.inputIndex >= outpoints.length ||
+      !(spend.unlockingScript instanceof Uint8Array))) {
+      throw new WalletError('bad-argument', 'caller spends must refer to external inputs in the prepared draft');
+    }
+    await this.requireUnspent(outpoints);
 
     const source = wallet.decodeWalletState(snapshot.stateBytes).outputs.find((row) =>
       bytesToHex(row.txid) === bytesToHex(record.anchor.txid) && row.vout === record.anchor.vout);
@@ -214,12 +320,15 @@ export class ProtectedPayments {
       draftTx: record.rootTx, inputIndex: 0, sourceSatoshis: source.satoshis,
       sourceLockingScript: source.lockingScript, expectedRecipientScript: recipientScript,
       expectedRecipientSatoshis: BigInt(entry.amount), derivation: toSignerDerivation(derivation),
+      totalInputSatoshis: source.satoshis + BigInt(entry.callerSatoshis ?? 0),
     }), 'sign held anchor');
 
-    const [confirmed] = await rt._checkSpends([record.anchor], rt.chain.chainIndexer);
-    if (!confirmed || confirmed.spent) throw new WalletError('outpoint-not-spendable', 'protected anchor was spent during signing');
-    const beef = await rt.chain.getInputBeef(bytesToHex(record.anchor.txid));
-    if (!beef?.length) throw new WalletError('missing-dependency', 'protected funding evidence is unavailable');
+    await this.requireUnspent(outpoints);
+    const anchorBeef = await rt.chain.getInputBeef(bytesToHex(record.anchor.txid));
+    if (!anchorBeef?.length) throw new WalletError('missing-dependency', 'protected funding evidence is unavailable');
+    const beef = mixed
+      ? requireOk(consumer.mergeBeef(anchorBeef, callerBeef ?? hexToBytes(entry.callerBeefHex)), 'refresh mixed funding evidence').beef
+      : anchorBeef;
     const spv = await rt.chain.getSpvOptions('beef', { beefBytes: beef });
     snapshot = await rt.refreshChainEvidence();
     const current = protectedRecords(snapshot.metadata);
@@ -228,7 +337,9 @@ export class ProtectedPayments {
     }
     clock = await this.clock();
     const next = wallet.completeProtectedPayment({
-      state: snapshot.stateBytes, recordBytes, ...clock, unlockingScript: sig.unlockingScript, beef, spv,
+      state: snapshot.stateBytes, recordBytes, ...clock, beef, spv,
+      ...(mixed ? { spends: [{ inputIndex: 0, unlockingScript: sig.unlockingScript }, ...callerSpends] }
+        : { unlockingScript: sig.unlockingScript }),
     });
     if (next.status === 'invalid-transition') await this.step(reference, false);
     requireOk(next, 'finalize protected payment');
@@ -238,6 +349,299 @@ export class ProtectedPayments {
       ...snapshot.metadata, [METADATA_KEY]: { ...current, [reference]: { ...entry, recordHex: bytesToHex(next.recordBytes) } },
     });
     return { reference, ...delivery, deadline: completed.deadline, mode: completed.mode };
+  }
+
+  async publish({ sendWith, origin = this.runtime.defaultOrigin, delayed = false }) {
+    if (!this.timer) throw new WalletError('missing-dependency', 'start the protected-payment monitor before publication');
+    if (!Array.isArray(sendWith) || !sendWith.length || sendWith.length > 64 ||
+        sendWith.some((id) => !/^[0-9a-f]{64}$/.test(id)) ||
+        new Set(sendWith).size !== sendWith.length || typeof delayed !== 'boolean') {
+      throw new WalletError('bad-argument', 'sendWith requires unique protected transaction IDs');
+    }
+    const rt = this.runtime;
+    const snapshot = await rt.refreshChainEvidence();
+    const entries = protectedRecords(snapshot.metadata);
+    const members = new Map();
+    for (const [reference, entry] of Object.entries(entries)) {
+      const record = wallet.decodeProtectedPayment(hexToBytes(entry.recordHex));
+      if (record.phase === 'active' && (!entry.publication || entry.publication.state === 'rejected')) {
+        members.set(txidOf(record.rootTx), { reference, entry, record });
+      }
+    }
+    const selected = sendWith.map((txidHex) => {
+      const member = members.get(txidHex);
+      if (!member || member.entry.origin !== origin) {
+        throw new WalletError('permission-denied', 'sendWith member is unavailable to this origin');
+      }
+      return { txidHex, ...member };
+    });
+    for (const { txidHex, entry, record } of selected) {
+      await rt._requireApproval({ origin, action: 'createPayment', satoshis: BigInt(entry.amount) });
+      await rt.checkBroadcastInputs(record.rootTx, txidHex);
+    }
+    const clock = await this.clock();
+    const queued = { ...entries };
+    for (const { txidHex, reference, entry } of selected) {
+      requireOk(wallet.beginProtectedPublication({
+        state: snapshot.stateBytes, recordBytes: hexToBytes(entry.recordHex),
+        txid: hexToBytes(txidHex), consent: true, ...clock,
+      }), 'validate protected sendWith before queuing');
+      queued[reference] = { ...entry, publication: { txidHex, state: 'queued' } };
+    }
+    await rt.store.commitCas(snapshot.version, snapshot.stateBytes, [], { ...snapshot.metadata, [METADATA_KEY]: queued });
+    const sendWithResults = [];
+    for (const { txidHex, reference } of selected) {
+      if (delayed) {
+        sendWithResults.push({ txidHex, status: 'queued' });
+      } else {
+        try {
+          sendWithResults.push(await this.publishQueued(reference));
+        } catch (error) {
+          const entry = protectedRecords((await rt.store.load()).metadata)[reference];
+          sendWithResults.push({ txidHex, status: entry.publication.state, error: error.status ?? 'publication-failed' });
+        }
+      }
+    }
+    return { sendWithResults };
+  }
+
+  async publishQueued(reference) {
+    const rt = this.runtime;
+    const snapshot = await rt.refreshChainEvidence();
+    const entries = protectedRecords(snapshot.metadata);
+    const entry = entries[reference];
+    const { state, txidHex } = entry.publication;
+    if (state !== 'queued') return { txidHex, status: state };
+    const recordBytes = hexToBytes(entry.recordHex);
+    const record = wallet.decodeProtectedPayment(recordBytes);
+    const clock = await this.clock();
+    const transition = wallet.beginProtectedPublication({
+      state: snapshot.stateBytes, recordBytes, txid: hexToBytes(txidHex),
+      consent: true, ...clock,
+    });
+    if (transition.status === 'invalid-transition') {
+      await this.step(reference, false);
+      return { txidHex, status: 'expired' };
+    }
+    requireOk(transition, 'begin protected sendWith');
+    await rt.checkBroadcastInputs(record.rootTx, txidHex);
+    const fenced = requireOk(wallet.beginProtectedPublication({
+      state: snapshot.stateBytes, recordBytes, txid: hexToBytes(txidHex), consent: true, ...await this.clock(),
+    }), 'recheck deadline immediately before protected sendWith');
+    await rt.store.commitCas(snapshot.version, fenced.nextStateBytes, [], {
+      ...snapshot.metadata,
+      [METADATA_KEY]: {
+        ...entries, [reference]: {
+          ...entry, recordHex: bytesToHex(fenced.recordBytes), publication: { txidHex, state: 'uncertain' },
+        },
+      },
+    });
+    let response;
+    try {
+      response = await rt.chain.broadcast(txidHex, record.rootTx);
+    } catch {
+      return { txidHex, status: 'uncertain' };
+    }
+    const verdict = processorAccepted(response, txidHex) ? 'root-accepted'
+      : response?.txidHex === txidHex && response.rawStatus === 'REJECTED' ? 'publication-rejected' : null;
+    if (!verdict) return { txidHex, status: 'uncertain' };
+    const reconciled = await this.step(reference, false, null, verdict);
+    return { txidHex, status: reconciled.phase === 'root-observed' ? 'accepted' : 'rejected' };
+  }
+
+  async batchPlan(snapshot, batch, requested, beef) {
+    const rt = this.runtime;
+    const entries = protectedRecords(snapshot.metadata);
+    const roots = batch.roots.map((reference) => {
+      const entry = entries[reference];
+      if (!entry?.batch || entry.origin !== batch.origin) {
+        throw new WalletError('permission-denied', 'protected batch requires an authorized batch root');
+      }
+      const recordBytes = hexToBytes(entry.recordHex);
+      const record = wallet.decodeProtectedPayment(recordBytes);
+      return { reference, txidHex: txidOf(record.rootTx), signedTx: record.rootTx, recordBytes, amount: BigInt(entry.amount) };
+    });
+    const children = batch.children.map(hexToBytes);
+    const members = new Map(roots.map((root) => [root.txidHex, root]));
+    for (const signedTx of children) members.set(txidOf(signedTx), { signedTx });
+    const plan = requireOk(wallet.planProtectedBatch({
+      state: snapshot.stateBytes, rootRecords: roots.map((root) => root.recordBytes), children,
+      requested: requested.map(hexToBytes), beef, spv: await rt.chain.getSpvOptions('beef', { beefBytes: beef }),
+      ...await this.clock(),
+    }), 'validate protected batch ancestry');
+    return plan.members.map(({ txid, roots: inherited }) => {
+      const txidHex = bytesToHex(txid);
+      const budget = inherited.reduce((total, rootId) => total + members.get(bytesToHex(rootId)).amount, 0n);
+      return { txidHex, ...members.get(txidHex), budget };
+    });
+  }
+
+  async retainBatch({ reference, roots, children, beef, origin = this.runtime.defaultOrigin }) {
+    const rt = this.runtime;
+    if (!this.timer) throw new WalletError('missing-dependency', 'start the protected-payment monitor before retaining a batch');
+    if (typeof reference !== 'string' || !reference || reference === '__proto__' ||
+        !Array.isArray(roots) || !roots.length || roots.length > 16 || new Set(roots).size !== roots.length ||
+        !roots.every((id) => typeof id === 'string') || !Array.isArray(children) || !children.length ||
+        children.length > 48 || children.some((tx) => !(tx instanceof Uint8Array)) || !(beef instanceof Uint8Array)) {
+      throw new WalletError('bad-argument', 'invalid protected batch');
+    }
+    const snapshot = await rt.refreshChainEvidence();
+    const batches = snapshot.metadata?.[BATCH_KEY] ?? {};
+    if (Object.hasOwn(batches, reference)) throw new WalletError('duplicate-reference', 'protected batch already retained');
+    if (Object.values(batches).some((batch) => batch.roots.some((id) => roots.includes(id)))) {
+      throw new WalletError('outpoint-reserved', 'protected root already belongs to a retained batch');
+    }
+    const batch = { origin, roots: [...roots], children: children.map(bytesToHex), beefHex: bytesToHex(beef) };
+    const ids = children.map(txidOf);
+    const closure = await this.batchPlan(snapshot, batch, ids, beef);
+    for (const member of closure) await rt.checkBroadcastInputs(member.signedTx, member.txidHex);
+    await rt.store.commitCas(snapshot.version, snapshot.stateBytes, [], {
+      ...snapshot.metadata, [BATCH_KEY]: { ...batches, [reference]: batch },
+    });
+    return { reference, txids: ids };
+  }
+
+  async publishBatch({ reference, sendWith, beef, origin = this.runtime.defaultOrigin, delayed = false }) {
+    const rt = this.runtime;
+    if (!this.timer) throw new WalletError('missing-dependency', 'start the protected-payment monitor before publishing a batch');
+    if (!Array.isArray(sendWith) || !sendWith.length || sendWith.length > 64 ||
+        sendWith.some((id) => !/^[0-9a-f]{64}$/.test(id)) || new Set(sendWith).size !== sendWith.length ||
+        typeof delayed !== 'boolean' || (beef !== undefined && !(beef instanceof Uint8Array))) {
+      throw new WalletError('bad-argument', 'sendWith requires unique protected transaction IDs');
+    }
+    const snapshot = await rt.refreshChainEvidence();
+    const batches = snapshot.metadata?.[BATCH_KEY] ?? {};
+    const batch = Object.hasOwn(batches, reference) && batches[reference];
+    if (!batch || batch.origin !== origin) throw new WalletError('permission-denied', 'protected batch origin');
+    if (batch.intent) throw new WalletError('outpoint-reserved', 'protected batch already has a publication intent');
+    const evidence = beef ?? hexToBytes(batch.beefHex);
+    const closure = await this.batchPlan(snapshot, batch, sendWith, evidence);
+    for (const member of closure) {
+      await rt.checkBroadcastInputs(member.signedTx, member.txidHex);
+      await rt._requireApproval({ origin, action: 'createPayment', satoshis: member.budget });
+    }
+    const intent = {
+      requested: [...sendWith], ordered: closure.map(({ txidHex }) => txidHex),
+      results: Object.fromEntries(closure.map(({ txidHex }) => [txidHex, 'queued'])),
+    };
+    await rt.store.commitCas(snapshot.version, snapshot.stateBytes, [], {
+      ...snapshot.metadata, [BATCH_KEY]: { ...batches, [reference]: { ...batch, beefHex: bytesToHex(evidence), intent } },
+    });
+    try {
+      if (!delayed) await this.resumeBatch(reference);
+    } catch (error) {
+      const current = (await rt.store.load()).metadata[BATCH_KEY][reference].intent.results;
+      return { sendWithResults: sendWith.map((txidHex) => ({
+        txidHex, status: current[txidHex], ...(current[txidHex] !== 'accepted' ? { error: error.status ?? 'publication-failed' } : {}),
+      })) };
+    }
+    const current = (await rt.store.load()).metadata[BATCH_KEY][reference].intent.results;
+    return { sendWithResults: sendWith.map((txidHex) => ({ txidHex, status: current[txidHex] })) };
+  }
+
+  async saveBatchStatus(reference, txidHex, from, status) {
+    const rt = this.runtime;
+    const snapshot = await rt.store.load();
+    const batches = snapshot.metadata[BATCH_KEY];
+    const batch = batches[reference];
+    if (batch.intent.results[txidHex] !== from) return false;
+    const intent = { ...batch.intent, results: { ...batch.intent.results, [txidHex]: status } };
+    await rt.store.commitCas(snapshot.version, snapshot.stateBytes, [], {
+      ...snapshot.metadata, [BATCH_KEY]: { ...batches, [reference]: { ...batch, intent } },
+    });
+    return true;
+  }
+
+  async resumeBatch(reference) {
+    const rt = this.runtime;
+    const snapshot = await rt.refreshChainEvidence();
+    const batch = snapshot.metadata[BATCH_KEY][reference];
+    const { intent } = batch;
+    if (!intent || intent.ordered.every((id) => intent.results[id] === 'accepted')) return;
+    for (const txidHex of intent.ordered) {
+      const state = intent.results[txidHex];
+      if (state === 'rejected' || state === 'expired') return;
+    }
+    // Resolve an exact accepted prefix before recomputing finite deadlines.
+    // An uncertain original is only reconciled from processor or proof evidence.
+    for (const txidHex of intent.ordered) {
+      const state = intent.results[txidHex];
+      if (state === 'accepted') continue;
+      const report = await rt.chain.getStatus(txidHex);
+      if (processorAccepted(report, txidHex)) {
+        const record = protectedRecords(snapshot.metadata);
+        const root = batch.roots.find((key) => txidOf(wallet.decodeProtectedPayment(hexToBytes(record[key].recordHex)).rootTx) === txidHex);
+        if (root) await this.step(root, false);
+        await this.saveBatchStatus(reference, txidHex, state, 'accepted');
+        return;
+      }
+      if (state === 'uncertain') {
+        if (report?.txidHex === txidHex && report.rawStatus === 'REJECTED') {
+          await this.saveBatchStatus(reference, txidHex, state, 'rejected');
+        }
+        return;
+      }
+      break;
+    }
+    const current = await rt.refreshChainEvidence();
+    let closure;
+    try {
+      closure = await this.batchPlan(current, batch, intent.requested, hexToBytes(batch.beefHex));
+    } catch (error) {
+      if (error.status !== 'invalid-transition') throw error;
+      // Individual roots are monitored independently, so a losing root can
+      // revoke its own descendants without reclaiming a sibling's anchor.
+      return;
+    }
+    for (const { txidHex, reference: root, signedTx } of closure) {
+      if (intent.results[txidHex] !== 'queued') continue;
+      await rt.checkBroadcastInputs(signedTx, txidHex);
+      if (root) {
+        const entry = protectedRecords((await rt.store.load()).metadata)[root];
+        const result = entry.publication?.state === 'queued' ? await this.publishQueued(root)
+          : (await this.publish({ sendWith: [txidHex], origin: batch.origin })).sendWithResults[0];
+        await this.saveBatchStatus(reference, txidHex, 'queued', result.status);
+        if (result.status !== 'accepted') break;
+      } else {
+        if (!await this.saveBatchStatus(reference, txidHex, 'queued', 'uncertain')) break;
+        let response;
+        try {
+          response = await rt.chain.broadcast(txidHex, signedTx);
+        } catch {
+          break;
+        }
+        if (!processorAccepted(response, txidHex)) {
+          if (response?.txidHex === txidHex && response.rawStatus === 'REJECTED') {
+            await this.saveBatchStatus(reference, txidHex, 'uncertain', 'rejected');
+          }
+          break;
+        }
+        await this.saveBatchStatus(reference, txidHex, 'uncertain', 'accepted');
+      }
+    }
+  }
+
+  async issueLifecycle({ reference, origin = this.runtime.defaultOrigin }) {
+    const rt = this.runtime;
+    const snapshot = await rt.store.load();
+    const entries = protectedRecords(snapshot.metadata);
+    const entry = Object.hasOwn(entries, reference) && entries[reference];
+    if (!entry || entry.origin !== origin) throw new WalletError('permission-denied', 'protected lifecycle origin');
+    await rt._requireApproval({ origin, action: 'signMessage' });
+    if (entry.statement) return structuredClone(entry.statement);
+    if (!rt.keys.signProtectedLifecycle) {
+      throw new WalletError('unsupported', 'custody cannot issue protected lifecycle statements');
+    }
+    const request = { state: snapshot.stateBytes, recordBytes: hexToBytes(entry.recordHex), network: rt.network };
+    const { signature } = requireOk(await rt.keys.signProtectedLifecycle(request), 'sign protected lifecycle');
+    const signer = rt.keys.identityPub;
+    const { message } = requireOk(wallet.protectedLifecycleMessage({ ...request, signer, signature }), 'verify protected lifecycle');
+    const text = new TextDecoder().decode(message);
+    const statement = { statement: JSON.parse(text.slice(text.indexOf('\n') + 1)), signer: bytesToHex(signer), signature: bytesToHex(signature) };
+    await rt.store.commitCas(snapshot.version, snapshot.stateBytes, [], {
+      ...snapshot.metadata, [METADATA_KEY]: { ...entries, [reference]: { ...entry, statement } },
+    });
+    return structuredClone(statement);
   }
 
   async observation(record) {
@@ -255,7 +659,9 @@ export class ProtectedPayments {
     const known = status?.txidHex === rootId;
     const absent = known && (status.rawStatus === 'NOT_FOUND' || status.detail === 'not found' ||
       status.status === 'rejected' || status.status === 'invalid');
-    let observation = processorAccepted(status, rootId) ? 'root-accepted' : 'unknown';
+    let observation = processorAccepted(status, rootId) ? 'root-accepted'
+      : record.phase === 'publishing' && known && status.rawStatus === 'REJECTED' ? 'publication-rejected'
+        : 'unknown';
     let atomicBeef = null;
     let spv = null;
     try {
@@ -273,7 +679,7 @@ export class ProtectedPayments {
     return { observation, atomicBeef, spv };
   }
 
-  async step(reference, revoke, origin) {
+  async step(reference, revoke, origin, publicationVerdict) {
     const rt = this.runtime;
     const snapshot = await rt.refreshChainEvidence();
     const entries = protectedRecords(snapshot.metadata);
@@ -284,18 +690,30 @@ export class ProtectedPayments {
     const record = wallet.decodeProtectedPayment(recordBytes);
     if (record.phase === 'cancelled') return { reference, directive: 'hold', phase: record.phase };
     const { observation, atomicBeef, spv } = await this.observation(record);
+    const observed = record.phase === 'publishing' && observation !== 'root-accepted'
+      ? publicationVerdict ?? observation : observation;
     let state = snapshot.stateBytes;
     if (atomicBeef && spv) {
       const proved = wallet.observeMined({ state, atomicBeef, spv });
       if (proved.status === 'ok') state = proved.nextStateBytes;
     }
     const next = requireOk(wallet.advanceProtectedPayment({
-      state, recordBytes, revoke, observation, ...await this.clock(),
+      state, recordBytes, revoke: revoke || entry.revokeWhilePublishing === true, observation: observed, ...await this.clock(),
     }), 'advance protected action');
     const nextHex = bytesToHex(next.recordBytes);
-    if (nextHex !== entry.recordHex || bytesToHex(snapshot.stateBytes) !== bytesToHex(next.nextStateBytes)) {
+    const phase = wallet.decodeProtectedPayment(next.recordBytes).phase;
+    const updated = { ...entry, recordHex: nextHex };
+    const deferRevocation = revoke && phase === 'publishing' && !entry.revokeWhilePublishing;
+    if (deferRevocation) updated.revokeWhilePublishing = true;
+    if (entry.publication && nextHex !== entry.recordHex) {
+      const state = phase === 'root-observed' ? 'accepted'
+        : observed === 'publication-rejected' ? 'rejected'
+          : entry.publication.state === 'queued' ? 'expired' : entry.publication.state;
+      updated.publication = { ...entry.publication, state };
+    }
+    if (deferRevocation || nextHex !== entry.recordHex || bytesToHex(snapshot.stateBytes) !== bytesToHex(next.nextStateBytes)) {
       await rt.store.commitCas(snapshot.version, next.nextStateBytes, [], {
-        ...snapshot.metadata, [METADATA_KEY]: { ...entries, [reference]: { ...entry, recordHex: nextHex } },
+        ...snapshot.metadata, [METADATA_KEY]: { ...entries, [reference]: updated },
       });
     }
     if (next.directive === 'submit-reclaim') {
@@ -303,17 +721,27 @@ export class ProtectedPayments {
       await rt.checkBroadcastInputs(record.reclaimTx, txidHex);
       await rt.chain.broadcast(txidHex, record.reclaimTx);
     }
-    return { reference, directive: next.directive, phase: wallet.decodeProtectedPayment(next.recordBytes).phase };
+    return { reference, directive: next.directive, phase };
   }
 
   async tick() {
     if (this.poll) return this.poll;
     const run = async () => {
-      const records = protectedRecords((await this.runtime.store.load()).metadata);
+      const { metadata } = await this.runtime.store.load();
+      const records = protectedRecords(metadata);
       const results = [];
       for (const reference of Object.keys(records)) {
         try {
+          if (records[reference].publication?.state === 'queued') await this.publishQueued(reference);
           results.push(await this.step(reference, false));
+        } catch (error) {
+          results.push({ reference, error: error.status ?? 'protected-monitor-failed' });
+        }
+      }
+      for (const [reference, batch] of Object.entries(metadata?.[BATCH_KEY] ?? {})) {
+        if (!batch.intent) continue;
+        try {
+          await this.resumeBatch(reference);
         } catch (error) {
           results.push({ reference, error: error.status ?? 'protected-monitor-failed' });
         }

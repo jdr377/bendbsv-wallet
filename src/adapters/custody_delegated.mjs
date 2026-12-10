@@ -22,6 +22,7 @@ function resolveDeviceSigningKey(idPriv, identityPub, fundPriv, fundingPub, deri
   if (![0, 1, 2].includes(securityLevel) || typeof protocolName !== 'string' || typeof keyId !== 'string') {
     return { status: 'bad-argument' };
   }
+  if (protocolName.trim().toLowerCase() === 'p nosend lifecycle') return { status: 'permission-denied' };
   let cpPub;
   if (counterparty === 'self') cpPub = identityPub;
   else if (counterparty === 'anyone') cpPub = getAnyonePublicKey();
@@ -153,6 +154,16 @@ export function createCompanionSignerDevice({
       return { status: 'ok', unlockingScript: ulk.script };
     },
 
+    signProtectedLifecycle(request) {
+      const payload = wallet.protectedLifecycleMessage(request);
+      if (payload.status !== 'ok') return payload;
+      const key = consumer.brc42DerivePrivate(idPriv, getAnyonePublicKey(), '2-p nosend lifecycle-1');
+      if (key.status !== 'ok') return key;
+      const digest = consumer.sha256(payload.message);
+      if (digest.status !== 'ok') return digest;
+      return consumer.ecdsaSign(digest.digest, key.privateKey, { lowS: true });
+    },
+
     signMessage({ message, verifierPub = null, keyId }) {
       return mustOk(wallet.brc77Sign({ signerPriv: idPriv, verifierPub, keyId, message }), 'device brc77Sign').envelope;
     },
@@ -192,6 +203,9 @@ export function createDelegatedKeyProvider(device) {
     fundingPub: device.fundingPub.slice(),
     derivePublicKey: (opts) => device.derivePublicKey(opts),
     signInput: (req) => device.signInput(req),
+    ...(typeof device.signProtectedLifecycle === 'function' && {
+      signProtectedLifecycle: (request) => device.signProtectedLifecycle(request),
+    }),
     signMessage: (opts) => device.signMessage(opts),
     verifyMessage: (opts) => device.verifyMessage(opts),
     encryptMessage: (opts) => device.encryptMessage(opts),

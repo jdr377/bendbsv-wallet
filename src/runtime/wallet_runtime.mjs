@@ -804,6 +804,22 @@ export class WalletRuntime {
     return this.protectedPayments.complete(options);
   }
 
+  issueProtectedLifecycle(options) {
+    return this.protectedPayments.issueLifecycle(options);
+  }
+
+  retainProtectedBatch(options) {
+    return this.protectedPayments.retainBatch(options);
+  }
+
+  publishProtectedBatch(options) {
+    return this.protectedPayments.publishBatch(options);
+  }
+
+  publishProtectedPayments(options) {
+    return this.protectedPayments.publish(options);
+  }
+
   reconcileProtectedPayments() {
     return this.protectedPayments.tick();
   }
@@ -1135,10 +1151,12 @@ export class WalletRuntime {
    * Export a versioned, private-key-free backup bundle containing the keyScheme, profileIndex,
    * monotonic BRC-155 counters, and BRC-29 push-payment metadata required for lossless restore.
    */
-  async exportBackup() {
+  async exportBackup({ includeProtectedState = false } = {}) {
     const snap = await this.store.load();
     const registry = readRegistryFromMetadata(snap.metadata, this._registryDefaults());
-    return buildBackupBundle(registry, this._registryDefaults());
+    const bundle = buildBackupBundle(registry, this._registryDefaults());
+    if (includeProtectedState) bundle.protectedState = this.protectedPayments.backup(snap);
+    return bundle;
   }
 
   /**
@@ -1241,7 +1259,15 @@ export class WalletRuntime {
     }
 
     const nextMeta = writeRegistryToMetadata(snap.metadata, rebuilt);
-    await this.store.commitCas(snap.version, snap.stateBytes, [], nextMeta);
+    if (bundle.protectedState !== undefined) {
+      if (bundle.network !== this.network || bundle.profileIndex !== this.profileIndex) {
+        throw new WalletError('wrong-recipient', 'protected backup belongs to a different wallet profile');
+      }
+      const restored = this.protectedPayments.restore(snap, bundle.protectedState, nextMeta);
+      await this.store.commitCas(snap.version, restored.stateBytes, restored.outbox, restored.metadata);
+    } else {
+      await this.store.commitCas(snap.version, snap.stateBytes, [], nextMeta);
+    }
     return rebuilt;
   }
 

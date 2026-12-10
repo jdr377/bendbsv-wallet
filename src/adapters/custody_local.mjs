@@ -22,6 +22,7 @@ function resolveSigningKey(idPriv, identityPub, fundPriv, fundingPub, derivation
   if (![0, 1, 2].includes(securityLevel) || typeof protocolName !== 'string' || typeof keyId !== 'string') {
     return { status: 'bad-argument' };
   }
+  if (protocolName.trim().toLowerCase() === 'p nosend lifecycle') return { status: 'permission-denied' };
   let cpPub;
   if (counterparty === 'self') cpPub = identityPub;
   else if (counterparty === 'anyone') cpPub = getAnyonePublicKey();
@@ -82,6 +83,16 @@ export function createLocalKeyProvider({ identityPriv, fundingPriv = identityPri
       const ulk = consumer.p2pkhUnlockScript(sig.signature, 0x41, keyRes.pub);
       if (ulk.status !== 'ok') return { status: ulk.status };
       return { status: 'ok', unlockingScript: ulk.script };
+    },
+
+    signProtectedLifecycle(request) {
+      const payload = wallet.protectedLifecycleMessage(request);
+      if (payload.status !== 'ok') return payload;
+      const key = consumer.brc42DerivePrivate(idPriv, getAnyonePublicKey(), '2-p nosend lifecycle-1');
+      if (key.status !== 'ok') return key;
+      const digest = consumer.sha256(payload.message);
+      if (digest.status !== 'ok') return digest;
+      return consumer.ecdsaSign(digest.digest, key.privateKey, { lowS: true });
     },
 
     signMessage({ message, verifierPub = null, keyId }) {

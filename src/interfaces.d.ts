@@ -58,6 +58,8 @@ export interface KeyProvider {
     forSelf?: boolean;
   }): Uint8Array;
   signInput(request: SignInputRequest): { status: 'ok'; unlockingScript: Uint8Array } | { status: string };
+  signProtectedLifecycle?(request: { state: Uint8Array; recordBytes: Uint8Array; network: 'mainnet' | 'testnet' }):
+    { status: string; signature?: Uint8Array } | Promise<{ status: string; signature?: Uint8Array }>;
   signMessage(options: { message: Uint8Array | string; verifierPub?: Uint8Array | null; keyId: Uint8Array }): Uint8Array;
   verifyMessage(options: { envelope: Uint8Array; message: Uint8Array | string }): Uint8Array;
   encryptMessage(options: { recipientPub: Uint8Array; keyId: Uint8Array; iv: Uint8Array; plaintext: Uint8Array | string }): Uint8Array;
@@ -758,7 +760,7 @@ export interface WalletDistributionResult {
 export interface ProtectedPaymentTransition {
   reference: string;
   directive: 'hold' | 'submit-reclaim' | 'root-won' | 'reclaim-won' | 'other-won' | 'anchor-released';
-  phase: 'active' | 'revoking' | 'root-observed' | 'signable' | 'cancelling' | 'cancelled';
+  phase: 'active' | 'revoking' | 'root-observed' | 'signable' | 'cancelling' | 'cancelled' | 'publishing';
 }
 
 export type ProtectedPaymentReport = ProtectedPaymentTransition | { reference: string; error: string };
@@ -834,12 +836,40 @@ export declare class WalletRuntime {
     events: AdapterEvent[];
   }>;
   startProtectedPaymentMonitor(options?: { intervalMs?: number; onError?: (error: unknown) => void }): () => void;
-  createProtectedPayment(options: { address: string; amountSatoshis: bigint; label: string; reference: string; peer?: WalletNetworkPeer | null; origin?: string }):
+  createProtectedPayment(options: { address: string; amountSatoshis: bigint; label: string; reference: string; batch?: boolean; peer?: WalletNetworkPeer | null; origin?: string }):
     Promise<{ reference: string; txidHex: string; signedTx: Uint8Array; atomicBeef: Uint8Array; deadline: bigint; mode: 'timestamp' | 'blockheight' }>;
-  prepareProtectedPayment(options: { address: string; amountSatoshis: bigint; label: string; reference: string; peer?: WalletNetworkPeer | null; origin?: string }):
-    Promise<{ reference: string; signableTransaction: Uint8Array; inputBeef: Uint8Array; deadline: bigint; mode: 'timestamp' | 'blockheight' }>;
-  signProtectedPayment(options: { reference: string; origin?: string; noSend?: true; sendWith?: [] }):
+  prepareProtectedPayment(options: {
+    address: string;
+    amountSatoshis: bigint;
+    label: string;
+    reference: string;
+    peer?: WalletNetworkPeer | null;
+    origin?: string;
+    batch?: boolean;
+    callerInputs?: Array<{ txid: Uint8Array; vout: number; unlockingSize: number }>;
+    callerBeef?: Uint8Array;
+  }): Promise<{ reference: string; signableTransaction: Uint8Array; inputBeef: Uint8Array; deadline: bigint; mode: 'timestamp' | 'blockheight' }>;
+  signProtectedPayment(options: {
+    reference: string;
+    origin?: string;
+    noSend?: true;
+    sendWith?: [];
+    callerSpends?: Array<{ inputIndex: number; unlockingScript: Uint8Array }>;
+    callerBeef?: Uint8Array;
+  }):
     ReturnType<WalletRuntime['createProtectedPayment']>;
+  issueProtectedLifecycle(options: { reference: string; origin?: string }): Promise<{
+    statement: { version: 1; network: 'mainnet' | 'testnet'; rootTXID: string; anchor: string; mode: 'timestamp' | 'blockheight'; value: number };
+    signer: string;
+    signature: string;
+  }>;
+  retainProtectedBatch(options: { reference: string; roots: string[]; children: Uint8Array[]; beef: Uint8Array; origin?: string }):
+    Promise<{ reference: string; txids: string[] }>;
+  publishProtectedBatch(options: { reference: string; sendWith: string[]; beef?: Uint8Array; origin?: string; delayed?: boolean }):
+    ReturnType<WalletRuntime['publishProtectedPayments']>;
+  publishProtectedPayments(options: { sendWith: string[]; origin?: string; delayed?: boolean }): Promise<{
+    sendWithResults: Array<{ txidHex: string; status: 'queued' | 'uncertain' | 'accepted' | 'rejected' | 'expired'; error?: string }>;
+  }>;
   reconcileProtectedPayments(): Promise<ProtectedPaymentReport[]>;
   abortProtectedPayment(reference: string, origin?: string): Promise<ProtectedPaymentTransition>;
   sweep(options: WalletDistributionOptions & { address: string }): Promise<WalletDistributionResult & { recipientAddress: string }>;
@@ -906,7 +936,7 @@ export declare class WalletRuntime {
     spvOptions?: SpvOptions | null;
     origin?: string;
   }): Promise<{ txid: Uint8Array; txidHex: string; vout: number; satoshis: bigint; events: AdapterEvent[] }>;
-  exportBackup(): Promise<Record<string, unknown>>;
+  exportBackup(options?: { includeProtectedState?: boolean }): Promise<Record<string, unknown>>;
   restoreBackup(bundle: Record<string, unknown>, options?: { force?: boolean }): Promise<Record<string, unknown>>;
   recoverFromChain(options: {
     chainIndexer: ChainIndexer;

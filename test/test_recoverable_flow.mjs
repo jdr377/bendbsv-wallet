@@ -1131,6 +1131,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     assert.equal(requests.slice(signedBefore).some((request) =>
       toHex(request.draftTx) === toHex(prepared.signableTransaction)), false);
     const submittedBeforeSign = sentByWallet.length;
+    await assert.rejects(runtime.issueProtectedLifecycle({ reference: prepared.reference }), { status: 'bad-argument' });
     stop();
     runtime = open();
     stop = runtime.startProtectedPaymentMonitor({ intervalMs });
@@ -1138,6 +1139,11 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     await assert.rejects(runtime.signProtectedPayment({ reference: prepared.reference, sendWith: ['irrelevant'] }), { status: 'bad-argument' });
     const signed = await runtime.signProtectedPayment({ reference: prepared.reference });
     assert.equal(signed.deadline, prepared.deadline);
+    const lifecycle = await runtime.issueProtectedLifecycle({ reference: signed.reference });
+    assert.equal(lifecycle.statement.rootTXID, toHex(fromHex(signed.txidHex).reverse()));
+    assert.equal(lifecycle.statement.value, Number(signed.deadline));
+    assert.deepEqual(await runtime.issueProtectedLifecycle({ reference: signed.reference }), lifecycle);
+    await assert.rejects(runtime.issueProtectedLifecycle({ reference: signed.reference, origin: 'other-origin' }), { status: 'permission-denied' });
     assert.equal(requests.filter((request) => toHex(request.draftTx) === toHex(prepared.signableTransaction)).length, 1);
     assert.equal(sentByWallet.length, submittedBeforeSign);
     const signedSpv = await chain.getSpvOptions('atomic', { beefBytes: signed.atomicBeef });
@@ -1161,15 +1167,169 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     assert.equal(sentByWallet.length, beforeUnsignedExpiry);
     assert.equal(requests.some((request) => toHex(request.draftTx) === toHex(unsigned.signableTransaction)), false);
 
+    const beforePublication = sentByWallet.length;
+    await assert.rejects(runtime.publishProtectedPayments({ sendWith: [signed.txidHex, '11'.repeat(32)] }), { status: 'permission-denied' });
+    await assert.rejects(runtime.publishProtectedPayments({ sendWith: [signed.txidHex], origin: 'another-origin' }), { status: 'permission-denied' });
+    assert.equal(sentByWallet.length, beforePublication);
+    assert.deepEqual(await runtime.publishProtectedPayments({ sendWith: [signed.txidHex], delayed: true }), {
+      sendWithResults: [{ txidHex: signed.txidHex, status: 'queued' }],
+    });
+    assert.equal(sentByWallet.length, beforePublication);
+    stop();
+    runtime = open();
+    stop = runtime.startProtectedPaymentMonitor({ intervalMs });
+    failOnce = true;
+    const failedReport = (await runtime.reconcileProtectedPayments()).find((item) => item.reference === signed.reference);
+    assert.equal(failedReport.phase, 'publishing');
+    assert.equal(sentByWallet.length, beforePublication + 1);
+    assert.equal((await runtime.abortProtectedPayment(signed.reference)).directive, 'hold');
+    assert.equal(sentByWallet.length, beforePublication + 1);
+    broadcast(signed.signedTx);
+    const acceptedReport = (await runtime.reconcileProtectedPayments()).find((item) => item.reference === signed.reference);
+    assert.equal(acceptedReport.phase, 'root-observed');
+    assert.equal(sentByWallet.length, beforePublication + 1);
+
+    mineNext = true;
+    const batchRoot = await runtime.createProtectedPayment({
+      address, amountSatoshis: 600n, reference: 'batch-root', label: 'p nosend expiry seconds 300', batch: true,
+    });
+    const source = parseTxInputsAndOutputs(batchRoot.signedTx).outputs[0];
+    const rootId = fromHex(batchRoot.txidHex);
+    const childDraft = concat(u32le(2), new Uint8Array([1]), rootId, u32le(0), new Uint8Array([0]),
+      u32le(0xffffffff), new Uint8Array([1]), u64le(400n), encodeVarInt(source.script.length), source.script, u32le(0));
+    const childSig = recipient.signInput({
+      draftTx: childDraft, inputIndex: 0, sourceSatoshis: source.satoshis, sourceLockingScript: source.script,
+    });
+    assert.equal(childSig.status, 'ok');
+    const child = concat(childDraft.slice(0, 41), encodeVarInt(childSig.unlockingScript.length),
+      childSig.unlockingScript, childDraft.slice(42));
+    const childId = toHex(consumer.hash256(child).digest);
+    const batchBefore = sentByWallet.length;
+    const batch = await runtime.retainProtectedBatch({
+      reference: 'finite-batch', roots: ['batch-root'], children: [child], beef: batchRoot.atomicBeef.slice(36),
+    });
+    assert.deepEqual(batch.txids, [childId]);
+    await assert.rejects(runtime.publishProtectedBatch({ reference: batch.reference, sendWith: [childId, '22'.repeat(32)] }),
+      { status: 'invalid-format' });
+    assert.equal(sentByWallet.length, batchBefore);
+    const concurrent = open();
+    const stopConcurrent = concurrent.startProtectedPaymentMonitor({ intervalMs });
+    try {
+      const queue = { reference: batch.reference, sendWith: [childId], delayed: true };
+      const attempts = await Promise.allSettled([runtime.publishProtectedBatch(queue), concurrent.publishProtectedBatch(queue)]);
+      assert.equal(attempts.filter(({ status }) => status === 'fulfilled').length, 1);
+    } finally {
+      stopConcurrent();
+    }
+    stop();
+    runtime = open();
+    stop = runtime.startProtectedPaymentMonitor({ intervalMs });
+    assert.equal(sentByWallet.length, batchBefore);
+    await runtime.reconcileProtectedPayments();
+    assert.deepEqual(sentByWallet.slice(batchBefore), [batchRoot.txidHex, childId]);
+    assert.equal((await runtime.store.load()).metadata.protectedBatches177[batch.reference].intent.results[childId], 'accepted');
+    assert.equal(Object.hasOwn(await runtime.exportBackup(), 'protectedState'), false);
+    const backup = await runtime.exportBackup({ includeProtectedState: true });
+    const restored = new WalletRuntime({ store: new FileCasStore(path.join(tmp, 'restored.json')), keys, chain });
+    await assert.rejects(runtime.restoreBackup(backup, { force: true }), { status: 'invalid-transition' });
+    await restored.restoreBackup(JSON.parse(JSON.stringify(backup)));
+    const restoredSnapshot = await restored.store.load();
+    const currentSnapshot = await runtime.store.load();
+    assert.deepEqual(restoredSnapshot.stateBytes, currentSnapshot.stateBytes);
+    assert.deepEqual(restoredSnapshot.metadata.protectedPayments177, currentSnapshot.metadata.protectedPayments177);
+    assert.deepEqual(restoredSnapshot.metadata.protectedBatches177, currentSnapshot.metadata.protectedBatches177);
+
     queuedOnly = true;
     await assert.rejects(runtime.createProtectedPayment({
       address, amountSatoshis: 600n, reference: 'queued-funding', label: 'p nosend expiry seconds 300',
     }), { status: 'missing-dependency' });
-    assert.deepEqual(Object.keys((await runtime.store.load()).metadata.protectedPayments177), ['finite-root', 'height-expiry', 'sign-after-restart', 'unused-draft']);
+    assert.deepEqual(Object.keys((await runtime.store.load()).metadata.protectedPayments177), ['finite-root', 'height-expiry', 'sign-after-restart', 'unused-draft', 'batch-root']);
   } finally {
     stop();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 
-console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok browser_safe=ok');
+/* === BRC-177: External input value and unlocking script, across restart === */
+{
+  const sim = createSimChain({ policySatPerKb: 1000 });
+  const headers = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
+  const custody = createCompanionSignerDevice({ identityPriv: fromHex('00'.repeat(31) + '51') });
+  const external = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '52') });
+  const target = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '53') });
+  const chain = createPeerChainProvider({ headerStore: headers, peer: sim.peer });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bend-protected-callers-'));
+  const filename = path.join(dir, 'wallet.json');
+  const open = () => new WalletRuntime({ store: new FileCasStore(filename), keys: createDelegatedKeyProvider(custody), chain });
+  let runtime = open();
+  let stop = runtime.startProtectedPaymentMonitor({ intervalMs: 60000 });
+  const published = [];
+  const broadcast = sim.peer.broadcaster.broadcast;
+  sim.peer.broadcaster.broadcast = async (tx) => {
+    published.push(tx);
+    const response = broadcast(tx);
+    sim.mineTx(tx);
+    await headers.syncFrom(sim.peer.headerSync);
+    return response;
+  };
+  try {
+    const deposit = await runtime.createReceiveAddress();
+    const local = buildFundingTx(0x81, [{ satoshis: 12000n, lockingScript: deposit.lockingScript }]);
+    const ownBlock = sim.mineTx(local.rawTx);
+    const externalAddress = pubKeyToP2pkhAddress(external.identityPub, 'mainnet');
+    const { lockingScript: externalScript } = p2pkhAddressToLockingScript(externalAddress, { network: 'mainnet' });
+    const foreign = buildFundingTx(0x82, [{ satoshis: 5000n, lockingScript: externalScript }]);
+    sim.mineTx(foreign.rawTx);
+    await headers.syncFrom(sim.peer.headerSync);
+    await runtime.internalizeDeposit({
+      atomicBeef: buildMinedAtomicBeef({ ...local, bumpBytes: ownBlock.bumpBytes }), index: deposit.index,
+    });
+    const caller = { txid: foreign.txid, vout: 0, unlockingSize: 107 };
+    const callerBeef = await chain.getInputBeef(foreign.txidHex);
+    const address = pubKeyToP2pkhAddress(target.identityPub, 'mainnet');
+    const opts = { address, amountSatoshis: 5500n, label: 'p nosend expiry seconds 300', peer: sim.peer,
+      reference: 'mixed-root', callerInputs: [caller], callerBeef };
+    await assert.rejects(runtime.prepareProtectedPayment({ ...opts, callerInputs: [caller, caller] }), { status: 'invalid-format' });
+    assert.equal(published.length, 0);
+
+    const prepared = await runtime.prepareProtectedPayment(opts);
+    assert.equal(published.length, 1);
+    const parsed = consumer.txInputOutpoints(prepared.signableTransaction);
+    assert.equal(parsed.status, 'ok');
+    assert.deepEqual(parsed.outpoints[1], { txid: foreign.txid, vout: 0 });
+    const pendingRecord = wallet.decodeProtectedPayment(fromHex((await runtime.store.load()).metadata.protectedPayments177['mixed-root'].recordHex));
+    assert.equal(pendingRecord.signedSizeBudget, 340);
+    const anchor = parseTxInputsAndOutputs(published[0]).outputs[pendingRecord.anchor.vout];
+    assert.equal(anchor.satoshis, 840n);
+    assert.equal(consumer.txInputOutpoints(pendingRecord.reclaimTx).outpoints.length, 1);
+
+    stop();
+    runtime = open();
+    stop = runtime.startProtectedPaymentMonitor({ intervalMs: 60000 });
+    await assert.rejects(runtime.signProtectedPayment({ reference: 'mixed-root' }), { status: 'bad-argument' });
+    const callerSignature = external.signInput({
+      draftTx: prepared.signableTransaction, inputIndex: 1, sourceSatoshis: 5000n, sourceLockingScript: externalScript,
+    });
+    assert.equal(callerSignature.status, 'ok');
+    const callerSpends = [{ inputIndex: 1, unlockingScript: callerSignature.unlockingScript }];
+    sim.spendsByOutpoint.set(foreign.txidHex + '.0', 'ef'.repeat(32));
+    await assert.rejects(runtime.signProtectedPayment({ reference: 'mixed-root', callerSpends }), { status: 'outpoint-not-spendable' });
+    sim.spendsByOutpoint.delete(foreign.txidHex + '.0');
+    const signed = await runtime.signProtectedPayment({ reference: 'mixed-root', callerSpends });
+    assert.equal(signed.deadline, prepared.deadline);
+    assert.equal(published.length, 1);
+    const spv = await chain.getSpvOptions('atomic', { beefBytes: signed.atomicBeef });
+    assert.equal(consumer.verifySpvAtHeights(signed.atomicBeef, { ...spv, headers: spv.canonicalHeaders }).status, 'ok');
+    assert.deepEqual(consumer.txInputOutpoints(signed.signedTx).outpoints, parsed.outpoints);
+
+    assert.equal((await runtime.abortProtectedPayment('mixed-root')).directive, 'submit-reclaim');
+    assert.equal(published.length, 2);
+    assert.deepEqual(consumer.txInputOutpoints(published[1]).outpoints, [parsed.outpoints[0]]);
+    assert.equal((await sim.peer.chainIndexer.getSpends([{ txidHex: foreign.txidHex, vout: 0 }]))[0].spent, false);
+  } finally {
+    stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok browser_safe=ok');
