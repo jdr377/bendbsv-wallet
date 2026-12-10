@@ -9,6 +9,7 @@ import {
 
 const METADATA_KEY = 'protectedPayments177';
 const BATCH_KEY = 'protectedBatches177';
+const SYNC_SCHEMA = 'bendbsv-protected-sync-v1';
 const ACCEPTED = new Set([
   'ACCEPTED', 'ACCEPTED_BY_NETWORK', 'SEEN_ON_NETWORK', 'SEEN_MULTIPLE_NODES', 'MINED', 'CONFIRMED', 'IMMUTABLE',
 ]);
@@ -35,6 +36,209 @@ export class ProtectedPayments {
     this.runtime = runtime;
     this.timer = null;
     this.poll = null;
+  }
+
+  async exportSync({ references, origin = this.runtime.defaultOrigin } = {}) {
+    const rt = this.runtime;
+    const snapshot = await rt.store.load();
+    const stored = protectedRecords(snapshot.metadata);
+    const refs = references ?? Object.keys(stored).filter((key) => stored[key].origin === origin);
+    if (!Array.isArray(refs) || refs.length > 64 || new Set(refs).size !== refs.length ||
+        refs.some((reference) => typeof reference !== 'string' || reference === '__proto__')) {
+      throw new WalletError('bad-argument', 'invalid protected sync references');
+    }
+    const registry = readRegistryFromMetadata(snapshot.metadata, rt._registryDefaults());
+    const tracked = wallet.decodeWalletState(snapshot.stateBytes);
+    const outputs = [];
+    const records = refs.map((reference) => {
+      const entry = Object.hasOwn(stored, reference) && stored[reference];
+      if (!entry || entry.origin !== origin) throw new WalletError('permission-denied', 'protected sync reference origin');
+      const record = wallet.decodeProtectedPayment(hexToBytes(entry.recordHex));
+      const anchor = outpointKey(record.anchor.txid, record.anchor.vout);
+      const output = tracked.outputs.find((row) => outpointKey(row.txid, row.vout) === anchor);
+      const receive = output && lookupDerivationForOutput(registry, output);
+      const reclaim = registry.outpointDerivations[outpointKey(txidOf(record.reclaimTx), 0)];
+      if (!output || receive?.role !== 'receive' || reclaim?.role !== 'change') {
+        throw new WalletError('missing-dependency', 'protected sync requires anchor and reclaim derivations');
+      }
+      outputs.push(output);
+      const { label, address, amount, batch = false, recordHex, callerBeefHex, callerSatoshis } = entry;
+      return {
+        reference, label, address, amount, batch, recordHex, callerBeefHex, callerSatoshis, receive: receive.index,
+        change: reclaim.index, revokePending: entry.revokeWhilePublishing === true,
+      };
+    });
+    const batches = Object.entries(snapshot.metadata?.[BATCH_KEY] ?? {})
+      .filter(([, batch]) => batch.origin === origin && batch.roots.every((reference) => refs.includes(reference)));
+    const stateHex = bytesToHex(wallet.encodeWalletState({ ...wallet.emptyWalletState(), outputs }));
+    const plaintext = new TextEncoder().encode(JSON.stringify({
+      schema: SYNC_SCHEMA, profileIndex: rt.profileIndex, network: rt.network, origin, stateHex, records, batches,
+    }));
+    return rt.encryptMessage({ recipientPub: rt.keys.identityPub, plaintext, origin });
+  }
+
+  async importSync(options) {
+    if (this.timer || this.poll || this.merging) {
+      throw new WalletError('invalid-transition', 'quiesce the protected monitor before merging stores');
+    }
+    this.merging = true;
+    try {
+      return await this.mergeSync(options);
+    } finally {
+      this.merging = false;
+    }
+  }
+
+  async mergeSync({ envelope, origin = this.runtime.defaultOrigin }) {
+    const rt = this.runtime;
+    if (!(envelope instanceof Uint8Array)) throw new WalletError('bad-argument', 'protected sync envelope must be bytes');
+    await rt._requireApproval({ origin, action: 'internalize' });
+    const { senderPub, plaintext } = await rt.decryptMessage(envelope);
+    if (bytesToHex(senderPub) !== bytesToHex(rt.keys.identityPub)) {
+      throw new WalletError('wrong-recipient', 'protected sync sender differs from this wallet identity');
+    }
+    let payload;
+    try {
+      payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext));
+    } catch {
+      throw new WalletError('invalid-format', 'invalid protected sync payload');
+    }
+    if (payload?.schema !== SYNC_SCHEMA || !Array.isArray(payload.records) || payload.records.length > 64) {
+      throw new WalletError('invalid-format', 'invalid protected sync package');
+    }
+    if (payload.origin !== origin || payload.profileIndex !== rt.profileIndex || payload.network !== rt.network) {
+      throw new WalletError('wrong-recipient', 'protected sync wallet profile or origin differs');
+    }
+    const peerState = hexToBytes(payload.stateHex);
+    const peerOutputs = wallet.decodeWalletState(peerState).outputs;
+    const snapshot = await rt.refreshChainEvidence();
+    let state = snapshot.stateBytes;
+    const records = { ...protectedRecords(snapshot.metadata) };
+    const registry = readRegistryFromMetadata(snapshot.metadata, rt._registryDefaults());
+    const seen = new Set();
+    const references = [];
+    for (const entry of payload.records) {
+      if (!entry) throw new WalletError('invalid-format', 'missing protected sync record');
+      const { reference, recordHex, label, address, amount, batch, callerBeefHex, callerSatoshis, revokePending, receive, change } = entry;
+      if (typeof reference !== 'string' || !reference || reference === '__proto__' || seen.has(reference) ||
+          typeof amount !== 'string' || !/^[0-9]+$/.test(amount) || typeof label !== 'string' || typeof address !== 'string' ||
+          typeof batch !== 'boolean' || typeof revokePending !== 'boolean' ||
+          ![receive, change].every((index) => Number.isSafeInteger(index) && index >= 0 && index < Number.MAX_SAFE_INTEGER) ||
+          (callerSatoshis !== undefined && (typeof callerSatoshis !== 'string' || !/^[0-9]+$/.test(callerSatoshis)))) {
+        throw new WalletError('invalid-format', 'invalid protected sync record');
+      }
+      seen.add(reference);
+      const peerRecordBytes = hexToBytes(recordHex);
+      const peer = wallet.decodeProtectedPayment(peerRecordBytes);
+      const local = Object.hasOwn(records, reference) ? records[reference] : undefined;
+      if (local && (local.origin !== origin || local.label !== label || local.address !== address || local.amount !== amount ||
+          Boolean(local.batch) !== batch || local.callerSatoshis !== callerSatoshis)) {
+        throw new WalletError('invalid-format', 'protected sync reference terms differ');
+      }
+      const merged = requireOk(wallet.mergeProtectedPayment({
+        state, recordBytes: local && hexToBytes(local.recordHex), peerState, peerRecordBytes,
+        revokePending: revokePending || local?.revokeWhilePublishing === true,
+      }), 'merge protected lifecycle');
+      state = merged.nextStateBytes;
+      const result = wallet.decodeProtectedPayment(merged.recordBytes);
+      const anchor = outpointKey(peer.anchor.txid, peer.anchor.vout);
+      const reclaim = outpointKey(txidOf(peer.reclaimTx), 0);
+      const receiveKey = rt._deriveIndexedAddress('receive', receive);
+      const returnKey = rt._deriveIndexedAddress('change', change);
+      const source = peerOutputs.find((row) => outpointKey(row.txid, row.vout) === anchor);
+      if (!source || bytesToHex(source.lockingScript) !== receiveKey.lockingScriptHex) {
+        throw new WalletError('invalid-format', 'protected sync anchor derivation differs');
+      }
+      for (const [point, key] of [[anchor, receiveKey], [reclaim, returnKey]]) {
+        const existing = registry.outpointDerivations[point];
+        if (existing && existing.lockingScriptHex !== key.lockingScriptHex) {
+          throw new WalletError('invalid-format', 'protected sync derivation conflicts with local registry');
+        }
+        registerDerivationRecord(registry, { lockingScript: key.lockingScript, outpoint: point, derivation: key.deriv });
+      }
+      registry.nextReceiveIndex = Math.max(registry.nextReceiveIndex, receive + 1);
+      registry.nextChangeIndex = Math.max(registry.nextChangeIndex, change + 1);
+      const saved = { origin, label, address, amount, batch, callerBeefHex, callerSatoshis, ...local, recordHex: bytesToHex(merged.recordBytes) };
+      if (merged.revokePending) saved.revokeWhilePublishing = true;
+      else delete saved.revokeWhilePublishing;
+      if (result.phase === 'publishing' || result.phase === 'root-observed') {
+        saved.publication = { txidHex: txidOf(result.rootTx), state: result.phase === 'publishing' ? 'uncertain' : 'accepted' };
+      } else if (saved.publication?.state === 'queued' && result.phase !== 'active') {
+        saved.publication = { ...saved.publication, state: 'expired' };
+      }
+      records[reference] = saved;
+      references.push(reference);
+    }
+    const batches = this.mergeSyncBatches(payload.batches ?? [], snapshot.metadata?.[BATCH_KEY] ?? {}, records, seen, origin);
+    if (references.length) {
+      const metadata = writeRegistryToMetadata(snapshot.metadata, registry);
+      await rt.store.commitCas(snapshot.version, state, [], { ...metadata, [METADATA_KEY]: records, [BATCH_KEY]: batches });
+    }
+    return { references };
+  }
+
+  mergeSyncBatches(incoming, existing, records, rootReferences, origin) {
+    if (!Array.isArray(incoming) || incoming.length > 64) {
+      throw new WalletError('invalid-format', 'invalid protected sync batches');
+    }
+    const batches = { ...existing };
+    const seen = new Set();
+    const sameList = (a, b) => a.length === b.length && a.every((item, index) => item === b[index]);
+    for (const row of incoming) {
+      if (!Array.isArray(row) || row.length !== 2) throw new WalletError('invalid-format', 'invalid protected sync batch');
+      const [reference, peer] = row;
+      if (typeof reference !== 'string' || !reference || reference === '__proto__' || seen.has(reference) ||
+          peer?.origin !== origin || !Array.isArray(peer.roots) || !peer.roots.length || peer.roots.length > 16 ||
+          new Set(peer.roots).size !== peer.roots.length ||
+          peer.roots.some((root) => !rootReferences.has(root) || !records[root]?.batch) ||
+          !Array.isArray(peer.children) || !peer.children.length || peer.children.length > 48) {
+        throw new WalletError('invalid-format', 'invalid protected sync batch');
+      }
+      seen.add(reference);
+      const local = Object.hasOwn(batches, reference) ? batches[reference] : undefined;
+      if ((local && (local.origin !== origin || !sameList(local.roots, peer.roots) || !sameList(local.children, peer.children))) ||
+          Object.entries(batches).some(([key, batch]) => key !== reference && batch.roots.some((root) => peer.roots.includes(root)))) {
+        throw new WalletError('invalid-format', 'protected sync batch members conflict');
+      }
+      hexToBytes(peer.beefHex);
+      const ids = new Set([
+        ...peer.roots.map((root) => txidOf(wallet.decodeProtectedPayment(hexToBytes(records[root].recordHex)).rootTx)),
+        ...peer.children.map((child) => txidOf(hexToBytes(child))),
+      ]);
+      if (ids.size !== peer.roots.length + peer.children.length) {
+        throw new WalletError('invalid-format', 'duplicate protected sync batch member');
+      }
+      const merged = { origin, roots: peer.roots, children: peer.children, beefHex: local?.beefHex ?? peer.beefHex };
+      if (peer.intent) {
+        const readIntent = (intent) => {
+          if (!Array.isArray(intent.ordered) || !intent.ordered.length || intent.ordered.length > 64 ||
+              new Set(intent.ordered).size !== intent.ordered.length || intent.ordered.some((id) => !ids.has(id)) ||
+              !Array.isArray(intent.requested) || !intent.requested.length ||
+              new Set(intent.requested).size !== intent.requested.length ||
+              intent.requested.some((id) => !intent.ordered.includes(id)) ||
+              !intent.results || Object.keys(intent.results).length !== intent.ordered.length) {
+            throw new WalletError('invalid-format', 'invalid protected sync intent');
+          }
+          const binding = JSON.stringify([reference, origin, peer.roots, peer.children, intent.ordered, [...intent.requested].sort()]);
+          const id = requireOk(consumer.sha256(new TextEncoder().encode(binding)), 'bind protected sync intent').digest;
+          return { id, results: intent.ordered.map((txid) => intent.results[txid]) };
+        };
+        const source = readIntent(peer.intent);
+        const destination = local?.intent ? readIntent(local.intent) : null;
+        const joined = requireOk(wallet.mergeProtectedIntent({
+          localId: destination?.id ?? source.id, local: destination?.results, peerId: source.id, peer: source.results,
+        }), 'merge protected batch outcomes');
+        merged.intent = {
+          requested: local?.intent?.requested ?? peer.intent.requested,
+          ordered: peer.intent.ordered,
+          results: Object.fromEntries(peer.intent.ordered.map((txid, index) => [txid, joined.results[index]])),
+        };
+      } else if (local?.intent) {
+        merged.intent = local.intent;
+      }
+      batches[reference] = merged;
+    }
+    return batches;
   }
 
   backup(snapshot) {
@@ -103,6 +307,7 @@ export class ProtectedPayments {
   }
 
   start({ intervalMs = 5000, onError = () => {} } = {}) {
+    if (this.merging) throw new WalletError('invalid-transition', 'protected sync merge is in progress');
     if (!Number.isSafeInteger(intervalMs) || intervalMs < 1 || typeof onError !== 'function') {
       throw new WalletError('bad-argument', 'invalid protected-payment monitor options');
     }
@@ -593,8 +798,12 @@ export class ProtectedPayments {
       // revoke its own descendants without reclaiming a sibling's anchor.
       return;
     }
-    for (const { txidHex, reference: root, signedTx } of closure) {
-      if (intent.results[txidHex] !== 'queued') continue;
+    if (closure.length !== intent.ordered.length || closure.some(({ txidHex }, index) => txidHex !== intent.ordered[index])) {
+      throw new WalletError('invalid-format', 'retained sendWith differs from the verified ancestor closure');
+    }
+    const remaining = closure.filter(({ txidHex }) => intent.results[txidHex] === 'queued');
+    for (const { txidHex, signedTx } of remaining) await rt.checkBroadcastInputs(signedTx, txidHex);
+    for (const { txidHex, reference: root, signedTx } of remaining) {
       await rt.checkBroadcastInputs(signedTx, txidHex);
       if (root) {
         const entry = protectedRecords((await rt.store.load()).metadata)[root];
@@ -725,6 +934,7 @@ export class ProtectedPayments {
   }
 
   async tick() {
+    if (this.merging) throw new WalletError('invalid-transition', 'protected sync merge is in progress');
     if (this.poll) return this.poll;
     const run = async () => {
       const { metadata } = await this.runtime.store.load();

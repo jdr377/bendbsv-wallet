@@ -1040,6 +1040,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   let mineNext = true;
   let queuedOnly = false;
   let failOnce = false;
+  let loseResponseFor;
   const broadcast = sim.peer.broadcaster.broadcast;
   sim.peer.broadcaster.broadcast = async (tx) => {
     sentByWallet.push(toHex(consumer.hash256(tx).digest));
@@ -1048,6 +1049,10 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
       throw new Error('processor connection lost');
     }
     if (queuedOnly) return { accepted: true, txidHex: sentByWallet.at(-1), status: 'unproven', rawStatus: 'QUEUED' };
+    if (sentByWallet.at(-1) === loseResponseFor) {
+      loseResponseFor = undefined;
+      throw new Error('child submission response lost');
+    }
     const response = broadcast(tx);
     if (mineNext) {
       mineNext = false;
@@ -1131,6 +1136,11 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     assert.equal(requests.slice(signedBefore).some((request) =>
       toHex(request.draftTx) === toHex(prepared.signableTransaction)), false);
     const submittedBeforeSign = sentByWallet.length;
+    const initialSync = await runtime.exportProtectedSync({ references: [prepared.reference] });
+    const replica = new WalletRuntime({ store: new FileCasStore(path.join(tmp, 'independent.json')), keys, chain });
+    const fork = await runtime.exportBackup({ includeProtectedState: true });
+    await replica.restoreBackup(fork);
+    assert.equal((await replica.abortProtectedPayment(prepared.reference)).phase, 'cancelled');
     await assert.rejects(runtime.issueProtectedLifecycle({ reference: prepared.reference }), { status: 'bad-argument' });
     stop();
     runtime = open();
@@ -1139,6 +1149,23 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     await assert.rejects(runtime.signProtectedPayment({ reference: prepared.reference, sendWith: ['irrelevant'] }), { status: 'bad-argument' });
     const signed = await runtime.signProtectedPayment({ reference: prepared.reference });
     assert.equal(signed.deadline, prepared.deadline);
+    const signedSync = await runtime.exportProtectedSync({ references: [signed.reference] });
+    const newReplica = new WalletRuntime({ store: new FileCasStore(path.join(tmp, 'new-replica.json')), keys, chain });
+    assert.deepEqual(await newReplica.mergeProtectedSync({ envelope: signedSync }), { references: [signed.reference] });
+    assert.equal(await newReplica.getBalance(), 0n);
+    await replica.mergeProtectedSync({ envelope: signedSync });
+    await replica.mergeProtectedSync({ envelope: initialSync });
+    const synced = (await replica.store.load()).metadata.protectedPayments177[signed.reference];
+    const syncedRecord = wallet.decodeProtectedPayment(fromHex(synced.recordHex));
+    assert.equal(syncedRecord.phase, 'revoking');
+    assert.deepEqual(syncedRecord.rootTx, signed.signedTx);
+    assert.equal(syncedRecord.deadline, signed.deadline);
+    const damaged = signedSync.slice();
+    damaged[damaged.length - 1] ^= 1;
+    const unchanged = await replica.store.load();
+    await assert.rejects(replica.mergeProtectedSync({ envelope: damaged }));
+    assert.equal((await replica.store.load()).version, unchanged.version);
+    await assert.rejects(runtime.mergeProtectedSync({ envelope: signedSync }), { status: 'invalid-transition' });
     const lifecycle = await runtime.issueProtectedLifecycle({ reference: signed.reference });
     assert.equal(lifecycle.statement.rootTXID, toHex(fromHex(signed.txidHex).reverse()));
     assert.equal(lifecycle.statement.value, Number(signed.deadline));
@@ -1212,6 +1239,8 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     await assert.rejects(runtime.publishProtectedBatch({ reference: batch.reference, sendWith: [childId, '22'.repeat(32)] }),
       { status: 'invalid-format' });
     assert.equal(sentByWallet.length, batchBefore);
+    const batchReplica = new WalletRuntime({ store: new FileCasStore(path.join(tmp, 'batch-replica.json')), keys, chain });
+    await batchReplica.restoreBackup(await runtime.exportBackup({ includeProtectedState: true }));
     const concurrent = open();
     const stopConcurrent = concurrent.startProtectedPaymentMonitor({ intervalMs });
     try {
@@ -1222,12 +1251,45 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
       stopConcurrent();
     }
     stop();
+    const syncBatch = { references: ['batch-root'] };
+    const queuedBatch = await runtime.exportProtectedSync(syncBatch);
+    await batchReplica.mergeProtectedSync({ envelope: queuedBatch });
+    const resultAt = async (target) => (await target.store.load()).metadata.protectedBatches177[batch.reference].intent.results[childId];
+    assert.equal(await resultAt(batchReplica), 'queued');
+
     runtime = open();
     stop = runtime.startProtectedPaymentMonitor({ intervalMs });
+    const childSource = batchRoot.txidHex + '.0';
+    sim.spendsByOutpoint.set(childSource, 'aa'.repeat(32));
+    const blocked = (await runtime.reconcileProtectedPayments()).find(({ reference }) => reference === batch.reference);
+    assert.equal(blocked.error, 'outpoint-not-spendable');
     assert.equal(sentByWallet.length, batchBefore);
+    sim.spendsByOutpoint.delete(childSource);
+    loseResponseFor = childId;
     await runtime.reconcileProtectedPayments();
     assert.deepEqual(sentByWallet.slice(batchBefore), [batchRoot.txidHex, childId]);
-    assert.equal((await runtime.store.load()).metadata.protectedBatches177[batch.reference].intent.results[childId], 'accepted');
+    assert.equal(await resultAt(runtime), 'uncertain');
+    stop();
+    const attemptedBatch = await runtime.exportProtectedSync(syncBatch);
+    await batchReplica.mergeProtectedSync({ envelope: attemptedBatch });
+    await batchReplica.mergeProtectedSync({ envelope: queuedBatch });
+    assert.equal(await resultAt(batchReplica), 'uncertain');
+    const stopBatchReplica = batchReplica.startProtectedPaymentMonitor({ intervalMs });
+    try {
+      await batchReplica.reconcileProtectedPayments();
+      assert.equal(await resultAt(batchReplica), 'uncertain');
+      assert.equal(sentByWallet.length, batchBefore + 2);
+      broadcast(child);
+      await batchReplica.reconcileProtectedPayments();
+      assert.equal(await resultAt(batchReplica), 'accepted');
+    } finally {
+      stopBatchReplica();
+    }
+    await runtime.mergeProtectedSync({ envelope: await batchReplica.exportProtectedSync(syncBatch) });
+    await runtime.mergeProtectedSync({ envelope: attemptedBatch });
+    assert.equal(await resultAt(runtime), 'accepted');
+    assert.equal(sentByWallet.length, batchBefore + 2);
+    stop = runtime.startProtectedPaymentMonitor({ intervalMs });
     assert.equal(Object.hasOwn(await runtime.exportBackup(), 'protectedState'), false);
     const backup = await runtime.exportBackup({ includeProtectedState: true });
     const restored = new WalletRuntime({ store: new FileCasStore(path.join(tmp, 'restored.json')), keys, chain });
@@ -1332,4 +1394,4 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   }
 }
 
-console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok browser_safe=ok');
+console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok brc177_sync=ok brc177_batch_sync=ok browser_safe=ok');

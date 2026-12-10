@@ -804,6 +804,14 @@ export class WalletRuntime {
     return this.protectedPayments.complete(options);
   }
 
+  exportProtectedSync(options) {
+    return this.protectedPayments.exportSync(options);
+  }
+
+  mergeProtectedSync(options) {
+    return this.protectedPayments.importSync(options);
+  }
+
   issueProtectedLifecycle(options) {
     return this.protectedPayments.issueLifecycle(options);
   }

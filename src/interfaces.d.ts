@@ -858,6 +858,8 @@ export declare class WalletRuntime {
     callerBeef?: Uint8Array;
   }):
     ReturnType<WalletRuntime['createProtectedPayment']>;
+  exportProtectedSync(options?: { references?: string[]; origin?: string }): Promise<Uint8Array>;
+  mergeProtectedSync(options: { envelope: Uint8Array; origin?: string }): Promise<{ references: string[] }>;
   issueProtectedLifecycle(options: { reference: string; origin?: string }): Promise<{
     statement: { version: 1; network: 'mainnet' | 'testnet'; rootTXID: string; anchor: string; mode: 'timestamp' | 'blockheight'; value: number };
     signer: string;
