@@ -763,6 +763,12 @@ export interface ProtectedPaymentTransition {
   phase: 'active' | 'revoking' | 'root-observed' | 'signable' | 'cancelling' | 'cancelled' | 'publishing';
 }
 
+export interface ProtectedGraphDelivery {
+  roots: Array<{ rootTx: Uint8Array; statementBytes: Uint8Array; signer: string; signature: string }>;
+  ancestors: Uint8Array[];
+  beef: Uint8Array;
+}
+
 export type ProtectedPaymentReport = ProtectedPaymentTransition | { reference: string; error: string };
 
 export declare class WalletRuntime {
@@ -770,6 +776,7 @@ export declare class WalletRuntime {
     store: WalletStore;
     /** Durable linearizable CAS shared by every active protected publisher for this wallet. */
     protectedAuthorityStore?: Pick<WalletStore, 'load' | 'commitCas'> | null;
+    protectedCounterparty?: (request: { origin: string; signer: Uint8Array; statement: unknown }) => boolean | Promise<boolean>;
     keys: KeyProvider;
     chain: ChainProvider;
     headerStore?: HeaderStore | null;
@@ -867,6 +874,9 @@ export declare class WalletRuntime {
     signer: string;
     signature: string;
   }>;
+  exportProtectedGraph(options: { reference: string; origin?: string }): Promise<ProtectedGraphDelivery>;
+  retainProtectedExtension(options: { reference: string; graph: ProtectedGraphDelivery; children: Uint8Array[]; origin?: string }):
+    Promise<{ reference: string; txids: string[] }>;
   retainProtectedBatch(options: { reference: string; roots: string[]; children: Uint8Array[]; beef: Uint8Array; origin?: string }):
     Promise<{ reference: string; txids: string[] }>;
   publishProtectedBatch(options: { reference: string; sendWith: string[]; beef?: Uint8Array; origin?: string; delayed?: boolean }):

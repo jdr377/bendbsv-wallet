@@ -110,6 +110,7 @@ export class WalletRuntime {
     headerStore = null,
     approval = null,
     protectedAuthorityStore = null,
+    protectedCounterparty = null,
     entropy = null,
     defaultOrigin = 'wallet://local',
     network = 'mainnet',
@@ -123,6 +124,7 @@ export class WalletRuntime {
     }
     this.store = store;
     this.protectedAuthorityStore = protectedAuthorityStore;
+    this.protectedCounterparty = protectedCounterparty;
     this.keys = keys;
     this.chain = chain;
     this.headerStore = headerStore ?? chain.headerStore ?? null;
@@ -816,6 +818,14 @@ export class WalletRuntime {
 
   issueProtectedLifecycle(options) {
     return this.protectedPayments.issueLifecycle(options);
+  }
+
+  exportProtectedGraph(options) {
+    return this.protectedPayments.exportGraph(options);
+  }
+
+  retainProtectedExtension(options) {
+    return this.protectedPayments.retainExtension(options);
   }
 
   retainProtectedBatch(options) {

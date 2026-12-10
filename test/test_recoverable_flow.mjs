@@ -1407,6 +1407,108 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   }
 }
 
+/* === BRC-177: Separate wallets authenticate and extend a protected graph === */
+{
+  const sim = createSimChain({ policySatPerKb: 1000 });
+  const headers = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
+  const chain = createPeerChainProvider({ headerStore: headers, peer: sim.peer });
+  const senderKeys = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '55') });
+  const recipientKeys = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '56') });
+  const onwardKeys = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '57') });
+  const trustSender = ({ signer }) => toHex(signer) === toHex(senderKeys.identityPub);
+  const sender = new WalletRuntime({ store: new MemoryCasStore(), keys: senderKeys, chain });
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bend-foreign-protected-'));
+  const recipientFile = path.join(tmp, 'recipient.json');
+  const open = (trust) => new WalletRuntime({
+    store: new FileCasStore(recipientFile), keys: recipientKeys, chain, protectedCounterparty: trust,
+  });
+  const onward = new WalletRuntime({ store: new MemoryCasStore(), keys: onwardKeys, chain, protectedCounterparty: trustSender });
+  let receiver = open(() => false);
+  const stopSender = sender.startProtectedPaymentMonitor({ intervalMs: 60000 });
+  let stopReceiver = receiver.startProtectedPaymentMonitor({ intervalMs: 60000 });
+  const stopOnward = onward.startProtectedPaymentMonitor({ intervalMs: 60000 });
+  const published = [];
+  const broadcast = sim.peer.broadcaster.broadcast;
+  let mineFunding = true;
+  sim.peer.broadcaster.broadcast = async (tx) => {
+    const response = broadcast(tx);
+    published.push(response.txidHex);
+    if (mineFunding) {
+      mineFunding = false;
+      sim.mineTx(tx);
+      await headers.syncFrom(sim.peer.headerSync);
+    }
+    return response;
+  };
+  const signChild = (parent, key, address, amount) => {
+    const source = parseTxInputsAndOutputs(parent).outputs[0];
+    const locking = p2pkhAddressToLockingScript(address, { network: 'mainnet' }).lockingScript;
+    const draft = concat(u32le(2), new Uint8Array([1]), consumer.hash256(parent).digest, u32le(0), new Uint8Array([0]),
+      u32le(0xffffffff), new Uint8Array([1]), u64le(amount), encodeVarInt(locking.length), locking, u32le(0));
+    const result = key.signInput({ draftTx: draft, inputIndex: 0, sourceSatoshis: source.satoshis, sourceLockingScript: source.script });
+    assert.equal(result.status, 'ok');
+    return concat(draft.slice(0, 41), encodeVarInt(result.unlockingScript.length), result.unlockingScript, draft.slice(42));
+  };
+  try {
+    const deposit = await sender.createReceiveAddress();
+    const funding = buildFundingTx(0x91, [{ satoshis: 14000n, lockingScript: deposit.lockingScript }]);
+    const proved = sim.mineTx(funding.rawTx);
+    await headers.syncFrom(sim.peer.headerSync);
+    await sender.internalizeDeposit({ atomicBeef: buildMinedAtomicBeef({ ...funding, bumpBytes: proved.bumpBytes }), index: deposit.index });
+    const address = pubKeyToP2pkhAddress(recipientKeys.identityPub, 'mainnet');
+    const original = await sender.createProtectedPayment({
+      address, amountSatoshis: 1500n, reference: 'offered', label: 'p nosend expiry seconds 300',
+    });
+    const delivery = await sender.exportProtectedGraph({ reference: original.reference });
+    assert.deepEqual(delivery.roots[0].rootTx, original.signedTx);
+    const onwardAddress = pubKeyToP2pkhAddress(onwardKeys.identityPub, 'mainnet');
+    const child = signChild(original.signedTx, recipientKeys, onwardAddress, 1200n);
+    const childId = toHex(consumer.hash256(child).digest);
+    const intake = { reference: 'forwarded', graph: delivery, children: [child] };
+    await assert.rejects(receiver.retainProtectedExtension(intake), { status: 'permission-denied' });
+    stopReceiver();
+    receiver = open(trustSender);
+    stopReceiver = receiver.startProtectedPaymentMonitor({ intervalMs: 60000 });
+    const tampered = {
+      ...delivery, roots: [{ ...delivery.roots[0], statementBytes: concat(delivery.roots[0].statementBytes, new Uint8Array([32])) }],
+    };
+    await assert.rejects(receiver.retainProtectedExtension({ ...intake, graph: tampered }), { status: 'invalid-format' });
+
+    assert.deepEqual(await receiver.retainProtectedExtension(intake), { reference: intake.reference, txids: [childId] });
+    const packet = await receiver.exportProtectedGraph({ reference: intake.reference });
+    assert.deepEqual(packet.roots, delivery.roots);
+    assert.deepEqual(packet.ancestors, [child]);
+    const grandchild = signChild(child, onwardKeys, address, 900n);
+    const grandchildId = toHex(consumer.hash256(grandchild).digest);
+    await onward.retainProtectedExtension({ reference: 'onward', graph: packet, children: [grandchild] });
+    await assert.rejects(receiver.publishProtectedBatch({ reference: intake.reference, sendWith: [original.txidHex] }),
+      { status: 'invalid-format' });
+    await assert.rejects(onward.publishProtectedBatch({ reference: 'onward', sendWith: [childId] }), { status: 'invalid-format' });
+    assert.deepEqual((await receiver.publishProtectedBatch({ reference: intake.reference, sendWith: [childId] })).sendWithResults,
+      [{ txidHex: childId, status: 'queued' }]);
+    await onward.publishProtectedBatch({ reference: 'onward', sendWith: [grandchildId] });
+    assert.equal(published.length, 1);
+    assert.equal(await receiver.getBalance(), 0n);
+    stopReceiver();
+    receiver = open(trustSender);
+    stopReceiver = receiver.startProtectedPaymentMonitor({ intervalMs: 60000 });
+    await receiver.reconcileProtectedPayments();
+    assert.equal(published.length, 1);
+    await sender.publishProtectedPayments({ sendWith: [original.txidHex] });
+    await onward.reconcileProtectedPayments();
+    assert.deepEqual(published.slice(1), [original.txidHex]);
+    await receiver.reconcileProtectedPayments();
+    await onward.reconcileProtectedPayments();
+    assert.deepEqual(published.slice(1), [original.txidHex, childId, grandchildId]);
+    assert.equal((await receiver.store.load()).metadata.protectedBatches177[intake.reference].intent.results[childId], 'accepted');
+  } finally {
+    stopReceiver();
+    stopSender();
+    stopOnward();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 /* === BRC-177: External input value and unlocking script, across restart === */
 {
   const sim = createSimChain({ policySatPerKb: 1000 });
@@ -1489,4 +1591,4 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   }
 }
 
-console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok brc177_sync=ok brc177_batch_sync=ok brc177_fence=ok brc177_reclaim_reorg=ok browser_safe=ok');
+console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok brc177_sync=ok brc177_batch_sync=ok brc177_fence=ok brc177_reclaim_reorg=ok brc177_cross_wallet=ok browser_safe=ok');
