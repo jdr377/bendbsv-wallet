@@ -287,3 +287,64 @@ All lane commits integrated onto `codex/native-wallet-ui-alpha`. Results:
   by-construction bounded (page limit + script sizes), not a builder
   cap; Windows installer/DLL bundling and WSL provisioning for normal
   users are follow-up packaging work.
+
+## Chief-of-staff acceptance fixes (post-`0a53591`, tip `3bd5cc8` + this entry)
+
+Four findings addressed and re-verified:
+
+1. **Spendable overstated (P1)** — `compute_balances` now uses the native
+   draft path's own checks: confirmed = retained funding proof verifies
+   against the canonical archive (or chain observation); spendable =
+   confirmed AND signable by this wallet (identity/BRC-29 key match) AND
+   no conflicting observed spend. Companion asserts the chief's fixture
+   numbers exactly: post-import confirmed 2550 / spendable 2500 /
+   pending 0 (50-sat basket insertion confirmed but not spendable);
+   post-sign confirmed 826 / spendable 776. History `confirmed` status
+   uses the same verified rule. Commits `2823e4d`.
+2. **Lost approval response (P1)** — Send view captures an outbox baseline
+   at draft creation and gates Approve on it; any approve failure clears
+   the draft, blocks Send, and reloads snapshot + paged outbox history,
+   diffing for a newly committed txid before Send is re-enabled. Stale
+   after a lost response now reports the recovered txid, never "wallet
+   unchanged". White-box harness (both scenarios) passes, also under ASan
+   (only fontconfig-init LSan noise). Commit `78e59b9`.
+3. **Support export retained secrets (P1)** — export is now structured
+   metadata only (per-event seq/bytes/redaction counts + allowlisted
+   header fields); log text is never written to the bundle. The display
+   redactor additionally masks whole mnemonic word-runs (>=8 bare
+   lowercase words, or keyword value + >=4 word tail). Harness proves
+   raw secret lines in the store cannot appear in the bundle. Commit
+   `ede81d0`.
+4. **Response limit exceeded (P2)** — endpoint enforces a 248000-byte
+   result budget: snapshot grants paginate by budget with
+   `grants_total`/`grants_truncated`, the `grants` op is paged
+   (offset/limit/total/truncated), history pages truncate explicitly.
+   Client gained `bw_client_grants`; Connections auto-loads remaining
+   grant pages. Smoke covers 1,150 grants (frame <= cap, paging exact).
+   Commit `e363f6b`.
+
+Acceptance runs completed after the fixes:
+
+- **Bend prefix rebuilt** from bendbsv `763ad13` (the Dec-11 worker build
+  predated `fb69e6c` held-batch release support in Bend, which made
+  publication fail BAD_ARGUMENT with both companion and sibling tests).
+- WalletClient companion PASS in Docker **and on the Windows host**
+  against the WSL2 endpoint (Windows Chrome pipe CDP exits immediately
+  in this environment; the test now uses WebSocket CDP transport with
+  pipe fallback): exact grant, similar-origin denial, import/draft/
+  signing approvals, **held-batch publication**, **reorg outbox status**
+  (retrying with no broadcast while detached, submitted after restore),
+  revoke, plus the exact balance assertions — `OK` line includes
+  `held_batch_publication=ok reorg_outbox_status=ok`.
+- 150% scaling: Linux/Xvfb at `GDK_SCALE=2` (200%, stricter than 150%)
+  at 1280×800 and 720×540 — all controls reachable, health line wraps
+  cleanly; screenshots in `build/shots-200/` (gitignored). Windows
+  150% not captured (display at 100%; same logical layout code path
+  verified at both sizes).
+- Full gates at the new tip: Linux `check.sh` PASS, ASan ctest 4/4,
+  Windows build+ctest 4/4.
+
+Remaining gaps: Windows 150%-scaling screenshot; endpoint response
+budget is enforced for snapshot/history/grants (single-review results
+are bounded by the 64KiB raw-tx limit); installer/native-Windows wallet
+runtime remain follow-ups per the brief.
