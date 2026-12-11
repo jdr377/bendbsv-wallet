@@ -8,6 +8,9 @@
  */
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import * as consumer from '@bendbsv/core/consumer';
 import {
   MemoryHeaderStore,
@@ -218,6 +221,10 @@ function readReqBody(req) {
     if (u.pathname === '/1sat/txo/spends' && req.method === 'POST') {
       const body = JSON.parse((await readReqBody(req)).toString('utf-8'));
       res.writeHead(200, { 'content-type': 'application/json' });
+      if (body[0].endsWith('.4')) {
+        res.end(JSON.stringify(Object.fromEntries(body.map((point) => [point, SAMPLE_TXID_DISPLAY]))));
+        return;
+      }
       const spendTxid = 'ab' + 'ff'.repeat(31);
       const [spentOutpoint, unspentOutpoint] = body;
       const spendRows = [{ spendTxid }, { spendTxid: null }];
@@ -340,6 +347,24 @@ function readReqBody(req) {
       { txidHex: SAMPLE_TXID_HEX, vout: 3 },
     ]), spends.map((row, i) => ({ ...row, vout: i + 2 })));
     assert.equal(spends[1].spent, false);
+
+    const script = fileURLToPath(new URL('../scripts/native_spend_source.mjs', import.meta.url));
+    const source = spawn(process.execPath, [script], {
+      env: { ...process.env, BENDBSV_1SAT_URL: srv.url + '/1sat', BENDBSV_1SAT_API_KEY: 'stack-secret' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const chunks = [], stderr = [];
+    source.stdout.on('data', (chunk) => chunks.push(chunk));
+    source.stderr.on('data', (chunk) => stderr.push(chunk));
+    source.stdin.end(SAMPLE_TXID_DISPLAY + '.4\n' + SAMPLE_TXID_DISPLAY + '.5\n');
+    const [code] = await once(source, 'close');
+    assert.equal(code, 0, Buffer.concat(stderr).toString());
+    const frame = Buffer.concat(chunks);
+    assert.equal(frame.readUInt32LE(0), frame.length - 4);
+    const atomic = consumer.decodeAtomicBeef(frame.subarray(4));
+    assert.equal(atomic.status, 'ok');
+    assert.equal(toHex(atomic.subjectTxid), SAMPLE_TXID_HEX);
+
   } finally {
     await srv.close();
   }
@@ -572,4 +597,4 @@ function readReqBody(req) {
   assert.equal(typeof browserEntry.connectSseStream, 'function');
 }
 
-console.log('PEER_ADAPTERS_OK stack_1sat=ok direct_arc=ok bhs_woc=ok sse_reconnect=ok composite_pow=ok browser_safe=ok');
+console.log('PEER_ADAPTERS_OK stack_1sat=ok direct_arc=ok bhs_woc=ok native_spend_source=ok sse_reconnect=ok composite_pow=ok browser_safe=ok');

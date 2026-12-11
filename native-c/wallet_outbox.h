@@ -1,7 +1,7 @@
 #ifndef NATIVE_WALLET_OUTBOX_H
 #define NATIVE_WALLET_OUTBOX_H
 
-#include "wallet_actions.h"
+#include "wallet_chain.h"
 #include <sys/types.h>
 
 typedef struct {
@@ -12,7 +12,7 @@ typedef struct {
     uint8_t txid[32];
 } wallet_delivery;
 
-void wallet_deliver(wallet_actions *wallet, wallet_delivery *delivery);
+void wallet_deliver(wallet_actions *wallet, wallet_delivery *delivery, const wallet_discovery *discovery);
 int native_wallet_queue(int directory, bool status);
 
 #endif

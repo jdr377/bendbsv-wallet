@@ -166,7 +166,7 @@ static bool finish_broadcast(wallet_actions *wallet, wallet_delivery *delivery) 
     return true;
 }
 
-void wallet_deliver(wallet_actions *wallet, wallet_delivery *delivery) {
+void wallet_deliver(wallet_actions *wallet, wallet_delivery *delivery, const wallet_discovery *discovery) {
     if (!delivery->program || !finish_broadcast(wallet, delivery) || wallet_now_ms() < delivery->poll_after) return;
     delivery->poll_after = wallet_now_ms() + POLL_MS;
     wallet_snapshot s = {0};
@@ -175,6 +175,10 @@ void wallet_deliver(wallet_actions *wallet, wallet_delivery *delivery) {
         return;
     }
     s.dirty = false;
+    if (!wallet_reconcile(wallet, &s) || !wallet_snapshot_commit(wallet->directory, &s)) {
+        wallet_snapshot_free(&s);
+        return;
+    }
     reader r = {.rest = slice(s.records, s.records_len)};
     uint64_t now = (uint64_t)time(NULL);
     while (r.rest.n && !r.bad) {
@@ -183,7 +187,8 @@ void wallet_deliver(wallet_actions *wallet, wallet_delivery *delivery) {
         bytes raw = wallet_record_next(&r, &type, &txid);
         if (r.bad || type != RECORD_OUTBOX || txid.n != 32) continue;
         delivery_state state = delivery_get(&s, txid);
-        if (state.status == DELIVERED || state.retry_at > now || has_queued_parent(wallet, &s, raw)) continue;
+        if (state.status == DELIVERED || state.retry_at > now || has_queued_parent(wallet, &s, raw) || wallet_conflicting_spend(wallet, &s, raw, txid)) continue;
+        if (!wallet_discovery_ready(wallet, discovery)) break;
         if (!process_item(wallet, &s, delivery, txid, raw)) {
             fprintf(stderr, "Could not commit native delivery state.\n");
         }

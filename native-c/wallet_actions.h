@@ -6,6 +6,7 @@
 #include "wallet_http.h"
 
 typedef bool (*wallet_header_reader)(void *context, uint64_t height, uint8_t header[80]);
+typedef bool (*wallet_tip_reader)(void *context, uint64_t *height, uint8_t id[32]);
 typedef bool (*wallet_secret_reader)(void *context, uint8_t secret[32]);
 
 typedef struct {
@@ -13,6 +14,7 @@ typedef struct {
     bendbsv_session *engine;
     void *context;
     wallet_header_reader header;
+    wallet_tip_reader tip;
     wallet_secret_reader secret;
 } wallet_actions;
 

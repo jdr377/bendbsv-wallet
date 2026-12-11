@@ -72,7 +72,7 @@ To enable automatic publication, pass the absolute path to a trusted broadcaster
 
 The executable receives the expected display-order TXID as its first argument and the exact signed transaction as binary stdin. Configure it to exit zero only after the configured peer accepts that TXID or confirms that it already knows the transaction. Nonzero exits and timeouts retry with a persisted backoff. The executable should tolerate resubmission of identical bytes after an interrupted attempt. The wallet checks the retained Atomic BEEF against the current canonical archive before each attempt and publishes queued parents before their children. `delivery` reports the TXID, delivery status, attempt count and next retry as Unix seconds. `queued` lists transactions still awaiting delivery.
 
-BRC-100 responses still represent a signed and durably queued transaction. Immediate broadcast status, `noSend`/`sendWith`, tracked recipient metadata, and network spend discovery remain follow-up work.
+BRC-100 responses still represent a signed and durably queued transaction. Immediate broadcast status, `noSend`/`sendWith`, and tracked recipient metadata remain follow-up work.
 
 The compatibility test launches an isolated endpoint and drives two sites in Chrome using the pinned `ts-stack` `WalletClient`. It also imports and spends the same funding fixture exercised by the C and JS consumer gate. On Windows pass Linux executable paths for the WSL distribution that contains the build.
 
@@ -80,6 +80,21 @@ The compatibility test launches an isolated endpoint and drives two sites in Chr
 node test/test_native_wallet_client.mjs /absolute/path/to/wallet_endpoint \
   /absolute/path/to/header_archive "$BENDBSV_PREFIX/libexec/bendbsv-worker"
 ```
+
+### Discover and reconcile external spends
+
+Supply the absolute path to a spend-source executable after the broadcaster. Use `-` to enable spend discovery without publication.
+
+```sh
+./wallet_endpoint serve "$HOME/.bendbsv-native" "$BENDBSV_PREFIX/libexec/bendbsv-worker" \
+  "$(realpath ./header_archive)" "/path/to/mainnet-header-archive" 3301 - /path/to/spend-source
+```
+
+The wallet-kit includes `scripts/native_spend_source.mjs` for 1sat-stack. On the desktop host, make the script executable, set `BENDBSV_1SAT_URL` to your stack's base URL including `/1sat`, and pass the absolute script path as the source. Set `BENDBSV_1SAT_API_KEY` if the stack requires authentication. This optional network adapter uses Node and the existing wallet-kit peer. The wallet endpoint and its state transitions still run through native C and Bend.
+
+The desktop polls the source in batches. The source receives one display-order `txid.vout` per line on stdin, including reserved and locally spent outputs. On success its stdout is a sequence of mined Atomic BEEF receipts, each preceded by its four-byte little-endian length. Empty output means no observations. Return a nonzero status if the source cannot complete the query. A receipt is limited to the Bend bridge limit, with a 512 KiB response limit and a five-second source deadline.
+
+The source supplies evidence. Bend verifies each receipt against the local canonical archive before updating wallet observations. The wallet persists those changes, rechecks stored observations when the archive changes, and lets Bend detach observations from orphaned blocks while retaining local draft reservations and signed state. With discovery configured, the outbox waits for a successful poll on the current tip and holds transactions that conflict with observed mined spends, including through locally queued ancestors.
 
 ## Local header archive
 

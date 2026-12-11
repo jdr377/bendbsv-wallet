@@ -217,9 +217,9 @@ bool wallet_outputs(bytes state, wallet_output *outputs, size_t capacity, size_t
         if (observed) status = read_le(&r, 1);
         if (status > 2) return false;
         if (status == 1) blob(&r);
-        if (observed) optional_blob(&r);
-        bytes spend = observed ? optional_blob(&r) : (bytes){0};
-        row->available = status == 0 && !spend.p;
+        row->funding = observed ? optional_blob(&r) : (bytes){0};
+        row->spending = observed ? optional_blob(&r) : (bytes){0};
+        row->available = status == 0 && !row->spending.p;
     }
     size_t hidden = (size_t)read_le(&r, 2);
     bytes txids = take(&r, hidden * 32);

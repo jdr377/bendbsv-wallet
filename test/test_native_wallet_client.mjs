@@ -175,6 +175,9 @@ try {
   const fixtureArchive = directory + '/fixture-header-archive';
   const importHeader = fixture.mixedImport.header;
   const detachedHeader = directory + '/detached-header';
+  const spendTip = directory + '/spend-tip';
+  const forkTip = directory + '/fork-tip';
+  const competing = fixture.desktopCompeting;
   native('python3', ['-c', [
     'import os, sys, pathlib',
     'p = pathlib.Path(sys.argv[1])',
@@ -183,7 +186,15 @@ try {
   ].join('\n'), fixtureArchive], [
     '#!/usr/bin/env python3',
     'import os, pathlib, sys',
-    'if sys.argv[3:] == ["read", ' + JSON.stringify(String(importHeader.height)) + ']:',
+    'spend_tip = pathlib.Path(' + JSON.stringify(spendTip) + ')',
+    'fork = pathlib.Path(' + JSON.stringify(forkTip) + ').exists()',
+    'branch = ' + JSON.stringify(competing.replacement) + ' if fork else ' + JSON.stringify(competing.header),
+    'if spend_tip.exists() and sys.argv[3:] == ["tip"]:',
+    '  import json',
+    '  print(json.dumps({"height": str(branch["height"]), "headerIdHex": branch["id"]}, separators=(",", ":")))',
+    'elif spend_tip.exists() and sys.argv[3:] == ["read", str(branch["height"])]:',
+    '  sys.stdout.buffer.write(bytes.fromhex(branch["header"]))',
+    'elif sys.argv[3:] == ["read", ' + JSON.stringify(String(importHeader.height)) + ']:',
     '  replacement = pathlib.Path(' + JSON.stringify(detachedHeader) + ')',
     '  current = replacement.read_text() if replacement.exists() else ' + JSON.stringify(importHeader.header),
     '  sys.stdout.buffer.write(bytes.fromhex(current))',
@@ -194,8 +205,8 @@ try {
   native('python3', ['-c', 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes(31) + bytes([1]))',
     walletDir + '/identity.key']);
   let stderr = '';
-  async function startNativeService(broadcaster) {
-    const [program, args] = nativeArgs(endpoint, ['serve', walletDir, worker, fixtureArchive, archiveDir, '0', ...(broadcaster ? [broadcaster] : [])]);
+  async function startNativeService(broadcaster, spendSource) {
+    const [program, args] = nativeArgs(endpoint, ['serve', walletDir, worker, fixtureArchive, archiveDir, '0', ...(spendSource ? [broadcaster ?? '-', spendSource] : broadcaster ? [broadcaster] : [])]);
     service = spawn(program, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let stdout = '', serviceError;
     service.on('error', (error) => { serviceError = error; });
@@ -296,6 +307,49 @@ try {
     satoshis: 50, spendable: true, lockingScript: '51', customInstructions: imported.instructions, tags: [imported.tag],
   });
 
+  const spendSource = directory + '/spend-source';
+  const reports = directory + '/spend-reports';
+  const queries = directory + '/spend-queries';
+  const fixtureFile = (file, contents) => native('python3', [
+    '-c', 'import sys, pathlib; pathlib.Path(sys.argv[1]).write_text(sys.stdin.read())', file,
+  ], contents);
+  fixtureFile(spendSource, [
+    '#!/usr/bin/env python3',
+    'import sys, pathlib, struct',
+    'polled = sys.stdin.read().splitlines()',
+    'pathlib.Path(' + JSON.stringify(queries) + ').write_text("\\n".join(polled))',
+    'p = pathlib.Path(' + JSON.stringify(reports) + ')',
+    'if p.exists():',
+    '  packet = bytes.fromhex(p.read_text())',
+    '  sys.stdout.buffer.write(struct.pack("<I", len(packet)) + packet)',
+  ].join('\n'));
+  native('chmod', ['700', spendSource]);
+  fixtureFile(spendTip, 'active');
+  // A mined receipt with an altered subject cannot change the wallet.
+  fixtureFile(reports, competing.atomic.slice(0, 8) + 'ff' + competing.atomic.slice(10));
+  await stopNativeService(service, walletDir);
+  ({ base: baseUrl } = await startNativeService(undefined, spendSource));
+  await firstPage(connect());
+  const defaultOutputs = async () => (await firstPage(invoke('listOutputs', { basket: 'default' }))).value?.totalOutputs;
+  await waitUntil(() => {
+    try { return native('cat', [queries]).includes(Buffer.from(imported.txid, 'hex').reverse().toString('hex') + '.0'); }
+    catch { return false; }
+  }, 'spend source to receive the tracked outpoint');
+  assert.equal(await defaultOutputs(), 1);
+  fixtureFile(reports, competing.atomic);
+  await waitUntil(async () => await defaultOutputs() === 0, 'canonical competing spend to remove the output');
+  native('rm', ['--', reports]);
+  await stopNativeService(service, walletDir);
+  ({ base: baseUrl } = await startNativeService(undefined, spendSource));
+  await firstPage(connect());
+  assert.equal(await defaultOutputs(), 0);
+  fixtureFile(forkTip, 'replacement');
+  await waitUntil(async () => await defaultOutputs() === 1, 'reorg to restore the unspent output');
+  await stopNativeService(service, walletDir);
+  ({ base: baseUrl } = await startNativeService(undefined, spendSource));
+  await firstPage(connect());
+  assert.equal(await defaultOutputs(), 1);
+
   const create = { description: 'Shared verified desktop payment', version: 2,
     outputs: desktop.recipients.map((row) => ({
       satoshis: row.satoshis, lockingScript: row.script, outputDescription: 'Fixture payout',
@@ -317,6 +371,7 @@ try {
   assert.equal(await firstPage('decodeTransaction(' + JSON.stringify(draft.value.signableTransaction.tx) + ')'), desktop.draft);
   const reference = draft.value.signableTransaction.reference;
   native(endpoint, ['approve', walletDir, second]);
+  await secondPage(connect());
   assert.equal((await secondPage(invoke('signAction', { reference, spends: {} }))).error.code, 1);
   assert.deepEqual(await firstPage(invoke('abortAction', { reference })), { value: { aborted: true } });
   const secondDraft = await requestReview('createAction', create, true, 'draft');
@@ -371,6 +426,17 @@ try {
   ].join('\n'));
   const deliveries = () => native(endpoint, ['delivery', walletDir]).split(/\r?\n/);
   assert.match(deliveries()[0], new RegExp('^' + signedId + ' queued 0 0$'));
+  fixtureFile(reports, competing.atomic);
+  native('rm', ['--', forkTip, queries]);
+  await stopNativeService(service, walletDir);
+  ({ base: baseUrl } = await startNativeService(broadcaster, spendSource));
+  await waitUntil(() => {
+    try { return native('cat', [queries]).length > 0; } catch { return false; }
+  }, 'competing spend discovery before the first publication');
+  await new Promise((resolve) => setTimeout(resolve, 1600));
+  assert.match(deliveries()[0], new RegExp('^' + signedId + ' queued 0 0$'));
+  assert.equal(native('test', ['!', '-e', attempts]), '');
+  fixtureFile(forkTip, 'replacement');
   await stopNativeService(service, walletDir);
   ({ base: baseUrl } = await startNativeService(broadcaster));
   await waitUntil(() => {
@@ -401,7 +467,7 @@ try {
   native(endpoint, ['revoke', walletDir, first]);
   assert.deepEqual([...(await rawRequest(baseUrl, 'isAuthenticated', first)).body], [0, 0]);
   assert.equal((await firstPage('call("getHeight")')).error.code, 1);
-  console.log('NATIVE_WALLET_CLIENT_OK transport=brc5 origin_approval=ok exact_origin=ok host_guard=ok revoke=ok bend_identity=ok native_headers=ok shared_import=ok output_query=ok abort=ok desktop_review=ok shared_wallet_spend=ok durable_queue=ok restart=ok immediate_signing=ok broadcast_retry=ok detached_proof=ok ordered_ancestors=ok delivered_restart=ok');
+  console.log('NATIVE_WALLET_CLIENT_OK transport=brc5 origin_approval=ok exact_origin=ok host_guard=ok revoke=ok bend_identity=ok native_headers=ok shared_import=ok output_query=ok abort=ok desktop_review=ok shared_wallet_spend=ok durable_queue=ok restart=ok immediate_signing=ok broadcast_retry=ok detached_proof=ok ordered_ancestors=ok delivered_restart=ok discovered_spend=ok restart_reorg=ok conflict_blocks_outbox=ok');
 } finally {
   if (browser) {
     const exited = once(browser.chrome, 'exit');

@@ -1,4 +1,5 @@
 #include "wallet_action_impl.h"
+#include "wallet_chain.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -323,6 +324,12 @@ int native_wallet_call(wallet_actions *wallet, const wallet_request *request, bo
     wallet_snapshot s = {0};
     *error = "The native wallet could not complete the request.";
     if (!wallet_snapshot_load(wallet->directory, &s)) return 1;
+    s.dirty = false;
+    if (!wallet_reconcile(wallet, &s) || !wallet_snapshot_commit(wallet->directory, &s)) {
+        *error = "Could not reconcile wallet observations with the canonical archive.";
+        wallet_snapshot_free(&s);
+        return 1;
+    }
     s.dirty = false;
     int result;
     if (!strcmp(request->method, "listOutputs")) result = list_outputs(wallet, &s, request, reply, error);

@@ -1,4 +1,5 @@
 #include "wallet_action_impl.h"
+#include "wallet_chain.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -251,7 +252,10 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
         const wallet_output *row = &rows[i];
         if (!row->available || !spend_key(wallet, s, row->point, row->script, identity, slice(change, 25), child)) continue;
         wallet_wipe(child, sizeof child);
-        bytes proof = lookup_funding(s, slice(row->point.p, 32), NULL);
+        bytes parent_id = slice(row->point.p, 32);
+        bytes parent = wallet_record(s, RECORD_OUTBOX, parent_id);
+        if (parent.p && wallet_conflicting_spend(wallet, s, parent, parent_id)) continue;
+        bytes proof = lookup_funding(s, parent_id, NULL);
         if (!proof.n || !fresh_proof(wallet, proof, BENDBSV_ATOMIC_BEEF)) continue;
         proofs[offered_count] = proof;
         funding *candidate = &offered[offered_count];
@@ -315,6 +319,10 @@ static void put_spend(writer *w, size_t index, bytes script) {
 static int complete_spend(wallet_actions *wallet, wallet_snapshot *s, const draft_context *ctx, bytes ref,
                            bytes draft, const bytes scripts[BENDBSV_MAX_BUILD_SOURCES],
                            bool from_create, bool txid_only, writer *reply, const char **error) {
+    if (wallet_conflicting_spend(wallet, s, draft, (bytes){0})) {
+        *error = "A canonical competing spend conflicts with the approved transaction.";
+        return 1;
+    }
     if (!fresh_proof(wallet, slice(ctx->beef, ctx->beef_len), BENDBSV_BEEF)) {
         *error = "Funding proofs are no longer valid on the canonical chain.";
         return 4;
