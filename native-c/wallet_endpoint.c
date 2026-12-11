@@ -25,7 +25,9 @@
 extern char **environ;
 
 enum { DEFAULT_PORT = 3301, AUTH_WAIT_MS = 30000, MAX_PENDING = 8 };
-static const char key_file[] = "identity.key";
+static const char legacy_key_file[] = "identity.key";
+static const char recovery_key_file[] = "identity.brc75-v1";
+enum { MNEMONIC_CAP = 256 };
 
 typedef struct {
     int fd;
@@ -88,11 +90,6 @@ static bool write_exact(int fd, const uint8_t *bytes, size_t len) {
     return true;
 }
 
-static void wipe(uint8_t *data, size_t len) {
-    volatile uint8_t *p = data;
-    while (len--) *p++ = 0;
-}
-
 static bool private_file(int fd, size_t len, bool directory) {
     struct stat st;
     return fstat(fd, &st) == 0 && st.st_uid == geteuid() && (st.st_mode & 077u) == 0 &&
@@ -108,21 +105,110 @@ static int open_directory(const char *path) {
     return -1;
 }
 
-static int initialize(const char *path) {
+static bool record_exists(int dir, const char *name) {
+    struct stat st;
+    return fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT;
+}
+
+static const char *profile_key_file(int dir) {
+    if (!record_exists(dir, recovery_key_file)) return legacy_key_file;
+    if (!record_exists(dir, legacy_key_file)) return recovery_key_file;
+    errno = EINVAL;
+    return NULL;
+}
+
+static int install_identity(const char *path, const char *key_file, const uint8_t key[32]) {
     if (mkdir(path, 0700) && errno != EEXIST) return -1;
     int dir = open_directory(path);
     if (dir < 0) return -1;
-    int random = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    uint8_t private_key[32];
-    bool generated = random >= 0 && read_exact(random, private_key, sizeof private_key);
-    if (random >= 0) close(random);
-    int file = generated ? openat(dir, key_file, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
-    bool saved = file >= 0 && write_exact(file, private_key, sizeof private_key) && fsync(file) == 0;
-    wipe(private_key, sizeof private_key);
-    if (file >= 0 && close(file)) saved = false;
-    if (!saved && file >= 0) unlinkat(dir, key_file, 0);
-    int result = saved && fsync(dir) == 0 ? 0 : -1;
+    if (flock(dir, LOCK_EX | LOCK_NB)) {
+        close(dir);
+        return -1;
+    }
+    if (record_exists(dir, legacy_key_file) || record_exists(dir, recovery_key_file) ||
+        record_exists(dir, "wallet.snapshot") || record_exists(dir, "approved-http") ||
+        record_exists(dir, "approved-https")) {
+        close(dir);
+        errno = EEXIST;
+        return -1;
+    }
+    uint32_t nonce;
+    if (!wallet_random((uint8_t *)&nonce, sizeof nonce)) {
+        close(dir);
+        return -1;
+    }
+    char tmp[48];
+    snprintf(tmp, sizeof tmp, ".identity-%ld-%08x", (long)getpid(), nonce);
+    int file = openat(dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (file < 0) {
+        close(dir);
+        return -1;
+    }
+    int error = !write_exact(file, key, 32) || fsync(file) ? (errno ? errno : EIO) : 0;
+    if (close(file) && !error) error = errno;
+    if (!error && renameat(dir, tmp, dir, key_file)) error = errno;
+    if (error) unlinkat(dir, tmp, 0);
+    if (!error && fsync(dir)) error = errno;
     close(dir);
+    errno = error;
+    return error ? -1 : 0;
+}
+
+static int initialize(const char *path) {
+    uint8_t key[32];
+    int result = wallet_random(key, sizeof key) ? install_identity(path, legacy_key_file, key) : -1;
+    wallet_wipe(key, sizeof key);
+    return result;
+}
+
+static int generate_recovery(const char *worker) {
+    uint8_t entropy[16];
+    char words[MNEMONIC_CAP];
+    size_t len = 0;
+    int result = -1;
+    if (wallet_random(entropy, sizeof entropy)) {
+        bendbsv_status status = bendbsv_mnemonic_from_entropy(worker, entropy, sizeof entropy,
+                                                               words, sizeof words, &len);
+        if (status != BENDBSV_OK || len >= sizeof words) errno = EIO;
+        else if (write_exact(STDOUT_FILENO, (const uint8_t *)words, len) &&
+                 write_exact(STDOUT_FILENO, (const uint8_t *)"\n", 1)) result = 0;
+    }
+    wallet_wipe(entropy, sizeof entropy);
+    wallet_wipe((uint8_t *)words, sizeof words);
+    return result;
+}
+
+/* The pipe carries one English mnemonic line. Bend checks words and checksum. */
+static bool read_recovery_words(char words[MNEMONIC_CAP]) {
+    if (isatty(STDIN_FILENO)) return false;
+    size_t len = 0, read_count = 0;
+    bool space = false;
+    int c;
+    while ((c = fgetc(stdin)) != EOF && c != '\n') {
+        if (++read_count >= MNEMONIC_CAP) return false;
+        if (c == ' ' || c == '\t' || c == '\r') {
+            space = len != 0;
+        } else {
+            if (c < 'a' || c > 'z') return false;
+            if (space) words[len++] = ' ';
+            words[len++] = (char)c;
+            space = false;
+        }
+    }
+    words[len] = '\0';
+    return len != 0 && !ferror(stdin);
+}
+
+static int restore_recovery(const char *path, const char *worker) {
+    char words[MNEMONIC_CAP];
+    uint8_t key[32];
+    int result = -1;
+    if (!read_recovery_words(words)) errno = EINVAL;
+    else if (bendbsv_brc75_key_from_mnemonic(worker, words, NULL, 0, key) != BENDBSV_OK)
+        errno = EINVAL;
+    else result = install_identity(path, recovery_key_file, key);
+    wallet_wipe((uint8_t *)words, sizeof words);
+    wallet_wipe(key, sizeof key);
     return result;
 }
 
@@ -178,19 +264,44 @@ static int change_approval(const char *path, const char *origin, bool allow) {
     return result;
 }
 
-static bool read_secret(void *context, uint8_t secret[32]) {
-    const desktop_wallet *wallet = context;
-    int fd = openat(wallet->directory, key_file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+static bool read_profile_key(int dir, const char *key_file, uint8_t secret[32]) {
+    int fd = openat(dir, key_file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     bool ok = fd >= 0 && private_file(fd, 32, false) && read_exact(fd, secret, 32);
     if (fd >= 0) close(fd);
     return ok;
+}
+
+static bool read_secret(void *context, uint8_t secret[32]) {
+    const desktop_wallet *wallet = context;
+    const char *key_file = profile_key_file(wallet->directory);
+    return key_file && read_profile_key(wallet->directory, key_file, secret);
+}
+
+static int profile_info(const char *path, const char *worker) {
+    int dir = open_directory(path);
+    if (dir < 0) return -1;
+    const char *key_file = profile_key_file(dir);
+    uint8_t secret[32], identity[33];
+    bool ok = key_file && read_profile_key(dir, key_file, secret) &&
+              bendbsv_public_key_from_private(worker, secret, identity) == BENDBSV_OK;
+    wallet_wipe(secret, sizeof secret);
+    close(dir);
+    if (!ok) {
+        errno = EINVAL;
+        return -1;
+    }
+    printf("{\"key_scheme\":\"%s\",\"identity_key\":\"",
+           key_file == recovery_key_file ? "brc75-v1" : "legacy-random");
+    for (size_t i = 0; i < sizeof identity; ++i) printf("%02x", identity[i]);
+    printf("\"}\n");
+    return fflush(stdout);
 }
 
 static bool read_identity(desktop_wallet *wallet) {
     uint8_t secret[32];
     bool ok = read_secret(wallet, secret) &&
         bendbsv_session_public_key_from_private(wallet->commands.engine, secret, wallet->identity) == BENDBSV_OK;
-    wipe(secret, sizeof secret);
+    wallet_wipe(secret, sizeof secret);
     return ok;
 }
 
@@ -811,6 +922,9 @@ static int serve(int argc, char **argv, bool operator_mode) {
 int main(int argc, char **argv) {
     int result;
     if (argc == 3 && !strcmp(argv[1], "init")) result = initialize(argv[2]);
+    else if (argc == 3 && !strcmp(argv[1], "generate-recovery")) result = generate_recovery(argv[2]);
+    else if (argc == 4 && !strcmp(argv[1], "restore-recovery")) result = restore_recovery(argv[2], argv[3]);
+    else if (argc == 4 && !strcmp(argv[1], "profile-info")) result = profile_info(argv[2], argv[3]);
     else if (argc == 4 && (!strcmp(argv[1], "approve") || !strcmp(argv[1], "revoke"))) {
         result = change_approval(argv[2], argv[3], !strcmp(argv[1], "approve"));
     } else if (argc == 4 && (!strcmp(argv[1], "approve-action") || !strcmp(argv[1], "reject-action"))) {
@@ -824,11 +938,14 @@ int main(int argc, char **argv) {
     else {
         fprintf(stderr, "Usage:\n"
             "  %s init <wallet-dir>\n"
+            "  %s generate-recovery <worker>\n"
+            "  %s restore-recovery <new-wallet-dir> <worker>  (words on stdin)\n"
+            "  %s profile-info <wallet-dir> <worker>\n"
             "  %s approve|revoke <wallet-dir> <origin>\n"
             "  %s approve-action|reject-action <wallet-dir> <review-ticket>\n"
             "  %s queued|delivery <wallet-dir>\n"
             "  %s serve|serve-operator <wallet-dir> <worker> <header-archive> <archive-dir> [port [absolute-broadcaster|- [absolute-spend-source]]]\n",
-            argv[0], argv[0], argv[0], argv[0], argv[0]);
+            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
     if (result && errno) perror("wallet_endpoint");

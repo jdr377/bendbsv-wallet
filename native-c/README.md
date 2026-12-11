@@ -35,6 +35,43 @@ Build with the same Make or CMake commands above. Initialize a private wallet di
   "$(realpath ./header_archive)" "/path/to/mainnet-header-archive"
 ```
 
+### Recoverable native profiles
+
+The recovery profile uses the same `brc75-v1` derivation as the JavaScript
+wallet-kit default. The native endpoint uses Bend's mnemonic and private-key
+derivation exports. This stage supports English recovery words with an empty
+mnemonic passphrase.
+
+- `wallet_endpoint generate-recovery <worker>` writes a new 12-word phrase
+  to stdout and creates no wallet. A setup client should capture this output
+  for the recovery screen and confirm the backup before creating the profile.
+- `wallet_endpoint restore-recovery <new-wallet-dir> <worker>` reads one
+  mnemonic line from a private stdin pipe. The command creates a new identity
+  from valid words and refuses to replace an existing identity or wallet
+  state. Keep the words out of command arguments, logs, and temporary files.
+- `wallet_endpoint profile-info <wallet-dir> <worker>` emits the scheme and
+  compressed public identity key as JSON. `serve` and `serve-operator` open
+  both recoverable and existing legacy profiles.
+
+The native profile stores its derived identity in the owner-only
+`identity.brc75-v1` file. Recovery words are held separately by the user.
+This procedure restores the signing identity. Funds discovery and recovery,
+ordinary address input, and the GTK setup flow are tracked in
+`bsv-c8yt.4.4`.
+
+The offline identity regression uses the same pinned BRC-75 fixture and
+checksum control in C and JS. Run from the wallet-kit root with existing native
+artifacts. On Windows use Linux paths inside the configured WSL distribution.
+Set `BENDBSV_HD_FIXTURES` to the absolute path to Bend's
+`conformance/fixtures/hd/runtime_fixtures.jsonl` for non-sibling checkouts.
+
+```sh
+node test/test_native_wallet_recovery.mjs /absolute/path/to/wallet_endpoint \
+  /absolute/path/to/header_archive "$BENDBSV_PREFIX/libexec/bendbsv-worker"
+```
+
+### Connect a dApp
+
 The default endpoint is `http://localhost:3301` when both loopback addresses are available. With IPv4 alone it advertises `http://127.0.0.1:3301`. Supply an explicit port as the last argument, or use `0` for an ephemeral port. The service checks the HTTP Host and uses the browser's exact Origin, including scheme and port. Loopback transport relies on the operating system user boundary for local processes.
 
 When a dApp calls `WalletClient.waitForAuthentication({})`, the endpoint prints the requesting site in the desktop terminal. Approve that site from another desktop terminal with the exact printed origin:
