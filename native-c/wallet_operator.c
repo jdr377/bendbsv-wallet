@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 enum {
@@ -26,6 +27,22 @@ enum {
 
 static const char wallet_version_text[] = "BendBSV-Native 0.1.0";
 static const char bridge_version_text[] = "operator/1";
+
+/* Wire timestamps are wall-clock epoch milliseconds (the GUI renders them
+ * as times). Internal deadlines use wallet_now_ms() (monotonic); convert
+ * only at the emission boundary. Lead integration fix for lane 2. */
+static uint64_t op_epoch_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+static uint64_t op_deadline_epoch_ms(uint64_t monotonic_deadline) {
+    uint64_t mono_now = wallet_now_ms();
+    uint64_t epoch_now = op_epoch_ms();
+    if (monotonic_deadline <= mono_now) return epoch_now;
+    return epoch_now + (monotonic_deadline - mono_now);
+}
 
 /* ---------- growable response buffer ---------- */
 
@@ -1151,7 +1168,7 @@ static void build_snapshot_result(wallet_operator_state *state, const wallet_ope
     sb_puts(out, "{\"protocol_version\":1,\"instance_id\":");
     sb_put_json(out, state->instance_id);
     sb_puts(out, ",\"generated_at_ms\":");
-    sb_put_u64(out, now);
+    sb_put_u64(out, op_epoch_ms());
     const char *name_ptr;
     size_t name_len;
     profile_name(host, &name_ptr, &name_len);
@@ -1219,7 +1236,7 @@ static void build_snapshot_result(wallet_operator_state *state, const wallet_ope
         sb_puts(out, "{\"origin\":");
         sb_put_json(out, pending[i].origin);
         sb_puts(out, ",\"expires_at_ms\":");
-        sb_put_u64(out, pending[i].expires_at_ms);
+        sb_put_u64(out, op_deadline_epoch_ms(pending[i].expires_at_ms));
         sb_putc(out, '}');
     }
     sb_puts(out, "],\"grants\":");
@@ -1237,7 +1254,7 @@ static void build_snapshot_result(wallet_operator_state *state, const wallet_ope
         host->get_dapp_review(host->context, ticket, origin, &review, &deadline) &&
         deadline > now) {
         build_review_object(out, ticket, NULL, origin, strlen(origin), "dapp", &review, true,
-                            deadline);
+                            op_deadline_epoch_ms(deadline));
         first_review = false;
     }
     if (state->operator_review_active) {
@@ -1245,7 +1262,7 @@ static void build_snapshot_result(wallet_operator_state *state, const wallet_ope
             sb_putc(out, ',');
         build_review_object(out, state->operator_ticket, "send", "operator:local",
                             strlen("operator:local"), "operator", &state->operator_review, true,
-                            state->operator_deadline_ms);
+                            op_deadline_epoch_ms(state->operator_deadline_ms));
     }
     sb_putc(out, ']');
     if (with_refreshed) {
@@ -1500,7 +1517,7 @@ static bool handle_refresh(const op_request *request, wallet_operator_state *sta
     }
     if (host->nudge_discovery)
         host->nudge_discovery(host->context);
-    uint64_t now = wallet_now_ms();
+    uint64_t now = op_epoch_ms();
     state->last_refresh_ms = now;
     state->has_last_refresh = true;
     build_snapshot_result(state, host, result, true, now);
@@ -1998,7 +2015,7 @@ static bool handle_send_draft(const op_request *request, wallet_operator_state *
     free(script);
     build_review_object(result, state->operator_ticket, "send", "operator:local",
                         strlen("operator:local"), "operator", &state->operator_review, true,
-                        state->operator_deadline_ms);
+                        op_deadline_epoch_ms(state->operator_deadline_ms));
     return true;
 }
 
