@@ -466,6 +466,15 @@ try {
   assert.ok(basket.value, JSON.stringify(basket));
   assert.equal(basket.value.totalOutputs, 1);
 
+  // Balance projection (bsv-c8yt.4.3.2 fix): verified funding is confirmed,
+  // but spendable only counts outputs this wallet can sign for — the
+  // 50-sat basket insertion is confirmed yet NOT spendable.
+  const afterImport = await operatorOk('snapshot');
+  assert.deepEqual(afterImport.balances, {
+    available: true, confirmed_sats: '2550', pending_sats: '0',
+    spendable_sats: '2500', held_sats: '0', reserved_sats: '0', output_count: 2,
+  }, 'post-import balances must be verified-confirmed with signable-only spendable');
+
   const create = { description: 'Shared verified desktop payment', version: 2,
     outputs: desktop.recipients.map((row) => ({
       satoshis: row.satoshis, lockingScript: row.script, outputDescription: 'Fixture payout',
@@ -526,6 +535,14 @@ try {
     const history = await operatorOk('history', { offset: 0, limit: 200 });
     return history.entries.some((entry) => entry.txid === signedId && entry.kind === 'outbox') || null;
   }, 'outbox history entry for signed txid in operator history', 15000);
+
+  // After signing: source spent, change (776) confirmed+spendable, basket
+  // insertion (50) still confirmed but not spendable.
+  const afterSign = await operatorOk('snapshot');
+  assert.deepEqual(afterSign.balances, {
+    available: true, confirmed_sats: '826', pending_sats: '0',
+    spendable_sats: '776', held_sats: '0', reserved_sats: '0', output_count: 3,
+  }, 'post-sign balances must reflect spent source, verified change, unsignable basket');
 
   // --- revoke through operator -> authentication gone ----------------------
   const revokeResult = await operatorOk('revoke', { origin: first });

@@ -709,6 +709,27 @@ static int abort_action(wallet_actions *wallet, wallet_snapshot *s, const wallet
     return 0;
 }
 
+bool native_wallet_funding_verified(wallet_actions *wallet, const wallet_snapshot *s,
+                                    const wallet_output *row) {
+    if (wallet == NULL || s == NULL || row == NULL || row->point.n < 32) return false;
+    if (row->funding_observed) return true;
+    bytes proof = lookup_funding(s, slice(row->point.p, 32), NULL);
+    return proof.n && fresh_proof(wallet, proof, BENDBSV_ATOMIC_BEEF);
+}
+
+bool native_wallet_output_signable(wallet_actions *wallet, const wallet_snapshot *s,
+                                   const wallet_output *row) {
+    if (wallet == NULL || s == NULL || row == NULL) return false;
+    uint8_t identity[32], pub[33], identity_script[25], child[32];
+    bool ok = wallet->secret(wallet->context, identity) &&
+              p2pkh(wallet, identity, pub, identity_script) &&
+              spend_key(wallet, s, row->point, row->script, identity,
+                        slice(identity_script, sizeof identity_script), child);
+    wallet_wipe(child, sizeof child);
+    wallet_wipe(identity, sizeof identity);
+    return ok;
+}
+
 int native_spend(wallet_actions *wallet, wallet_snapshot *s, const wallet_request *request,
                  bool approved, writer *reply, wallet_review *review, const char **error) {
     if (!strcmp(request->method, "createAction")) return create_action(wallet, s, request, approved, reply, review, error);

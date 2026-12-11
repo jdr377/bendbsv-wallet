@@ -81,13 +81,22 @@ Params: none. Result fields:
 - `wallet_version`, `bridge_version`
 - `balances`: `{available:true|false, confirmed_sats, pending_sats,
   spendable_sats, held_sats, reserved_sats, output_count}`. Bucket rules
-  (endpoint projection over tracked outputs, mutually exclusive, spendable =
-  confirmed + pending):
+  (endpoint projection over tracked outputs, mutually exclusive):
   - output with a canonical spending observation, or local Spent: excluded
   - local Reserved: `reserved_sats`
   - held (noSend ancestry hidden set): `held_sats`
-  - funding observed on chain: `confirmed_sats`
-  - otherwise (local unspent, unobserved): `pending_sats`
+  - **verified funding**: `confirmed_sats` — the output's retained funding
+    proof verifies against the canonical header archive (or a canonical
+    funding observation is present). This is the same check the native
+    draft path applies to coin-selection candidates; a merely local,
+    unverified output is never confirmed.
+  - otherwise (local unspent, proof absent or unverified): `pending_sats`
+  - `spendable_sats` is a subset of `confirmed_sats`: verified outputs the
+    wallet can also sign for (identity or BRC-29-derived key matches the
+    locking script) with no conflicting observed spend. It never includes
+    confirmed-but-unsignable outputs (e.g. basket insertions) and never
+    includes pending outputs. Verification is cached per funding txid
+    (cap 64 distinct txids per snapshot; excess is treated as unverified).
   `available:false` (state unreadable) means the GUI shows balances as
   unavailable, distinct from a real zero.
 - `health`: `{tip_height (string|null), tip_id (hex|null), sync_state
@@ -116,7 +125,8 @@ available, held, attempts, retry_at_unix|null, time_unix|null, origin|null,
 fee_sats|null}`.
 Statuses: outbox -> `held|queued|retrying|submitted` (broadcaster
 acknowledgement is **submitted**, never "confirmed"); draft -> `draft`;
-output -> `confirmed|pending|held|reserved|spent`. Times are `null` unless
+output -> `confirmed` (verified funding, same rule as the balance buckets)
+| `pending|held|reserved|spent`. Times are `null` unless
 the wallet supplies them. `total` counts all entries before pagination;
 `truncated:true` when the endpoint's 2048-entry projection cap was hit.
 Deduplication across kinds is the GUI's display concern; the projection does

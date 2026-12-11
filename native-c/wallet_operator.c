@@ -1093,8 +1093,43 @@ static void build_review_object(strbuf *out, const char *ticket, const char *kin
 
 typedef struct {
     bool available;
-    uint64_t confirmed, pending, reserved, held, output_count;
+    uint64_t confirmed, pending, reserved, held, spendable, output_count;
 } balances_projection;
+
+/* Verified-funding results are cached per distinct txid within one
+ * projection pass (fresh_proof re-reads canonical headers per call).
+ * The cache is capped: distinct funding txids beyond the cap are treated
+ * as unverified (pending, never spendable) — the safe direction. */
+enum { WALLET_OP_VERIFIED_CACHE = 64 };
+
+typedef struct {
+    uint8_t txid[32];
+    bool verified;
+} verified_entry;
+
+typedef struct {
+    verified_entry entries[WALLET_OP_VERIFIED_CACHE];
+    size_t count;
+} verified_cache;
+
+static bool verified_for_row(const wallet_operator_host *host, const wallet_snapshot *snapshot,
+                             const wallet_output *row, verified_cache *cache) {
+    if (row->funding_observed)
+        return true;
+    if (host->commands == NULL || row->point.n < 32)
+        return false;
+    for (size_t i = 0; i < cache->count; ++i) {
+        if (!memcmp(cache->entries[i].txid, row->point.p, 32))
+            return cache->entries[i].verified;
+    }
+    bool verified = native_wallet_funding_verified(host->commands, snapshot, row);
+    if (cache->count < WALLET_OP_VERIFIED_CACHE) {
+        memcpy(cache->entries[cache->count].txid, row->point.p, 32);
+        cache->entries[cache->count].verified = verified;
+        ++cache->count;
+    }
+    return verified;
+}
 
 static void compute_balances(const wallet_operator_host *host, balances_projection *balances) {
     memset(balances, 0, sizeof *balances);
@@ -1112,6 +1147,7 @@ static void compute_balances(const wallet_operator_host *host, balances_projecti
     if (ok) {
         balances->available = true;
         balances->output_count = count;
+        verified_cache cache = {0};
         for (size_t i = 0; i < count; ++i) {
             const wallet_output *row = &rows[i];
             if (row->spending_observed || row->local_status == 2)
@@ -1120,9 +1156,20 @@ static void compute_balances(const wallet_operator_host *host, balances_projecti
                 balances->reserved = saturating_add(balances->reserved, row->satoshis);
             else if (row->held)
                 balances->held = saturating_add(balances->held, row->satoshis);
-            else if (row->funding_observed)
+            else if (verified_for_row(host, &snapshot, row, &cache)) {
+                /* Canonical mined funding, verified against the archive.
+                 * Spendable only when this wallet can also sign for the
+                 * output and no observed spend conflicts with its parent
+                 * — the exact candidate checks build_draft applies. */
                 balances->confirmed = saturating_add(balances->confirmed, row->satoshis);
-            else
+                bytes parent = wallet_record(&snapshot, RECORD_OUTBOX, slice(row->point.p, 32));
+                bool conflict =
+                    parent.p && wallet_conflicting_spend(host->commands, &snapshot, parent,
+                                                         slice(row->point.p, 32));
+                if (!conflict && host->commands != NULL &&
+                    native_wallet_output_signable(host->commands, &snapshot, row))
+                    balances->spendable = saturating_add(balances->spendable, row->satoshis);
+            } else
                 balances->pending = saturating_add(balances->pending, row->satoshis);
         }
     }
@@ -1185,7 +1232,7 @@ static void build_snapshot_result(wallet_operator_state *state, const wallet_ope
     sb_puts(out, ",\"pending_sats\":");
     sb_put_sats(out, balances.pending);
     sb_puts(out, ",\"spendable_sats\":");
-    sb_put_sats(out, saturating_add(balances.confirmed, balances.pending));
+    sb_put_sats(out, balances.spendable);
     sb_puts(out, ",\"held_sats\":");
     sb_put_sats(out, balances.held);
     sb_puts(out, ",\"reserved_sats\":");
@@ -1693,6 +1740,7 @@ static bool handle_history(const op_request *request, const wallet_operator_host
         bool parsed = rows && wallet_outputs(slice(snapshot.state, snapshot.state_len), rows,
                                              MAX_OUTPUTS, &count, NULL, (bytes){0});
         if (parsed) {
+            verified_cache cache = {0};
             for (size_t i = 0; i < count && !stop; ++i) {
                 if (generated >= WALLET_OPERATOR_HISTORY_CAP) {
                     truncated = true;
@@ -1717,11 +1765,14 @@ static bool handle_history(const op_request *request, const wallet_operator_host
                     snprintf(entry.id, sizeof entry.id, "output:%zu", i);
                     entry.vout = -1;
                 }
+                /* Confirmed means the retained funding proof verifies
+                 * against the canonical archive (or a chain observation
+                 * is present) — the same rule as the balance buckets. */
                 const char *status = row->spending_observed || row->local_status == 2 ? "spent"
-                                     : row->local_status == 1                         ? "reserved"
-                                     : row->held                                      ? "held"
-                                     : row->funding_observed                          ? "confirmed"
-                                                                                      : "pending";
+                                     : row->local_status == 1              ? "reserved"
+                                     : row->held                           ? "held"
+                                     : verified_for_row(host, &snapshot, row, &cache) ? "confirmed"
+                                                                                    : "pending";
                 snprintf(entry.status, sizeof entry.status, "%s", status);
                 entry.has_sats = true;
                 entry.sats = row->satoshis;
