@@ -1,0 +1,34 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 16, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "linux-dev",
+      "displayName": "Linux dev (GTK 4)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "gcc"
+      }
+    },
+    {
+      "name": "windows-dev",
+      "displayName": "Windows dev (MSYS2 UCRT64, GTK 4)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/windows-dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "gcc"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "linux-dev", "configurePreset": "linux-dev" },
+    { "name": "windows-dev", "configurePreset": "windows-dev" }
+  ],
+  "testPresets": [
+    { "name": "linux-dev", "configurePreset": "linux-dev", "output": { "outputOnFailure": true } },
+    { "name": "windows-dev", "configurePreset": "windows-dev", "output": { "outputOnFailure": true } }
+  ]
+}
