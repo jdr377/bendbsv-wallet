@@ -16,6 +16,9 @@ const chromeBin = process.env.CHROME_BIN ?? (process.platform === 'win32'
   ? 'C:/Program Files/Google/Chrome/Application/chrome.exe' : 'google-chrome');
 const sdk = path.resolve(process.env.BRC100_SDK_SOURCE ??
   path.join(root, '../bendbsv/ReferenceRepos/ts-stack/packages/sdk/src/wallet/WalletClient.ts'));
+const fixture = JSON.parse(await readFile(
+  path.join(root, '../bendbsv/conformance/fixtures/m4-funding/funding.json'), 'utf8',
+));
 const temporary = await mkdtemp(path.join(tmpdir(), 'bendbsv-native-wallet-client-'));
 
 function nativeArgs(command, args) {
@@ -124,6 +127,20 @@ function rawRequest(baseUrl, method, origin, headers = {}, bytes = []) {
 let directory;
 let service;
 let browser;
+async function stopNativeService(processHandle, walletDir) {
+  if (!processHandle || processHandle.exitCode !== null || processHandle.signalCode !== null) return;
+  const exited = once(processHandle, 'exit');
+  if (process.platform === 'win32') {
+    const [find, findArgs] = nativeArgs('pgrep', ['-f', '--', '[w]allet_endpoint serve ' + walletDir + ' ']);
+    const pids = (spawnSync(find, findArgs, { encoding: 'utf8' }).stdout ?? '').match(/^\d+$/gm) ?? [];
+    if (pids.length) {
+      const [kill, killArgs] = nativeArgs('kill', ['--', ...pids]);
+      spawnSync(kill, killArgs, { stdio: 'ignore' });
+    }
+  }
+  processHandle.kill();
+  await exited;
+}
 let firstSite;
 let secondSite;
 try {
@@ -133,6 +150,7 @@ try {
   const portable = (file) => JSON.stringify(file.replaceAll('\\', '/'));
   await writeFile(entry, [
     'export { default as WalletClient } from ' + portable(sdk),
+    'export { default as Transaction } from ' + portable(path.resolve(path.dirname(sdk), '../transaction/Transaction.ts')),
     'export { default as HTTPWalletWire } from ' + portable(path.join(modules, 'HTTPWalletWire.ts')),
     'export { default as WalletWireTransceiver } from ' + portable(path.join(modules, 'WalletWireTransceiver.ts')),
   ].join('\n'));
@@ -153,36 +171,69 @@ try {
   native(endpoint, ['init', walletDir]);
   assert.equal(native('stat', ['-c', '%a', walletDir + '/identity.key']), '600');
   native(archive, [worker, archiveDir, 'append'], Buffer.from(mainnetBlock1HeaderHex, 'hex'));
-  const [program, args] = nativeArgs(endpoint, ['serve', walletDir, worker, archive, archiveDir, '0']);
-  service = spawn(program, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-  let stdout = '', stderr = '', serviceError;
-  service.on('error', (error) => { serviceError = error; });
-  service.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
-  service.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
-  const port = await waitUntil(() => {
-    if (serviceError) throw serviceError;
-    if (service.exitCode !== null) throw new Error(stderr || 'Native wallet exited');
-    return /^Ready http:\/\/(?:localhost|127\.0\.0\.1):(\d+)/m.exec(stdout)?.[1];
-  }, 'native wallet endpoint');
-  const baseUrl = 'http://127.0.0.1:' + port;
-  // WSL can announce the Linux socket before the Windows loopback forward is ready.
-  await waitUntil(async () => {
-    const result = await rawRequest(baseUrl, 'getVersion', first).catch(() => null);
-    return result?.status === 200 && result.body[0] === 0;
-  }, 'wallet endpoint on host loopback');
+  // Feed the same synthetic canonical header used by both installed consumer fixtures.
+  const fixtureArchive = directory + '/fixture-header-archive';
+  const importHeader = fixture.mixedImport.header;
+  native('python3', ['-c', [
+    'import os, sys, pathlib',
+    'p = pathlib.Path(sys.argv[1])',
+    'p.write_text(sys.stdin.read())',
+    'p.chmod(0o700)',
+  ].join('\n'), fixtureArchive], [
+    '#!/usr/bin/env python3',
+    'import os, sys',
+    'if sys.argv[3:] == ["read", ' + JSON.stringify(String(importHeader.height)) + ']:',
+    '  sys.stdout.buffer.write(bytes.fromhex(' + JSON.stringify(importHeader.header) + '))',
+    'else:',
+    '  os.execv(' + JSON.stringify(archive) + ', [' + JSON.stringify(archive) + ', *sys.argv[1:]])',
+  ].join('\n'));
+  // The fixture payment is addressed to the deterministic identity key 1.
+  native('python3', ['-c', 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes(31) + bytes([1]))',
+    walletDir + '/identity.key']);
+  let stderr = '';
+  async function startNativeService() {
+    const [program, args] = nativeArgs(endpoint, ['serve', walletDir, worker, fixtureArchive, archiveDir, '0']);
+    service = spawn(program, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let stdout = '', serviceError;
+    service.on('error', (error) => { serviceError = error; });
+    service.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+    service.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+    const port = await waitUntil(() => {
+      if (serviceError) throw serviceError;
+      if (service.exitCode !== null) throw new Error(stderr || 'Native wallet exited');
+      return /^Ready http:\/\/(?:localhost|127\.0\.0\.1):(\d+)/m.exec(stdout)?.[1];
+    }, 'native wallet endpoint');
+    const base = 'http://127.0.0.1:' + port;
+    // WSL can announce the Linux socket before the Windows loopback forward is ready.
+    await waitUntil(async () => {
+      const result = await rawRequest(base, 'getVersion', first).catch(() => null);
+      return result?.status === 200 && result.body[0] === 0;
+    }, 'wallet endpoint on host loopback');
+    return { base, port };
+  }
+  let { base: baseUrl, port } = await startNativeService();
   browser = startChrome();
   const firstPage = await browserPage(browser.cdp, first);
   const secondPage = await browserPage(browser.cdp, second);
-  const connect = `import('/client.js').then(({ WalletClient, WalletWireTransceiver, HTTPWalletWire }) => {
+  const connect = () => `import('/client.js').then(({ WalletClient, WalletWireTransceiver, HTTPWalletWire, Transaction }) => {
+      window.decodeTransaction = (tx) => Transaction.fromAtomicBEEF(tx).toHex();
       window.client = new WalletClient(new WalletWireTransceiver(new HTTPWalletWire(undefined, ${JSON.stringify(baseUrl)})));
       window.call = async (method, args = {}) => {
-        try { return { value: await window.client[method](args) }; }
+        try {
+          const value = await window.client[method](args);
+          return { value: { ...value,
+            ...(value.tx ? { tx: Array.from(value.tx) } : {}),
+            ...(value.signableTransaction ? { signableTransaction: {
+              ...value.signableTransaction, tx: Array.from(value.signableTransaction.tx)
+            } } : {})
+          } };
+        }
         catch (error) { return { error: { code: error.code, message: error.message } }; }
       };
       return true;
     })`;
-  await firstPage(connect);
-  await secondPage(connect);
+  await firstPage(connect());
+  await secondPage(connect());
 
   const discovery = await firstPage('call("getVersion")');
   assert.ok(discovery.value, JSON.stringify(discovery));
@@ -216,32 +267,100 @@ try {
   assert.equal(forged.headers['access-control-allow-origin'], second);
   assert.equal((await rawRequest(baseUrl, 'getHeaderForHeight', first, {}, [253, 1, 0])).body[0], 6);
 
+  const invoke = (method, args) => 'call(' + JSON.stringify(method) + ',' + JSON.stringify(args) + ')';
+  const imported = fixture.mixedImport;
+  const desktop = fixture.desktopFlow;
+  const request = {
+    tx: [...Buffer.from(imported.atomic, 'hex')], description: 'Shared desktop fixture funding',
+    outputs: [
+      { outputIndex: 0, protocol: 'wallet payment', paymentRemittance: {
+        derivationPrefix: imported.prefix, derivationSuffix: imported.suffix, senderIdentityKey: imported.sender,
+      } },
+      { outputIndex: 1, protocol: 'basket insertion', insertionRemittance: {
+        basket: imported.basket, customInstructions: imported.instructions, tags: [imported.tag],
+      } },
+    ],
+  };
+  assert.equal((await requestReview('internalizeAction', request, false, 'import')).error.code, 1);
+  assert.deepEqual(await requestReview('internalizeAction', request, true, 'import'), { value: { accepted: true } });
+  const listQuery = { basket: imported.basket, tags: [imported.tag], includeTags: true,
+    includeCustomInstructions: true, include: 'locking scripts' };
+  const basket = await firstPage(invoke('listOutputs', listQuery));
+  assert.ok(basket.value, JSON.stringify(basket));
+  assert.equal(basket.value.totalOutputs, 1);
+  assert.deepEqual(basket.value.outputs[0], {
+    outpoint: Buffer.from(imported.txid, 'hex').reverse().toString('hex') + '.1',
+    satoshis: 50, spendable: true, lockingScript: '51', customInstructions: imported.instructions, tags: [imported.tag],
+  });
+
+  const create = { description: 'Shared verified desktop payment', version: 2,
+    outputs: desktop.recipients.map((row) => ({
+      satoshis: row.satoshis, lockingScript: row.script, outputDescription: 'Fixture payout',
+    })),
+    options: { signAndProcess: false, randomizeOutputs: false },
+  };
+  async function requestReview(method, args, approve, kind, expectedQueue = "") {
+    const start = stderr.length;
+    await firstPage('window.waiting = ' + invoke(method, args) + '; true');
+    const ticket = await waitUntil(() =>
+      new RegExp('Review ([0-9a-f]{36}) ' + kind + ' from ').exec(stderr.slice(start))?.[1], 'desktop ' + kind + ' review')
+      .catch(async (error) => { throw new Error(error.message + ': ' + JSON.stringify(await firstPage('waiting'))); });
+    assert.equal(native(endpoint, ['queued', walletDir]), expectedQueue);
+    native(endpoint, [approve ? 'approve-action' : 'reject-action', walletDir, ticket]);
+    return firstPage('waiting');
+  }
+  const draft = await requestReview('createAction', create, true, 'draft');
+  assert.ok(draft.value?.signableTransaction, JSON.stringify(draft));
+  assert.equal(await firstPage('decodeTransaction(' + JSON.stringify(draft.value.signableTransaction.tx) + ')'), desktop.draft);
+  const reference = draft.value.signableTransaction.reference;
+  native(endpoint, ['approve', walletDir, second]);
+  assert.equal((await secondPage(invoke('signAction', { reference, spends: {} }))).error.code, 1);
+  assert.deepEqual(await firstPage(invoke('abortAction', { reference })), { value: { aborted: true } });
+  const secondDraft = await requestReview('createAction', create, true, 'draft');
+  assert.ok(secondDraft.value?.signableTransaction, JSON.stringify(secondDraft));
+  const sign = { reference: secondDraft.value.signableTransaction.reference, spends: {} };
+  await stopNativeService(service, walletDir);
+  ({ base: baseUrl } = await startNativeService());
+  await firstPage(connect());
+  assert.deepEqual(await firstPage('call("isAuthenticated")'), { value: { authenticated: true } });
+  assert.equal((await firstPage(invoke('listOutputs', { basket: 'default' }))).value.totalOutputs, 0);
+  assert.equal((await requestReview('signAction', sign, false, 'signing')).error.code, 1);
+  const signed = await requestReview('signAction', sign, true, 'signing');
+  assert.ok(signed.value?.tx, JSON.stringify(signed));
+  const signedId = Buffer.from(desktop.txid, 'hex').reverse().toString('hex');
+  assert.equal(signed.value.txid, signedId);
+  assert.equal(await firstPage('decodeTransaction(' + JSON.stringify(signed.value.tx) + ')'), desktop.signed);
+  assert.equal(native(endpoint, ['queued', walletDir]), signedId + ' ' + desktop.signed);
+  await stopNativeService(service, walletDir);
+  ({ base: baseUrl } = await startNativeService());
+  await firstPage(connect());
+  assert.equal(native(endpoint, ['queued', walletDir]), signedId + ' ' + desktop.signed);
+  assert.equal((await firstPage(invoke('signAction', sign))).error.code, 1);
+  assert.equal((await firstPage(invoke('listOutputs', { basket: 'change' }))).value.outputs[0].satoshis, desktop.change);
+
+
+  const immediate = await requestReview('createAction', {
+    ...create, outputs: [{ ...create.outputs[0], satoshis: 300 }],
+    options: { randomizeOutputs: false, returnTXIDOnly: true },
+  }, true, 'signing', signedId + ' ' + desktop.signed);
+  assert.ok(immediate.value, JSON.stringify(immediate));
+  assert.match(immediate.value.txid, /^[a-f0-9]{64}$/);
+  assert.equal(immediate.value.tx, undefined);
+  const queued = native(endpoint, ['queued', walletDir]).split(/\r?\n/);
+  assert.equal(queued.length, 2);
+  assert.ok(queued[1].startsWith(immediate.value.txid + ' '));
+
   native(endpoint, ['revoke', walletDir, first]);
   assert.deepEqual([...(await rawRequest(baseUrl, 'isAuthenticated', first)).body], [0, 0]);
   assert.equal((await firstPage('call("getHeight")')).error.code, 1);
-  console.log('NATIVE_WALLET_CLIENT_OK transport=brc5 origin_approval=ok exact_origin=ok host_guard=ok revoke=ok bend_identity=ok native_headers=ok');
+  console.log('NATIVE_WALLET_CLIENT_OK transport=brc5 origin_approval=ok exact_origin=ok host_guard=ok revoke=ok bend_identity=ok native_headers=ok shared_import=ok output_query=ok abort=ok desktop_review=ok shared_wallet_spend=ok durable_queue=ok restart=ok immediate_signing=ok');
 } finally {
   if (browser) {
     const exited = once(browser.chrome, 'exit');
     await browser.cdp('Browser.close').catch(() => browser.chrome.kill());
     await exited;
   }
-  if (service) {
-    const exited = once(service, 'exit');
-    if (service.exitCode === null && service.signalCode === null) {
-      if (directory && process.platform === 'win32') {
-        const [find, findArgs] = nativeArgs('pgrep', ['-f', '--',
-          '[w]allet_endpoint serve ' + directory + '/wallet ']);
-        const pids = (spawnSync(find, findArgs, { encoding: 'utf8' }).stdout ?? '').match(/^\d+$/gm) ?? [];
-        if (pids.length) {
-          const [kill, killArgs] = nativeArgs('kill', ['--', ...pids]);
-          spawnSync(kill, killArgs, { stdio: 'ignore' });
-        }
-      }
-      service.kill();
-      await exited.catch(() => {});
-    }
-  }
+  if (directory) await stopNativeService(service, directory + '/wallet');
   firstSite?.close();
   secondSite?.close();
   if (directory && /^\/tmp\/bendbsv-native-wallet-test-[a-z0-9]+$/i.test(directory)) {

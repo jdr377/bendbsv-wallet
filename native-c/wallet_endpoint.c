@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
-#include "wallet_http.h"
+#include "wallet_actions.h"
+#include <sys/file.h>
 
 #include <bendbsv.h>
 
@@ -29,10 +30,20 @@ typedef struct {
 } pending_approval;
 
 typedef struct {
+    int fd;
+    char ticket[37];
+    uint64_t deadline;
+    wallet_request request;
+    wallet_review review;
+} pending_action;
+
+typedef struct {
     int directory;
     const char *worker, *archive_tool, *archive_dir;
     uint8_t identity[33];
     pending_approval pending[MAX_PENDING];
+    pending_action action;
+    wallet_actions commands;
 } desktop_wallet;
 
 static bool read_exact(int fd, uint8_t *bytes, size_t len) {
@@ -147,21 +158,20 @@ static int change_approval(const char *path, const char *origin, bool allow) {
     return result;
 }
 
-static bool read_identity(desktop_wallet *wallet) {
+static bool read_secret(void *context, uint8_t secret[32]) {
+    const desktop_wallet *wallet = context;
     int fd = openat(wallet->directory, key_file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
-    uint8_t secret[32];
-    bool ready = fd >= 0 && private_file(fd, sizeof secret, false) && read_exact(fd, secret, sizeof secret);
+    bool ok = fd >= 0 && private_file(fd, 32, false) && read_exact(fd, secret, 32);
     if (fd >= 0) close(fd);
-    if (ready) {
-        bendbsv_session *session = NULL;
-        ready = bendbsv_session_open(wallet->worker, NULL, 5000, &session) == BENDBSV_OK;
-        if (ready) {
-            ready = bendbsv_session_public_key_from_private(session, secret, wallet->identity) == BENDBSV_OK;
-            bendbsv_session_close(session);
-        }
-    }
+    return ok;
+}
+
+static bool read_identity(desktop_wallet *wallet) {
+    uint8_t secret[32];
+    bool ok = read_secret(wallet, secret) &&
+        bendbsv_session_public_key_from_private(wallet->commands.engine, secret, wallet->identity) == BENDBSV_OK;
     wipe(secret, sizeof secret);
-    return ready;
+    return ok;
 }
 
 static int listen_loopback(int family, uint16_t *port) {
@@ -253,6 +263,14 @@ static bool archive_read(const desktop_wallet *wallet, const char *operation, co
     return !n && stopped == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+static bool read_header(void *context, uint64_t height, uint8_t header[80]) {
+    const desktop_wallet *wallet = context;
+    char text[24];
+    snprintf(text, sizeof text, "%llu", (unsigned long long)height);
+    size_t len;
+    return archive_read(wallet, "read", text, header, 80, &len) && len == 80;
+}
+
 static size_t chain_answer(const desktop_wallet *wallet, const wallet_request *request, uint8_t *reply) {
     size_t len;
     if (!strcmp(request->method, "getHeight")) {
@@ -311,6 +329,138 @@ static bool check_approvals(desktop_wallet *wallet) {
     return waiting;
 }
 
+static bool action_path(char name[46], const char *ticket) {
+    if (strlen(ticket) != 36 || strspn(ticket, "0123456789abcdef") != 36) return false;
+    snprintf(name, 46, ".review-%s", ticket);
+    return true;
+}
+
+static int set_action_decision(const char *path, const char *ticket, bool confirm) {
+    char name[46];
+    if (!action_path(name, ticket)) { errno = EINVAL; return -1; }
+    int dir = open_directory(path);
+    if (dir < 0) return -1;
+    int fd = openat(dir, name, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    const char letter = confirm ? 'A' : 'D';
+    int rc = fd >= 0 && private_file(fd, 1, false) && pwrite(fd, &letter, 1, 0) == 1 ? 0 : -1;
+    if (fd >= 0) close(fd);
+    close(dir);
+    return rc;
+}
+
+static void print_action(const pending_action *action) {
+    const wallet_review *review = &action->review;
+    const char *kind = review->kind == REVIEW_IMPORT ? "import" : review->kind == REVIEW_SIGNING ? "signing" : "draft";
+    fprintf(stderr, "Review %s %s from %s", action->ticket, kind, action->request.origin);
+    if (review->kind != REVIEW_IMPORT) fprintf(stderr, ", fee %llu sats", (unsigned long long)review->fee);
+    fputc('\n', stderr);
+    reader tx = {.rest = slice(review->raw, review->raw_len)};
+    if (review->kind == REVIEW_IMPORT) {
+        bytes txid = take(&tx, 32);
+        fputs("  transaction ", stderr);
+        for (size_t i = 0; i < txid.n; ++i) fprintf(stderr, "%02x", txid.p[i]);
+        fputc('\n', stderr);
+        size_t count = (size_t)read_le(&tx, 2);
+        for (size_t i = 0; i < count && !tx.bad; ++i) {
+            uint64_t index = read_le(&tx, 4), sats = read_le(&tx, 8);
+            bytes script = blob(&tx);
+            bytes basket = blob(&tx);
+            fprintf(stderr, "  output %llu  %llu sats  script ", (unsigned long long)index, (unsigned long long)sats);
+            for (size_t j = 0; j < script.n; ++j) fprintf(stderr, "%02x", script.p[j]);
+            fputs("  basket ", stderr);
+            for (size_t j = 0; j < basket.n; ++j) {
+                uint8_t ch = basket.p[j];
+                if (ch >= 32 && ch <= 126) fputc(ch, stderr);
+                else fprintf(stderr, "\\x%02x", ch);
+            }
+            fputc('\n', stderr);
+        }
+        return;
+    }
+    read_le(&tx, 4);
+    uint64_t inputs = compact(&tx);
+    for (uint64_t i = 0; i < inputs && !tx.bad; ++i) {
+        take(&tx, 36);
+        field(&tx, BENDBSV_MAX_RAW_BYTES, false);
+        take(&tx, 4);
+    }
+    uint64_t outputs = compact(&tx);
+    for (uint64_t i = 0; i < outputs && !tx.bad; ++i) {
+        uint64_t sats = read_le(&tx, 8);
+        bytes script = field(&tx, BENDBSV_MAX_RAW_BYTES, false);
+        if (tx.bad) break;
+        fprintf(stderr, "  output %llu  %llu sats  script ", (unsigned long long)i, (unsigned long long)sats);
+        for (size_t j = 0; j < script.n; ++j) fprintf(stderr, "%02x", script.p[j]);
+        fputc('\n', stderr);
+    }
+}
+
+static bool defer_action(desktop_wallet *wallet, int fd, const wallet_request *request, const wallet_review *review) {
+    pending_action *action = &wallet->action;
+    for (size_t i = 0; i < sizeof review->nonce; ++i) snprintf(action->ticket + 2 * i, 3, "%02x", review->nonce[i]);
+    char name[46];
+    if (!action_path(name, action->ticket)) return false;
+    int marker = openat(wallet->directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (marker < 0) return false;
+    bool ok = write(marker, "P", 1) == 1;
+    close(marker);
+    if (!ok) {
+        unlinkat(wallet->directory, name, 0);
+        return false;
+    }
+    action->fd = fd;
+    action->deadline = wallet_now_ms() + AUTH_WAIT_MS;
+    action->request = *request;
+    action->review = *review;
+    print_action(action);
+    return true;
+}
+
+static bool dispatch_wallet_action(desktop_wallet *wallet, int fd, const wallet_request *request,
+                                   bool approved_action, wallet_review *review) {
+    uint8_t response[BENDBSV_MAX_RECEIPT_BYTES + 1024] = {0};
+    writer reply = {.p = response, .n = 1, .cap = sizeof response};
+    const char *error;
+    int result = native_wallet_call(&wallet->commands, request, approved_action, &reply, review, &error);
+    if (result == -1 && !approved_action) {
+        if (defer_action(wallet, fd, request, review)) return true;
+        result = 1;
+        error = "Could not open a desktop review.";
+    }
+    if (result) wallet_wire_error(fd, request->origin, (uint8_t)(result < 0 ? 1 : result), error);
+    else wallet_http_reply(fd, 200, request->origin, reply.p, reply.n);
+    return false;
+}
+
+static bool check_action(desktop_wallet *wallet) {
+    pending_action *action = &wallet->action;
+    if (action->fd < 0) return false;
+    char name[46];
+    if (!action_path(name, action->ticket)) abort();
+    int fd = openat(wallet->directory, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    char decision = 0;
+    if (fd >= 0) {
+        if (private_file(fd, 1, false) && read(fd, &decision, 1) != 1) decision = 0;
+        close(fd);
+    }
+    uint8_t spare;
+    ssize_t connection = recv(action->fd, &spare, 1, MSG_DONTWAIT | MSG_PEEK);
+    if (connection < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        const char *origin = action->request.origin;
+        if (!approved(wallet->directory, origin) || decision == 'D' || wallet_now_ms() >= action->deadline) {
+            wallet_wire_error(action->fd, origin, 1, "Desktop review was declined, revoked, or timed out.");
+        } else if (decision == 'A') {
+            dispatch_wallet_action(wallet, action->fd, &action->request, true, &action->review);
+        } else {
+            return true;
+        }
+    }
+    close(action->fd);
+    action->fd = -1;
+    unlinkat(wallet->directory, name, 0);
+    return false;
+}
+
 static bool serve_call(desktop_wallet *wallet, int fd, const wallet_request *request) {
     const char *call = request->method, *origin = request->origin;
     uint8_t reply[81] = {0};
@@ -358,6 +508,18 @@ static bool serve_call(desktop_wallet *wallet, int fd, const wallet_request *req
                 if (request->body_len) goto arguments;
                 len = chain_answer(wallet, request, reply + 1);
                 if (!len) goto chain;
+            } else if (native_wallet_method(call)) {
+                bool listing = !strcmp(call, "listOutputs");
+                if (!listing && wallet->action.fd >= 0) {
+                    wallet_wire_error(fd, origin, 1, "A desktop transaction review is pending.");
+                    return false;
+                }
+                wallet_review review = {0};
+                if (!wallet_random(review.nonce, sizeof review.nonce)) {
+                    wallet_wire_error(fd, origin, 1, "Desktop entropy is unavailable.");
+                    return false;
+                }
+                return dispatch_wallet_action(wallet, fd, request, false, &review);
             } else {
                 wallet_wire_error(fd, origin, 2, "This wallet method is unavailable.");
                 return false;
@@ -387,6 +549,7 @@ static int run_listener(desktop_wallet *wallet, uint16_t port) {
     fflush(stdout);
     for (;;) {
         bool pending = check_approvals(wallet);
+        pending = check_action(wallet) || pending;
         int ready = poll(fds, 2, pending ? 100 : -1);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) break;
@@ -429,13 +592,26 @@ static int serve(int argc, char **argv) {
         .directory = open_directory(argv[2]), .worker = argv[3], .archive_tool = argv[4], .archive_dir = argv[5],
     };
     if (wallet.directory < 0) return -1;
+    if (flock(wallet.directory, LOCK_EX | LOCK_NB)) { close(wallet.directory); return -1; }
     for (size_t i = 0; i < MAX_PENDING; ++i) wallet.pending[i].fd = -1;
-    if (!read_identity(&wallet)) {
-        fprintf(stderr, "Could not load or derive the desktop wallet identity.\n");
+    wallet.action.fd = -1;
+    char worker[4096];
+    const char *last = strrchr(wallet.worker, '/');
+    size_t prefix = last ? (size_t)(last - wallet.worker + 1) : 0;
+    if (prefix > sizeof worker - sizeof "bendbsv-wallet-worker") { close(wallet.directory); return -1; }
+    memcpy(worker, wallet.worker, prefix);
+    strcpy(worker + prefix, "bendbsv-wallet-worker");
+    wallet.commands = (wallet_actions){
+        .directory = wallet.directory, .context = &wallet, .header = read_header, .secret = read_secret,
+    };
+    if (bendbsv_session_open(wallet.worker, worker, 5000, &wallet.commands.engine) != BENDBSV_OK || !read_identity(&wallet)) {
+        fprintf(stderr, "Could not load the native Bend wallet workers or desktop identity.\n");
+        if (wallet.commands.engine) bendbsv_session_close(wallet.commands.engine);
         close(wallet.directory);
         return -1;
     }
     int result = run_listener(&wallet, port);
+    bendbsv_session_close(wallet.commands.engine);
     close(wallet.directory);
     return result;
 }
@@ -445,12 +621,21 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "init")) result = initialize(argv[2]);
     else if (argc == 4 && (!strcmp(argv[1], "approve") || !strcmp(argv[1], "revoke"))) {
         result = change_approval(argv[2], argv[3], !strcmp(argv[1], "approve"));
+    } else if (argc == 4 && (!strcmp(argv[1], "approve-action") || !strcmp(argv[1], "reject-action"))) {
+        result = set_action_decision(argv[2], argv[3], !strcmp(argv[1], "approve-action"));
+    } else if (argc == 3 && !strcmp(argv[1], "queued")) {
+        int dir = open_directory(argv[2]);
+        if (dir < 0) result = -1;
+        else { result = native_wallet_queue(dir); close(dir); }
     } else if ((argc == 6 || argc == 7) && !strcmp(argv[1], "serve")) result = serve(argc, argv);
     else {
         fprintf(stderr, "Usage:\n"
             "  %s init <wallet-dir>\n"
             "  %s approve|revoke <wallet-dir> <origin>\n"
-            "  %s serve <wallet-dir> <worker> <header-archive> <archive-dir> [port]\n", argv[0], argv[0], argv[0]);
+            "  %s approve-action|reject-action <wallet-dir> <review-ticket>\n"
+            "  %s queued <wallet-dir>\n"
+            "  %s serve <wallet-dir> <worker> <header-archive> <archive-dir> [port]\n",
+            argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
     if (result && errno) perror("wallet_endpoint");

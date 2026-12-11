@@ -25,7 +25,7 @@ cmake --build build
 
 ## Local BRC-100 endpoint
 
-`wallet_endpoint` is the native wallet's read profile on the BRC-5 binary HTTP transport. It supports discovery, authentication, identity-key queries, and mainnet height and header reads from the native archive. Bend derives the wallet identity and verifies headers when they enter the archive.
+`wallet_endpoint` exposes the native wallet over BRC-5 binary HTTP. It supports discovery, authentication, identity-key and chain queries, basket output queries, and transaction import, drafting, signing and abort. Bend derives the wallet identity and verifies headers when they enter the archive.
 
 Build with the same Make or CMake commands above. Initialize a private wallet directory and start the endpoint against an existing native header archive:
 
@@ -44,9 +44,23 @@ When a dApp calls `WalletClient.waitForAuthentication({})`, the endpoint prints 
 ./wallet_endpoint revoke "$HOME/.bendbsv-native" https://app.example
 ```
 
-Approval and the generated identity survive restart. The identity key stays in a POSIX owner-only file under the wallet directory. Transaction actions, output queries, and additional BRC-100 methods are tracked under `bsv-c8yt.4`.
+Approval and the generated identity survive restart. The identity key stays in a POSIX owner-only file under the wallet directory. Additional BRC-100 methods are tracked under `bsv-c8yt.4`.
 
-The compatibility test launches an isolated endpoint and drives two sites in Chrome using the pinned `ts-stack` `WalletClient`. On Windows pass Linux executable paths for the WSL distribution that contains the build.
+### Review transactions in the desktop terminal
+
+Use `WalletClient.internalizeAction` to import Atomic BEEF with BRC-29 payment remittance, BRC-46 basket insertion, or both. The endpoint verifies against its native header archive and prints the transaction, outputs and review ticket. `listOutputs` can include locking scripts, tags, and custom instructions from the saved working set.
+
+`createAction` accepts generalized outputs and optional caller inputs with verified BEEF. It supports an immediate signing review or an origin-bound draft via `signAndProcess: false` or deferred caller scripts. Use `signAction` to request a separate signing review and `abortAction` to release a draft. The terminal prints approved transaction outputs and fee. In another terminal run:
+
+```sh
+./wallet_endpoint approve-action "$HOME/.bendbsv-native" <review-ticket>
+./wallet_endpoint reject-action "$HOME/.bendbsv-native" <review-ticket>
+./wallet_endpoint queued "$HOME/.bendbsv-native"
+```
+
+Approved signed transactions enter a durable local outbox. `queued` prints each display-order TXID and exact raw transaction. Publication requires an external broadcaster. The native profile uses 100 sats/kB and sends change to its desktop identity script. Immediate broadcast status, `noSend`/`sendWith`, tracked recipient metadata, and network spend discovery remain separate follow-up work.
+
+The compatibility test launches an isolated endpoint and drives two sites in Chrome using the pinned `ts-stack` `WalletClient`. It also imports and spends the same funding fixture exercised by the C and JS consumer gate. On Windows pass Linux executable paths for the WSL distribution that contains the build.
 
 ```sh
 node test/test_native_wallet_client.mjs /absolute/path/to/wallet_endpoint \

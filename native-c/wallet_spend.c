@@ -1,0 +1,566 @@
+#include "wallet_action_impl.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+
+enum { REF_BYTES = 18, DEFERRED_INPUT = 1, SUPPLIED_INPUT = 2, DESKTOP_INPUT = 0 };
+
+typedef struct {
+    uint8_t point[36];
+    uint32_t size, sequence;
+    bytes script;
+    uint8_t kind;
+} funding;
+
+typedef struct {
+    uint8_t beef[BENDBSV_MAX_RECEIPT_BYTES];
+    size_t beef_len;
+    funding inputs[BENDBSV_MAX_BUILD_SOURCES];
+    size_t count;
+    uint64_t fee;
+} draft_context;
+
+typedef struct {
+    bytes proof;
+    funding required[BENDBSV_MAX_BUILD_SOURCES];
+    size_t required_count;
+    bendbsv_recipient recipients[BENDBSV_MAX_BUILD_RECIPIENTS];
+    size_t recipient_count;
+    uint32_t version;
+    bool defer, txid_only, randomize;
+} create_args;
+
+static bool skip_empty(reader *r) {
+    size_t n;
+    return action_count(r, 0, &n, true);
+}
+
+static bool wire_point(reader *r, uint8_t out[36]) {
+    bytes txid = take(r, 32);
+    uint64_t index = compact(r);
+    if (r->bad || index > UINT32_MAX) return false;
+    writer w = {.p = out, .cap = 36};
+    put_reversed(&w, txid);
+    le(&w, index, 4);
+    return true;
+}
+
+static bool parse_create(bytes input, create_args *args) {
+    reader r = {.rest = input};
+    if (!action_description(field(&r, 2000, false))) return false;
+    args->proof = field(&r, BENDBSV_MAX_RECEIPT_BYTES, true);
+    if (!action_count(&r, BENDBSV_MAX_BUILD_SOURCES, &args->required_count, true) ||
+        (args->required_count && !args->proof.n)) return false;
+    for (size_t i = 0; i < args->required_count; ++i) {
+        funding *source = &args->required[i];
+        if (!wire_point(&r, source->point)) return false;
+        source->script = field(&r, BENDBSV_MAX_DATA_BYTES, true);
+        source->kind = source->script.p ? SUPPLIED_INPUT : DEFERRED_INPUT;
+        uint64_t size = source->script.p ? source->script.n : compact(&r);
+        if (size > BENDBSV_MAX_DATA_BYTES || !action_description(field(&r, 2000, false))) return false;
+        source->size = (uint32_t)size;
+        uint64_t sequence = compact(&r);
+        if (sequence != UINT64_MAX && sequence > UINT32_MAX) return false;
+        source->sequence = sequence == UINT64_MAX ? UINT32_MAX : (uint32_t)sequence;
+    }
+
+    if (!action_count(&r, BENDBSV_MAX_BUILD_RECIPIENTS, &args->recipient_count, false) ||
+        !args->recipient_count) return false;
+    for (size_t i = 0; i < args->recipient_count; ++i) {
+        bytes script = field(&r, BENDBSV_MAX_DATA_BYTES, false);
+        uint64_t amount = compact(&r);
+        if (amount > MAX_MONEY || !action_description(field(&r, 2000, false)) ||
+            field(&r, 300, true).p || field(&r, 1000, true).p || !skip_empty(&r)) return false;
+        args->recipients[i] = (bendbsv_recipient){amount, script.p, script.n};
+    }
+    uint64_t locktime = compact(&r), version = compact(&r);
+    if ((locktime && locktime != UINT64_MAX) || (version > UINT32_MAX && version != UINT64_MAX) ||
+        !skip_empty(&r)) return false;
+    args->version = version == UINT64_MAX ? 1 : (uint32_t)version;
+    args->randomize = true;
+    uint64_t options = read_le(&r, 1);
+    if (options == 1) {
+        uint8_t process, delayed, only, no_send, randomize;
+        if (!action_flag(&r, &process) || !action_flag(&r, &delayed) || delayed == 0 ||
+            read_le(&r, 1) != 255 || !skip_empty(&r) ||
+            !action_flag(&r, &only) || !action_flag(&r, &no_send) || no_send == 1 ||
+            !skip_empty(&r) || !skip_empty(&r) || !action_flag(&r, &randomize)) return false;
+        args->defer = process == 0;
+        args->txid_only = only == 1;
+        args->randomize = randomize != 0;
+    } else if (options) return false;
+    for (size_t i = 0; i < args->required_count; ++i) if (args->required[i].kind == DEFERRED_INPUT) args->defer = true;
+    return done(&r);
+}
+
+static bytes lookup_funding(const wallet_snapshot *s, bytes txid, reader *remittance) {
+    reader r = {.rest = wallet_record(s, RECORD_FUNDING, txid)};
+    bytes beef = take(&r, (size_t)read_le(&r, 4));
+    if (remittance) *remittance = r;
+    return beef;
+}
+
+static bool p2pkh(wallet_actions *wallet, const uint8_t key[32], uint8_t pub[33], uint8_t script[25]) {
+    uint8_t hash[20];
+    size_t n;
+    return bendbsv_session_public_key_from_private(wallet->engine, key, pub) == BENDBSV_OK &&
+           bendbsv_session_hash(wallet->engine, BENDBSV_HASH_HASH160, pub, 33, hash, sizeof hash, &n) == BENDBSV_OK &&
+           n == 20 && bendbsv_session_p2pkh_lock_script(wallet->engine, hash, script) == BENDBSV_OK;
+}
+
+static bool spend_key(wallet_actions *wallet, const wallet_snapshot *s, bytes point, bytes script,
+                      const uint8_t identity[32], bytes identity_script, uint8_t key[32]) {
+    if (same(script, identity_script)) {
+        memcpy(key, identity, 32);
+        return true;
+    }
+    reader remit;
+    if (point.n != 36 || !lookup_funding(s, slice(point.p, 32), &remit).n || !remit.rest.n) return false;
+    reader index = {.rest = slice(point.p + 32, 4)};
+    uint32_t vout = (uint32_t)read_le(&index, 4);
+    size_t count = (size_t)read_le(&remit, 2);
+    for (size_t i = 0; i < count && !remit.bad; ++i) {
+        uint64_t output = read_le(&remit, 4);
+        uint64_t protocol = read_le(&remit, 1);
+        if (protocol == 0) {
+            bytes prefix = blob(&remit), suffix = blob(&remit), sender = blob(&remit);
+            if (vout != output) continue;
+            if (remit.bad || sender.n != 33) return false;
+            uint8_t invoice[1620];
+            writer w = {.p = invoice, .cap = sizeof invoice};
+            put(&w, slice("2-3241645161d8-", 15));
+            put(&w, prefix);
+            put(&w, slice(" ", 1));
+            put(&w, suffix);
+            uint8_t pub[33], actual[25];
+            return !w.bad && bendbsv_session_brc42_derive_private(wallet->engine, identity, sender.p,
+                sender.n, invoice, w.n, key) == BENDBSV_OK &&
+                p2pkh(wallet, key, pub, actual) && same(slice(actual, sizeof actual), script);
+        }
+        if (protocol != 1) return false;
+        blob(&remit);
+        optional_blob(&remit);
+        size_t n = (size_t)read_le(&remit, 2);
+        for (size_t j = 0; j < n && !remit.bad; ++j) blob(&remit);
+    }
+    return false;
+}
+
+static bool unwrap_beef(wallet_actions *wallet, bytes beef, uint8_t *bare, size_t *size) {
+    if (beef.n >= 4 && !memcmp(beef.p, "\1\1\1\1", 4)) {
+        uint8_t txid[32];
+        return bendbsv_session_atomic_beef_decode(wallet->engine, beef.p, beef.n, txid,
+                                                  bare, BENDBSV_MAX_RECEIPT_BYTES, size) == BENDBSV_OK;
+    }
+    if (!beef.n || beef.n > BENDBSV_MAX_RECEIPT_BYTES) return false;
+    memcpy(bare, beef.p, beef.n);
+    *size = beef.n;
+    return true;
+}
+
+static bool merge(wallet_actions *wallet, draft_context *ctx, bytes beef) {
+    if (!ctx->beef_len) return unwrap_beef(wallet, beef, ctx->beef, &ctx->beef_len);
+    uint8_t bare[BENDBSV_MAX_RECEIPT_BYTES], merged[BENDBSV_MAX_RECEIPT_BYTES];
+    size_t size, merged_len;
+    if (!unwrap_beef(wallet, beef, bare, &size) ||
+        bendbsv_session_beef_merge(wallet->engine, ctx->beef, ctx->beef_len, bare, size,
+                                  merged, sizeof merged, &merged_len) != BENDBSV_OK) return false;
+    memcpy(ctx->beef, merged, merged_len);
+    ctx->beef_len = merged_len;
+    return true;
+}
+
+static bool atomic(wallet_actions *wallet, const draft_context *ctx, bytes raw, uint8_t txid[32],
+                   uint8_t *out, size_t *out_len) {
+    uint8_t root[BENDBSV_MAX_RAW_BYTES + 7], merged[BENDBSV_MAX_RECEIPT_BYTES];
+    writer w = {.p = root, .cap = sizeof root};
+    const uint8_t envelope[] = {2, 0, 0xbe, 0xef, 0, 1, 0};
+    put(&w, slice(envelope, sizeof envelope));
+    put(&w, raw);
+    size_t merged_len, hash_len;
+    return !w.bad && bendbsv_session_hash(wallet->engine, BENDBSV_HASH_HASH256, raw.p, raw.n,
+                  txid, 32, &hash_len) == BENDBSV_OK && hash_len == 32 &&
+        bendbsv_session_beef_merge(wallet->engine, ctx->beef, ctx->beef_len, w.p, w.n,
+                                  merged, sizeof merged, &merged_len) == BENDBSV_OK &&
+        bendbsv_session_atomic_beef_encode(wallet->engine, txid, merged, merged_len,
+                                         out, BENDBSV_MAX_RECEIPT_BYTES, out_len) == BENDBSV_OK;
+}
+
+static void set_source(bendbsv_funding_input *source, const funding *f, uint64_t amount, bytes script) {
+    reader point = {.rest = slice(f->point + 32, 4)};
+    *source = (bendbsv_funding_input){.vout = (uint32_t)read_le(&point, 4), .satoshis = amount,
+        .unlocking_size = f->size, .sequence = f->sequence, .locking_script = script.p, .locking_script_len = script.n};
+    memcpy(source->txid, f->point, 32);
+}
+
+static bool fresh_proof(wallet_actions *wallet, bytes beef, uint8_t mode) {
+    bendbsv_canonical_header headers[BENDBSV_MAX_HEADERS];
+    bendbsv_sparse_spv_options spv;
+    bendbsv_result result;
+    return action_headers(wallet, beef, mode, &spv, headers) &&
+        bendbsv_session_verify_spv_at_heights(wallet->engine, beef.p, beef.n, &spv, &result) == BENDBSV_OK;
+}
+
+static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_args *args, draft_context *ctx,
+                       wallet_review *review, writer *raw, bendbsv_build_tx_result *quote, const char **error) {
+    uint8_t identity[32], child[32], pub[33], change[25];
+    bool ready = wallet->secret(wallet->context, identity) && p2pkh(wallet, identity, pub, change);
+    if (!ready) { wallet_wipe(identity, sizeof identity); return 1; }
+    wallet_output rows[MAX_OUTPUTS] = {0};
+    size_t count;
+    if (!wallet_outputs(slice(s->state, s->state_len), rows, MAX_OUTPUTS, &count, NULL, (bytes){0})) {
+        wallet_wipe(identity, sizeof identity);
+        return 1;
+    }
+    for (size_t i = 0; i < args->required_count; ++i) {
+        for (size_t j = 0; j < count; ++j) {
+            if (same(slice(args->required[i].point, 36), rows[j].point)) {
+                *error = "Caller inputs must be external to the desktop wallet.";
+                wallet_wipe(identity, sizeof identity);
+                return 6;
+            }
+        }
+    }
+    uint8_t resolved[BENDBSV_MAX_REPLY_BYTES];
+    bendbsv_funding_input sources[BENDBSV_MAX_BUILD_SOURCES];
+    funding offered[BENDBSV_MAX_BUILD_SOURCES];
+    bytes proofs[BENDBSV_MAX_BUILD_SOURCES] = {0};
+    memcpy(offered, args->required, args->required_count * sizeof(funding));
+    size_t offered_count = args->required_count;
+    if (offered_count) {
+        uint8_t points[BENDBSV_MAX_BUILD_SOURCES * 36];
+        size_t len;
+        for (size_t i = 0; i < offered_count; ++i) memcpy(points + 36 * i, offered[i].point, 36);
+        if (!merge(wallet, ctx, args->proof) ||
+            !fresh_proof(wallet, slice(ctx->beef, ctx->beef_len), BENDBSV_BEEF) ||
+            bendbsv_session_beef_source_outputs(wallet->engine, ctx->beef, ctx->beef_len,
+                points, offered_count, resolved, sizeof resolved, &len) != BENDBSV_OK) {
+            wallet_wipe(identity, sizeof identity);
+            *error = "Caller inputs need valid canonical funding proofs.";
+            return 4;
+        }
+        reader r = {.rest = slice(resolved, len)};
+        for (size_t i = 0; i < offered_count; ++i) {
+            uint64_t amount = read_le(&r, 8);
+            bytes script = take(&r, (size_t)read_le(&r, 4));
+            set_source(&sources[i], &offered[i], amount, script);
+        }
+        if (!done(&r)) { wallet_wipe(identity, sizeof identity); return 1; }
+    }
+    for (size_t i = 0; i < count && offered_count < BENDBSV_MAX_BUILD_SOURCES; ++i) {
+        const wallet_output *row = &rows[i];
+        if (!row->available || !spend_key(wallet, s, row->point, row->script, identity, slice(change, 25), child)) continue;
+        wallet_wipe(child, sizeof child);
+        bytes proof = lookup_funding(s, slice(row->point.p, 32), NULL);
+        if (!proof.n || !fresh_proof(wallet, proof, BENDBSV_ATOMIC_BEEF)) continue;
+        proofs[offered_count] = proof;
+        funding *candidate = &offered[offered_count];
+        *candidate = (funding){.size = 107, .sequence = UINT32_MAX, .kind = DESKTOP_INPUT};
+        memcpy(candidate->point, row->point.p, 36);
+        set_source(&sources[offered_count++], candidate, row->satoshis, row->script);
+    }
+    wallet_wipe(child, sizeof child);
+    wallet_wipe(identity, sizeof identity);
+    if (!offered_count) {
+        *error = "Insufficient verified funds.";
+        return 7;
+    }
+    uint8_t entropy[32];
+    size_t hash_len;
+    if (bendbsv_session_hash(wallet->engine, BENDBSV_HASH_SHA256, review->nonce, REF_BYTES,
+            entropy, sizeof entropy, &hash_len) != BENDBSV_OK || hash_len != sizeof entropy) return 1;
+    if (args->randomize) {
+        for (size_t i = args->recipient_count; i > 1; --i) {
+            size_t j = (size_t)entropy[(i - 2) % sizeof entropy] % i;
+            bendbsv_recipient swap = args->recipients[i - 1];
+            args->recipients[i - 1] = args->recipients[j];
+            args->recipients[j] = swap;
+        }
+    }
+    bendbsv_build_tx_request req = {
+        .version = args->version, .sat_per_kb = 100, .dust_floor = 1, .max_attempts = 8,
+        .has_change = 1, .change_script = change, .change_script_len = sizeof change,
+        .secret = entropy, .secret_len = sizeof entropy, .sources = sources, .source_count = offered_count,
+        .recipients = args->recipients, .recipient_count = args->recipient_count,
+    };
+    bendbsv_status status = args->required_count
+        ? bendbsv_session_build_tx_with_required(wallet->engine, &req, args->required_count, quote, raw->p, raw->cap, &raw->n)
+        : bendbsv_session_build_tx(wallet->engine, &req, quote, raw->p, raw->cap, &raw->n);
+    if (status != BENDBSV_OK) return action_error(status, error);
+    uint8_t points[BENDBSV_MAX_BUILD_SOURCES * 36];
+    size_t len;
+    if (bendbsv_session_tx_input_outpoints(wallet->engine, raw->p, raw->n, points, sizeof points, &len) != BENDBSV_OK ||
+        !len || len % 36) return 1;
+    ctx->count = len / 36;
+    ctx->fee = quote->fee;
+    for (size_t i = 0; i < ctx->count; ++i) {
+        size_t j = 0;
+        while (j < offered_count && memcmp(points + 36 * i, offered[j].point, 36)) ++j;
+        if (j == offered_count) return 1;
+        if (proofs[j].n && !merge(wallet, ctx, proofs[j])) {
+            *error = "The selected funding proofs could not be combined.";
+            return 4;
+        }
+        ctx->inputs[i] = offered[j];
+    }
+    return 0;
+}
+
+static void put_spend(writer *w, size_t index, bytes script) {
+    le(w, index, 4);
+    put_blob(w, script);
+    le(w, 0, 1); /* Keep the approved sequence. */
+}
+
+static int complete_spend(wallet_actions *wallet, wallet_snapshot *s, const draft_context *ctx, bytes ref,
+                           bytes draft, const bytes scripts[BENDBSV_MAX_BUILD_SOURCES],
+                           bool from_create, bool txid_only, writer *reply, const char **error) {
+    if (!fresh_proof(wallet, slice(ctx->beef, ctx->beef_len), BENDBSV_BEEF)) {
+        *error = "Funding proofs are no longer valid on the canonical chain.";
+        return 4;
+    }
+    uint8_t points[BENDBSV_MAX_BUILD_SOURCES * 36], sources[BENDBSV_MAX_REPLY_BYTES];
+    size_t point_len, src_len;
+    if (bendbsv_session_tx_input_outpoints(wallet->engine, draft.p, draft.n, points, sizeof points, &point_len) != BENDBSV_OK ||
+        point_len != ctx->count * 36 || bendbsv_session_beef_source_outputs(wallet->engine, ctx->beef,
+        ctx->beef_len, points, ctx->count, sources, sizeof sources, &src_len) != BENDBSV_OK) return 1;
+    uint8_t sign[BENDBSV_MAX_REPLY_BYTES];
+    writer w = {.p = sign, .cap = sizeof sign};
+    size_t count = 0;
+    for (size_t i = 0; i < ctx->count; ++i) if (ctx->inputs[i].kind != SUPPLIED_INPUT) ++count;
+    le(&w, 0, 1);
+    le(&w, count, 2);
+    uint8_t identity[32], pub[33], identity_script[25], key[32];
+    const bool got_key = wallet->secret(wallet->context, identity) &&
+        p2pkh(wallet, identity, pub, identity_script);
+    bool ok = true;
+    reader rows = {.rest = slice(sources, src_len)};
+    for (size_t i = 0; i < ctx->count && ok && !rows.bad; ++i) {
+        uint64_t amount = read_le(&rows, 8);
+        bytes script = take(&rows, (size_t)read_le(&rows, 4));
+        if (ctx->inputs[i].kind == SUPPLIED_INPUT) continue;
+        if (ctx->inputs[i].kind == DEFERRED_INPUT) {
+            put_spend(&w, i, scripts[i]);
+            continue;
+        }
+        uint8_t digest[32], signature[72], unlocking[108], lock[25];
+        size_t sig_len, unlock_len;
+        ok = !rows.bad && got_key && spend_key(wallet, s, slice(points + i * 36, 36), script, identity,
+            slice(identity_script, sizeof identity_script), key) && p2pkh(wallet, key, pub, lock) &&
+            bendbsv_session_sighash_digest(wallet->engine, draft.p, draft.n, (uint32_t)i, amount,
+                script.p, script.n, 0x41, digest) == BENDBSV_OK &&
+            bendbsv_session_ecdsa_sign(wallet->engine, digest, key, 1, signature, sizeof signature, &sig_len) == BENDBSV_OK &&
+            bendbsv_session_p2pkh_unlock_script(wallet->engine, signature, sig_len, 0x41, pub, sizeof pub,
+                unlocking, sizeof unlocking, &unlock_len) == BENDBSV_OK;
+        wallet_wipe(key, sizeof key);
+        if (ok) put_spend(&w, i, slice(unlocking, unlock_len));
+    }
+    wallet_wipe(identity, sizeof identity);
+    if (!ok || !done(&rows)) { *error = "Desktop signing key is unavailable for an approved input."; return 1; }
+    le(&w, 0, 2); /* sendWith */
+    if (w.bad) return 1;
+    bendbsv_spv_options policy = {.mode = BENDBSV_BEEF, .script_flags = 25, .script_work = BENDBSV_MAX_SCRIPT_WORK};
+    uint8_t result[BENDBSV_MAX_REPLY_BYTES];
+    size_t len;
+    bendbsv_status status = bendbsv_session_wallet_sign_action(wallet->engine, s->state, s->state_len, ref.p, ref.n,
+                sign, w.n, &policy, result, sizeof result, &len);
+    if (status != BENDBSV_OK) return action_error(status, error);
+    if (!fresh_proof(wallet, slice(ctx->beef, ctx->beef_len), BENDBSV_BEEF)) {
+        *error = "Funding proofs changed during desktop signing.";
+        return 4;
+    }
+    reader returned = {.rest = slice(result, len)};
+    bytes txid = take(&returned, 32);
+    uint64_t fee = read_le(&returned, 8);
+    bytes signed_tx = blob(&returned), state = blob(&returned);
+    uint8_t envelope[BENDBSV_MAX_RECEIPT_BYTES], actual[32];
+    size_t envelope_len;
+    if (returned.bad || fee != ctx->fee ||
+        !atomic(wallet, ctx, signed_tx, actual, envelope, &envelope_len) || !same(txid, slice(actual, 32))) return 1;
+    uint8_t funding_record[BENDBSV_MAX_RECEIPT_BYTES + 4];
+    writer fund = {.p = funding_record, .cap = sizeof funding_record};
+    le(&fund, envelope_len, 4);
+    put(&fund, slice(envelope, envelope_len));
+    if (fund.bad || !wallet_snapshot_state(s, state) ||
+        !wallet_snapshot_record(s, RECORD_FUNDING, txid, slice(funding_record, fund.n)) ||
+        !wallet_snapshot_record(s, RECORD_OUTBOX, txid, signed_tx)) return 1;
+    if (!from_create && !wallet_snapshot_remove(s, RECORD_PENDING, ref)) return 1;
+    le(reply, 1, 1);
+    put_reversed(reply, txid);
+    le(reply, !txid_only, 1);
+    if (!txid_only) put_field(reply, slice(envelope, envelope_len));
+    varint(reply, UINT64_MAX);
+    if (from_create) {
+        varint(reply, UINT64_MAX);
+        le(reply, 0, 1);
+    }
+    return 0;
+}
+
+static int create_action(wallet_actions *wallet, wallet_snapshot *s, const wallet_request *request,
+                         bool approved, writer *reply, wallet_review *review, const char **error) {
+    create_args args = {0};
+    if (!parse_create(slice(request->body, request->body_len), &args)) {
+        *error = "Unsupported or malformed createAction inputs, outputs, or options.";
+        return 6;
+    }
+    draft_context ctx = {0};
+    uint8_t draft[BENDBSV_MAX_RAW_BYTES];
+    writer raw = {.p = draft, .cap = sizeof draft};
+    bendbsv_build_tx_result quote;
+    int status = build_draft(wallet, s, &args, &ctx, review, &raw, &quote, error);
+    if (status) return status;
+    bytes ref = slice(review->nonce, REF_BYTES);
+    uint8_t payload[BENDBSV_MAX_REPLY_BYTES];
+    writer cp = {.p = payload, .cap = sizeof payload};
+    le(&cp, 0, 1); le(&cp, 0, 2); le(&cp, 0, 2);
+    le(&cp, quote.change != 0, 2);
+    if (quote.change) {
+        le(&cp, args.recipient_count, 4);
+        put_optional_blob(&cp, slice("change", 6));
+        le(&cp, 0, 2);
+        put_optional_blob(&cp, (bytes){0});
+    }
+    le(&cp, 0, 2); /* sendWith */
+    size_t initial = 0;
+    for (size_t i = 0; i < ctx.count; ++i) if (ctx.inputs[i].kind == SUPPLIED_INPUT) ++initial;
+    if (initial) {
+        le(&cp, initial, 2);
+        for (size_t i = 0; i < ctx.count; ++i) {
+            if (ctx.inputs[i].kind == SUPPLIED_INPUT) put_spend(&cp, i, ctx.inputs[i].script);
+        }
+    }
+    if (cp.bad) return 1;
+    bendbsv_canonical_header headers[BENDBSV_MAX_HEADERS];
+    bendbsv_sparse_spv_options spv;
+    if (!action_headers(wallet, slice(ctx.beef, ctx.beef_len), BENDBSV_BEEF, &spv, headers)) {
+        *error = "The transaction needs canonical funding proofs.";
+        return 4;
+    }
+    uint8_t state[BENDBSV_MAX_REPLY_BYTES];
+    size_t len;
+    bendbsv_status result = bendbsv_session_wallet_create_action_at_heights(wallet->engine, s->state, s->state_len,
+        ref.p, ref.n, raw.p, raw.n, cp.p, cp.n, ctx.beef, ctx.beef_len, &spv, state, sizeof state, &len);
+    if (result != BENDBSV_OK) return action_error(result, error);
+    reader returned = {.rest = slice(state, len)};
+    bytes next = blob(&returned);
+    wallet_output rows[MAX_OUTPUTS] = {0};
+    wallet_draft created = {0};
+    size_t rows_count;
+    if (returned.bad || !wallet_outputs(next, rows, MAX_OUTPUTS, &rows_count, &created, ref) || !created.draft.n) return 1;
+    int approval = action_review(review, created.draft, quote.fee, args.defer ? REVIEW_DRAFT : REVIEW_SIGNING, approved, error);
+    if (approval) return approval;
+    if (!wallet_snapshot_state(s, next)) return 1;
+    if (!args.defer) {
+        const bytes scripts[BENDBSV_MAX_BUILD_SOURCES] = {0};
+        return complete_spend(wallet, s, &ctx, ref, created.draft, scripts, true, args.txid_only, reply, error);
+    }
+    uint8_t info[BENDBSV_MAX_RECEIPT_BYTES + WALLET_ORIGIN_MAX + BENDBSV_MAX_BUILD_SOURCES * 9 + 16];
+    writer meta = {.p = info, .cap = sizeof info};
+    put_blob(&meta, slice(request->origin, strlen(request->origin)));
+    le(&meta, ctx.fee, 8);
+    le(&meta, ctx.beef_len, 4);
+    put(&meta, slice(ctx.beef, ctx.beef_len));
+    le(&meta, ctx.count, 2);
+    for (size_t i = 0; i < ctx.count; ++i) {
+        le(&meta, ctx.inputs[i].kind, 1);
+        le(&meta, ctx.inputs[i].size, 4);
+        le(&meta, ctx.inputs[i].sequence, 4);
+    }
+    uint8_t envelope[BENDBSV_MAX_RECEIPT_BYTES], txid[32];
+    size_t envelope_len;
+    if (meta.bad || !atomic(wallet, &ctx, created.draft, txid, envelope, &envelope_len) ||
+        !wallet_snapshot_record(s, RECORD_PENDING, ref, slice(meta.p, meta.n))) return 1;
+    le(reply, 0, 2);
+    varint(reply, UINT64_MAX); varint(reply, UINT64_MAX);
+    le(reply, 1, 1);
+    put_field(reply, slice(envelope, envelope_len));
+    put_field(reply, ref);
+    return 0;
+}
+
+static bool load_pending(const wallet_snapshot *s, const wallet_request *request, bytes ref, draft_context *ctx) {
+    reader r = {.rest = wallet_record(s, RECORD_PENDING, ref)};
+    if (!equals(blob(&r), request->origin)) return false;
+    ctx->fee = read_le(&r, 8);
+    bytes beef = take(&r, (size_t)read_le(&r, 4));
+    if (!beef.n || beef.n > sizeof ctx->beef) return false;
+    ctx->beef_len = beef.n;
+    memcpy(ctx->beef, beef.p, beef.n);
+    ctx->count = (size_t)read_le(&r, 2);
+    if (!ctx->count || ctx->count > BENDBSV_MAX_BUILD_SOURCES) return false;
+    for (size_t i = 0; i < ctx->count; ++i) {
+        ctx->inputs[i].kind = (uint8_t)read_le(&r, 1);
+        if (ctx->inputs[i].kind > SUPPLIED_INPUT) return false;
+        ctx->inputs[i].size = (uint32_t)read_le(&r, 4);
+        ctx->inputs[i].sequence = (uint32_t)read_le(&r, 4);
+    }
+    return done(&r);
+}
+
+static int sign_action(wallet_actions *wallet, wallet_snapshot *s, const wallet_request *request, bool approved,
+                       writer *reply, wallet_review *review, const char **error) {
+    reader r = {.rest = slice(request->body, request->body_len)};
+    bytes scripts[BENDBSV_MAX_BUILD_SOURCES] = {0};
+    uint64_t sequences[BENDBSV_MAX_BUILD_SOURCES] = {0};
+    size_t n;
+    *error = "Invalid signAction arguments or caller input scripts.";
+    if (!action_count(&r, BENDBSV_MAX_BUILD_SOURCES, &n, false)) return 6;
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t index = compact(&r);
+        if (index >= BENDBSV_MAX_BUILD_SOURCES || scripts[index].p) return 6;
+        scripts[index] = field(&r, BENDBSV_MAX_DATA_BYTES, false);
+        sequences[index] = compact(&r);
+    }
+    bytes ref = field(&r, REF_BYTES, false);
+    uint64_t options = read_le(&r, 1);
+    uint8_t only = 255;
+    if (options == 1) {
+        uint8_t delayed, no_send;
+        if (!action_flag(&r, &delayed) || delayed == 0 || !action_flag(&r, &only) ||
+            !action_flag(&r, &no_send) || no_send == 1 || !skip_empty(&r)) return 6;
+    } else if (options) return 6;
+    if (ref.n != REF_BYTES || !done(&r)) return 6;
+    draft_context ctx = {0};
+    if (!load_pending(s, request, ref, &ctx)) {
+        *error = "Prepared payment is unavailable to this origin.";
+        return 1;
+    }
+    for (size_t i = 0; i < ctx.count; ++i) {
+        if (ctx.inputs[i].kind != DEFERRED_INPUT) {
+            if (scripts[i].p) return 6;
+        } else if (!scripts[i].p || scripts[i].n > ctx.inputs[i].size ||
+                   (sequences[i] != UINT64_MAX && sequences[i] != ctx.inputs[i].sequence)) return 6;
+    }
+    for (size_t i = ctx.count; i < BENDBSV_MAX_BUILD_SOURCES; ++i) if (scripts[i].p) return 6;
+    wallet_output rows[MAX_OUTPUTS] = {0};
+    wallet_draft prepared = {0};
+    size_t count;
+    if (!wallet_outputs(slice(s->state, s->state_len), rows, MAX_OUTPUTS, &count, &prepared, ref) || !prepared.draft.n) return 1;
+    int approval = action_review(review, prepared.draft, ctx.fee, REVIEW_SIGNING, approved, error);
+    if (approval) return approval;
+    return complete_spend(wallet, s, &ctx, ref, prepared.draft, scripts, false, only == 1, reply, error);
+}
+
+static int abort_action(wallet_actions *wallet, wallet_snapshot *s, const wallet_request *request, const char **error) {
+    bytes ref = slice(request->body, request->body_len);
+    reader r = {.rest = wallet_record(s, RECORD_PENDING, ref)};
+    if (ref.n != REF_BYTES || !equals(blob(&r), request->origin)) {
+        *error = "Prepared payment is unavailable to this origin.";
+        return 8;
+    }
+    uint8_t state[BENDBSV_MAX_REPLY_BYTES];
+    size_t len;
+    bendbsv_status status = bendbsv_session_wallet_abort_action(wallet->engine, s->state, s->state_len, ref.p, ref.n,
+                                                              state, sizeof state, &len);
+    if (status != BENDBSV_OK) return action_error(status, error);
+    if (!wallet_snapshot_state(s, slice(state, len)) || !wallet_snapshot_remove(s, RECORD_PENDING, ref)) return 1;
+    return 0;
+}
+
+int native_spend(wallet_actions *wallet, wallet_snapshot *s, const wallet_request *request,
+                 bool approved, writer *reply, wallet_review *review, const char **error) {
+    if (!strcmp(request->method, "createAction")) return create_action(wallet, s, request, approved, reply, review, error);
+    if (!strcmp(request->method, "signAction")) return sign_action(wallet, s, request, approved, reply, review, error);
+    return abort_action(wallet, s, request, error);
+}

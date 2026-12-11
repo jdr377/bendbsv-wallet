@@ -1,0 +1,353 @@
+#include "wallet_action_impl.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+
+bool action_count(reader *r, size_t max, size_t *count, bool optional) {
+    uint64_t n = compact(r);
+    if (optional && n == UINT64_MAX) n = 0;
+    *count = n <= max ? (size_t)n : 0;
+    return !r->bad && n <= max;
+}
+
+bool action_flag(reader *r, uint8_t *flag) {
+    *flag = (uint8_t)read_le(r, 1);
+    return !r->bad && (*flag == 255 || *flag <= 1);
+}
+
+bool action_description(bytes a) { return a.n >= 5 && a.n <= 2000; }
+bool action_basket(bytes a) {
+    return a.n && a.n <= 300 && !equals(a, "internal-vault") && !equals(a, "default") && !equals(a, "change");
+}
+
+bool action_headers(wallet_actions *wallet, bytes beef, uint8_t mode,
+                    bendbsv_sparse_spv_options *options, bendbsv_canonical_header *headers) {
+    uint64_t heights[BENDBSV_MAX_HEADERS];
+    size_t count = 0;
+    if (bendbsv_session_beef_required_heights(wallet->engine, beef.p, beef.n,
+                                              heights, BENDBSV_MAX_HEADERS, &count) != BENDBSV_OK || !count) return false;
+    for (size_t i = 0; i < count; ++i) {
+        bendbsv_canonical_header *entry = &headers[i];
+        entry->height = heights[i];
+        size_t len = 0;
+        if (!wallet->header(wallet->context, entry->height, entry->header) ||
+            bendbsv_session_hash(wallet->engine, BENDBSV_HASH_HASH256, entry->header, 80,
+                                 entry->id, sizeof entry->id, &len) != BENDBSV_OK || len != 32) return false;
+    }
+    // Detect a canonical switch while obtaining the sparse header set.
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t current[80];
+        if (!wallet->header(wallet->context, headers[i].height, current) ||
+            memcmp(current, headers[i].header, sizeof current)) return false;
+    }
+    *options = (bendbsv_sparse_spv_options){
+        .mode = mode, .script_flags = 25, .script_work = BENDBSV_MAX_SCRIPT_WORK,
+        .headers = headers, .header_count = count,
+    };
+    return true;
+}
+
+int action_review(wallet_review *review, bytes payload, uint64_t fee, uint8_t kind,
+                  bool approved, const char **error) {
+    if (!approved) {
+        if (!payload.n || payload.n > sizeof review->raw) return 1;
+        memcpy(review->raw, payload.p, payload.n);
+        review->raw_len = payload.n;
+        review->fee = fee;
+        review->kind = kind;
+        return WALLET_NEEDS_REVIEW;
+    }
+    if (review->kind != kind || review->fee != fee || !same(slice(review->raw, review->raw_len), payload)) {
+        *error = "The transaction changed while waiting for desktop approval.";
+        return 1;
+    }
+    return 0;
+}
+
+int action_error(bendbsv_status status, const char **error) {
+    switch (status) {
+    case BENDBSV_OK:
+        return 0;
+    case BENDBSV_BAD_ARGUMENT:
+    case BENDBSV_INVALID_FORMAT:
+    case BENDBSV_BRC29_MISMATCH:
+        *error = "Bend rejected the wallet arguments.";
+        return 6;
+    case BENDBSV_INSUFFICIENT_FUNDS:
+        *error = "Insufficient verified funds.";
+        return 7;
+    case BENDBSV_INVALID_RECEIPT:
+    case BENDBSV_SCRIPT_INVALID:
+    case BENDBSV_UNTRUSTED_ANCHOR:
+        *error = "Bend rejected transaction verification.";
+        return 4;
+    default:
+        *error = "The native wallet could not complete the action.";
+        return 1;
+    }
+}
+
+static bool copy_tags(reader *r, writer *w, bool optional, bool insertion) {
+    size_t count;
+    if (!action_count(r, MAX_TAGS, &count, optional)) return false;
+    le(w, count, 2);
+    for (size_t i = 0; i < count; ++i) {
+        bytes tag = field(r, 300, false);
+        if (!tag.n || (insertion && tag.n >= 9 && !memcmp(tag.p, "p nosend ", 9))) return false;
+        put_blob(w, tag);
+    }
+    return !r->bad && !w->bad;
+}
+
+static size_t base64(bytes input, uint8_t *out) {
+    static const uint8_t alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t used = 0;
+    for (size_t i = 0; i < input.n; i += 3) {
+        size_t left = input.n - i;
+        uint32_t n = (uint32_t)input.p[i] << 16;
+        if (left >= 2) n |= (uint32_t)input.p[i + 1] << 8;
+        if (left >= 3) n |= input.p[i + 2];
+        out[used++] = alphabet[n >> 18];
+        out[used++] = alphabet[(n >> 12) & 63];
+        out[used++] = left >= 2 ? alphabet[(n >> 6) & 63] : '=';
+        out[used++] = left >= 3 ? alphabet[n & 63] : '=';
+    }
+    return used;
+}
+
+static bool import_spec(reader *r, writer *w, uint32_t *vout) {
+    uint64_t index = compact(r);
+    if (index > UINT32_MAX) return false;
+    *vout = (uint32_t)index;
+    le(w, index, 4);
+    uint64_t protocol = read_le(r, 1);
+    if (protocol == 1) {
+        bytes sender = take(r, 33);
+        bytes prefix = field(r, 600, false);
+        bytes suffix = field(r, 600, false);
+        if (r->bad || !prefix.n || !suffix.n) return false;
+        uint8_t encoded[800];
+        le(w, 0, 1);
+        put_blob(w, slice(encoded, base64(prefix, encoded)));
+        put_blob(w, slice(encoded, base64(suffix, encoded)));
+        put_blob(w, sender);
+        return !w->bad;
+    }
+    if (protocol != 2) return false;
+    bytes basket = field(r, 300, false);
+    bytes instructions = field(r, 1000, true);
+    if (!action_basket(basket)) return false;
+    le(w, 1, 1);
+    put_blob(w, basket);
+    put_optional_blob(w, instructions);
+    return copy_tags(r, w, false, true);
+}
+
+static int import_action(wallet_actions *wallet, wallet_snapshot *s, const wallet_request *request,
+                         bool approved, wallet_review *review, const char **error) {
+    reader r = {.rest = slice(request->body, request->body_len)};
+    bytes beef = field(&r, BENDBSV_MAX_RECEIPT_BYTES, false);
+    size_t count, labels;
+    uint8_t seek;
+    uint8_t specs[BENDBSV_MAX_REPLY_BYTES];
+    writer w = {.p = specs, .cap = sizeof specs};
+    *error = "Invalid or unsupported transaction import arguments.";
+    if (!beef.n || !action_count(&r, BENDBSV_MAX_BUILD_RECIPIENTS, &count, false) || !count) return 6;
+    le(&w, count, 2);
+    uint32_t indices[BENDBSV_MAX_BUILD_RECIPIENTS];
+    for (size_t i = 0; i < count; ++i) if (!import_spec(&r, &w, &indices[i])) return 6;
+    if (!action_count(&r, 0, &labels, true) || !action_description(field(&r, 2000, false)) ||
+        !action_flag(&r, &seek) || !done(&r)) return 6;
+    if (seek == 0) { *error = "Desktop approval is required to import."; return 1; }
+    bendbsv_canonical_header headers[BENDBSV_MAX_HEADERS];
+    bendbsv_sparse_spv_options spv;
+    if (!action_headers(wallet, beef, BENDBSV_ATOMIC_BEEF, &spv, headers)) {
+        *error = "The import needs proofs from the local canonical archive.";
+        return 4;
+    }
+    uint8_t secret[32], result[BENDBSV_MAX_REPLY_BYTES];
+    size_t len;
+    if (!wallet->secret(wallet->context, secret)) {
+        wallet_wipe(secret, sizeof secret);
+        *error = "Desktop custody is unavailable.";
+        return 1;
+    }
+    bendbsv_status code = bendbsv_session_wallet_internalize_action_at_heights(wallet->engine,
+        s->state, s->state_len, beef.p, beef.n, secret, w.p, w.n, &spv, result, sizeof result, &len);
+    wallet_wipe(secret, sizeof secret);
+    if (code != BENDBSV_OK) return action_error(code, error);
+    reader returned = {.rest = slice(result, len)};
+    bytes txid = take(&returned, 32);
+    bytes state = blob(&returned);
+    if (returned.bad) return 1;
+    wallet_output rows[MAX_OUTPUTS];
+    size_t rows_count;
+    if (!wallet_outputs(state, rows, MAX_OUTPUTS, &rows_count, NULL, (bytes){0})) return 1;
+    uint8_t display[BENDBSV_MAX_REPLY_BYTES];
+    writer preview = {.p = display, .cap = sizeof display};
+    put_reversed(&preview, txid);
+    le(&preview, count, 2);
+    for (size_t i = 0; i < count; ++i) {
+        size_t j = 0;
+        while (j < rows_count) {
+            bytes point = rows[j].point;
+            reader index = {.rest = slice(point.p + 32, 4)};
+            if (!memcmp(point.p, txid.p, 32) && read_le(&index, 4) == indices[i]) break;
+            ++j;
+        }
+        if (j == rows_count) return 1;
+        le(&preview, indices[i], 4);
+        le(&preview, rows[j].satoshis, 8);
+        put_blob(&preview, rows[j].script);
+        put_blob(&preview, rows[j].basket);
+    }
+    if (preview.bad) return 1;
+    int decision = action_review(review, slice(preview.p, preview.n), 0, REVIEW_IMPORT, approved, error);
+    if (decision) return decision;
+
+    uint8_t funding[BENDBSV_MAX_RECEIPT_BYTES + BENDBSV_MAX_REPLY_BYTES + 4];
+    writer record = {.p = funding, .cap = sizeof funding};
+    le(&record, beef.n, 4);
+    put(&record, beef);
+    // A later import of another output of the same transaction keeps its previous remittances.
+    reader retained = {.rest = wallet_record(s, RECORD_FUNDING, txid)};
+    bool replacing = retained.rest.p != NULL;
+    if (replacing) take(&retained, (size_t)read_le(&retained, 4));
+    size_t previous = retained.rest.n ? (size_t)read_le(&retained, 2) : 0;
+    if (retained.bad || previous + count > UINT16_MAX) return 1;
+    le(&record, previous + count, 2);
+    put(&record, retained.rest);
+    put(&record, slice(specs + 2, w.n - 2));
+    if (record.bad || !wallet_snapshot_state(s, state) ||
+        (replacing && !wallet_snapshot_remove(s, RECORD_FUNDING, txid)) ||
+        !wallet_snapshot_record(s, RECORD_FUNDING, txid, slice(record.p, record.n))) {
+        *error = "Could not retain the imported wallet state.";
+        return 1;
+    }
+    return 0;
+}
+
+static int list_outputs(wallet_actions *wallet, const wallet_snapshot *s, const wallet_request *request,
+                        writer *reply, const char **error) {
+    reader r = {.rest = slice(request->body, request->body_len)};
+    bytes basket = field(&r, 300, false);
+    if (!basket.n) return 6;
+    if (equals(basket, "internal-vault")) { *error = "The basket is reserved by the desktop wallet."; return 1; }
+    uint8_t filter[2 + MAX_TAGS * (2 + 300)];
+    writer tags = {.p = filter, .cap = sizeof filter};
+    if (!copy_tags(&r, &tags, false, false)) return 6;
+    uint64_t mode = read_le(&r, 1), include = read_le(&r, 1);
+    uint8_t instructions, include_tags, labels, seek;
+    if ((mode != 1 && mode != 2 && mode != 255) || (include != 1 && include != 255) ||
+        !action_flag(&r, &instructions) || !action_flag(&r, &include_tags) ||
+        !action_flag(&r, &labels) || labels == 1) return 2;
+    uint64_t limit = compact(&r), offset = compact(&r);
+    if (limit == UINT64_MAX) limit = 10;
+    if (offset == UINT64_MAX) offset = 0;
+    if (!limit || limit > 10000 || offset > UINT32_MAX || !action_flag(&r, &seek)) return 6;
+    bool spendable = r.rest.n == 1;
+    if ((spendable && read_le(&r, 1) != 1) || !done(&r)) return 6;
+
+    wallet_output rows[MAX_OUTPUTS] = {0};
+    size_t count;
+    if (!wallet_outputs(slice(s->state, s->state_len), rows, MAX_OUTPUTS, &count, NULL, (bytes){0})) return 1;
+    uint8_t query[BENDBSV_MAX_REPLY_BYTES], result[BENDBSV_MAX_REPLY_BYTES];
+    writer w = {.p = query, .cap = sizeof query};
+    le(&w, 0, 1);
+    le(&w, mode == 1, 1);
+    le(&w, limit, 4);
+    le(&w, offset, 4);
+    put_optional_blob(&w, basket);
+    put(&w, slice(tags.p, tags.n));
+    le(&w, count, 2);
+    for (size_t i = 0; i < count; ++i) {
+        const wallet_output *row = &rows[i];
+        put(&w, row->point);
+        put_blob(&w, row->basket);
+        put(&w, row->tags);
+        le(&w, row->satoshis, 8);
+        le(&w, row->available, 1);
+        le(&w, i + 1, 8);
+    }
+    if (w.bad) return 1;
+    size_t len;
+    bendbsv_status status = bendbsv_session_wallet_list_outputs(wallet->engine, w.p, w.n,
+                                                               result, sizeof result, &len);
+    if (status != BENDBSV_OK) return action_error(status, error);
+    reader chosen = {.rest = slice(result, len)};
+    if (spendable) varint(reply, UINT64_MAX);
+    varint(reply, read_le(&chosen, 4));
+    take(&chosen, 8);
+    size_t take_count = (size_t)read_le(&chosen, 2);
+    varint(reply, UINT64_MAX); /* no transaction attachments */
+    for (size_t i = 0; i < take_count && !chosen.bad; ++i) {
+        bytes point = take(&chosen, 36);
+        if (chosen.bad) return 1;
+        blob(&chosen);
+        size_t tags_count = (size_t)read_le(&chosen, 2);
+        for (size_t j = 0; j < tags_count && !chosen.bad; ++j) blob(&chosen);
+        uint64_t satoshis = read_le(&chosen, 8);
+        uint64_t available = read_le(&chosen, 1);
+        take(&chosen, 8);
+        size_t idx = 0;
+        while (idx < count && !same(rows[idx].point, point)) ++idx;
+        if (idx == count) return 1;
+        const wallet_output *row = &rows[idx];
+        put_reversed(reply, slice(point.p, 32));
+        reader index = {.rest = slice(point.p + 32, 4)};
+        varint(reply, read_le(&index, 4));
+        varint(reply, satoshis);
+        if (include == 1) put_field(reply, row->script); else varint(reply, UINT64_MAX);
+        if (spendable) le(reply, available, 1);
+        if (instructions == 1 && row->instructions.p) put_field(reply, row->instructions);
+        else varint(reply, UINT64_MAX);
+        if (include_tags == 1) {
+            reader row_tags = {.rest = row->tags};
+            size_t n = (size_t)read_le(&row_tags, 2);
+            varint(reply, n);
+            for (size_t j = 0; j < n; ++j) put_field(reply, blob(&row_tags));
+            if (!done(&row_tags)) return 1;
+        } else varint(reply, UINT64_MAX);
+        varint(reply, UINT64_MAX);
+    }
+    return done(&chosen) && !reply->bad ? 0 : 1;
+}
+
+bool native_wallet_method(const char *method) {
+    return !strcmp(method, "listOutputs") || !strcmp(method, "internalizeAction") ||
+           !strcmp(method, "createAction") || !strcmp(method, "signAction") || !strcmp(method, "abortAction");
+}
+
+int native_wallet_call(wallet_actions *wallet, const wallet_request *request, bool approved,
+                       writer *reply, wallet_review *review, const char **error) {
+    wallet_snapshot s = {0};
+    *error = "The native wallet could not complete the request.";
+    if (!wallet_snapshot_load(wallet->directory, &s)) return 1;
+    s.dirty = false;
+    int result;
+    if (!strcmp(request->method, "listOutputs")) result = list_outputs(wallet, &s, request, reply, error);
+    else if (!strcmp(request->method, "internalizeAction")) result = import_action(wallet, &s, request, approved, review, error);
+    else result = native_spend(wallet, &s, request, approved, reply, review, error);
+    if (!result && (reply->bad || !wallet_snapshot_commit(wallet->directory, &s))) result = 1;
+    wallet_snapshot_free(&s);
+    return result;
+}
+
+int native_wallet_queue(int dir) {
+    wallet_snapshot s = {0};
+    if (!wallet_snapshot_load(dir, &s)) return 1;
+    reader r = {.rest = slice(s.records, s.records_len)};
+    while (r.rest.n && !r.bad) {
+        bytes txid;
+        uint8_t type;
+        bytes raw = wallet_record_next(&r, &type, &txid);
+        if (r.bad || type != RECORD_OUTBOX || txid.n != 32) continue;
+        for (size_t i = 32; i; --i) printf("%02x", txid.p[i - 1]);
+        putchar(' ');
+        for (size_t i = 0; i < raw.n; ++i) printf("%02x", raw.p[i]);
+        putchar('\n');
+    }
+    int rc = r.bad || ferror(stdout);
+    wallet_snapshot_free(&s);
+    return rc;
+}

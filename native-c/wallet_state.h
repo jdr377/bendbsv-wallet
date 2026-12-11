@@ -1,0 +1,30 @@
+#ifndef NATIVE_WALLET_STATE_H
+#define NATIVE_WALLET_STATE_H
+
+#include "wallet_actions.h"
+
+enum { RECORD_FUNDING = 1, RECORD_PENDING = 2, RECORD_OUTBOX = 3 };
+
+typedef struct {
+    bytes point, script, basket, tags, instructions;
+    uint64_t satoshis;
+    bool available;
+} wallet_output;
+
+typedef struct {
+    bytes reference, draft;
+} wallet_draft;
+
+bool wallet_snapshot_load(int dir, wallet_snapshot *snapshot);
+bool wallet_snapshot_commit(int dir, wallet_snapshot *snapshot);
+void wallet_snapshot_free(wallet_snapshot *snapshot);
+bool wallet_snapshot_state(wallet_snapshot *snapshot, bytes state);
+bool wallet_snapshot_record(wallet_snapshot *snapshot, uint8_t type, bytes key, bytes contents);
+bytes wallet_record(const wallet_snapshot *snapshot, uint8_t type, bytes key);
+bool wallet_snapshot_remove(wallet_snapshot *snapshot, uint8_t type, bytes key);
+bytes wallet_record_next(reader *r, uint8_t *type, bytes *key);
+
+bool wallet_outputs(bytes state, wallet_output *outputs, size_t capacity, size_t *count,
+                    wallet_draft *draft, bytes requested);
+
+#endif

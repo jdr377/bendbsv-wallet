@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { WALLET_ORIGIN_MAX = 250, WALLET_REQUEST_MAX = 512 };
+enum { WALLET_ORIGIN_MAX = 250, WALLET_REQUEST_MAX = 256 * 1024 };
 
 typedef struct {
     char origin[WALLET_ORIGIN_MAX + 1];
