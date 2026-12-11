@@ -297,11 +297,11 @@ static gboolean tick_direct(gpointer user_data) {
             CHECK(ctx->snapshot.ok);
             CHECK(ctx->snapshot.flag);         /* balances_available */
             CHECK(ctx->snapshot.n1 == 123456); /* confirmed_sats */
-            CHECK(ctx->snapshot.n2 == 0);      /* pending_sats */
-            CHECK(ctx->snapshot.n3 == 123456); /* spendable_sats */
+            CHECK(ctx->snapshot.n2 == 5000);   /* pending_sats */
+            CHECK(ctx->snapshot.n3 == 128456); /* spendable_sats */
             CHECK(g_strcmp0(ctx->snapshot.s1, "fixture-instance-1") == 0);
             CHECK(ctx->snapshot.flag2);        /* tip_available */
-            CHECK(ctx->snapshot.n4 == 900000); /* tip_height */
+            CHECK(ctx->snapshot.n4 == 900123); /* tip_height */
             ctx->stage = D_WAIT_HISTORY;
             bw_client_history(ctx->client, NULL, 0, 10, "", "", history_cb, &ctx->history);
         }
@@ -327,9 +327,11 @@ static gboolean tick_direct(gpointer user_data) {
         break;
     case D_WAIT_GRANT:
         if (ctx->grant.called) {
-            /* The dd5cdc1 fake stub implements grant as unknown_op. */
-            CHECK(!ctx->grant.ok);
-            CHECK(g_strcmp0(ctx->grant.code, "unknown_op") == 0);
+            /* Lane 10 fake implements grant statefully (lead integration
+             * update from the dd5cdc1 stub expectation). */
+            CHECK(ctx->grant.ok);
+            CHECK(ctx->grant.flag); /* granted */
+            CHECK(g_strcmp0(ctx->grant.s1, "https://example.invalid") == 0);
             ctx->stage = D_WAIT_SHUTDOWN;
             bw_client_shutdown(ctx->client, NULL, op_result_cb, &ctx->shutdown);
         }
