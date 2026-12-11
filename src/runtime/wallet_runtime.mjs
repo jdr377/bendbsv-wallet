@@ -111,6 +111,7 @@ export class WalletRuntime {
     approval = null,
     protectedAuthorityStore = null,
     protectedCounterparty = null,
+    protectedTokenOverlay = null,
     entropy = null,
     defaultOrigin = 'wallet://local',
     network = 'mainnet',
@@ -125,6 +126,7 @@ export class WalletRuntime {
     this.store = store;
     this.protectedAuthorityStore = protectedAuthorityStore;
     this.protectedCounterparty = protectedCounterparty;
+    this.protectedTokenOverlay = protectedTokenOverlay;
     this.keys = keys;
     this.chain = chain;
     this.headerStore = headerStore ?? chain.headerStore ?? null;

@@ -1801,4 +1801,127 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   }
 }
 
-console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok brc177_sync=ok brc177_batch_sync=ok brc177_fence=ok brc177_reclaim_reorg=ok brc177_cross_wallet=ok brc177_mixed_roots=ok brc177_signable_child=ok brc177_signable_delivery=ok browser_safe=ok');
+/* === BRC-177: Conserved 1Color children use ordinary overlay admission === */
+{
+  const sim = createSimChain({ policySatPerKb: 1000 });
+  const headers = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
+  const chain = createPeerChainProvider({ headerStore: headers, peer: sim.peer });
+  const custody = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '63') });
+  const tokenOwner = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '64') });
+  const lock = (key) => p2pkhAddressToLockingScript(pubKeyToP2pkhAddress(key.fundingPub, 'mainnet'), { network: 'mainnet' }).lockingScript;
+  const tokenLock = concat(new Uint8Array([0, 0x59, 0x6d]), lock(tokenOwner));
+  const token = buildFundingTx(0x96, [{ satoshis: 10n, lockingScript: tokenLock }]);
+  const assetId = toHex(token.txid.slice().reverse()) + '_0';
+  const tokenInputs = [{ txidHex: token.txidHex, vout: 0 }];
+  let current = false, overlayAccepts = false, signCount = 0;
+  const submissions = [], approvals = [], published = [];
+  const overlay = {
+    checkInput(request) {
+      assert.equal(request.assetId, assetId);
+      assert.equal(request.txidHex, token.txidHex);
+      assert.equal(request.vout, 0);
+      return request.mode === 'historical' || current;
+    },
+    submit(request) {
+      assert.deepEqual(request.assetIds, [assetId]);
+      submissions.push(request);
+      return overlayAccepts;
+    },
+  };
+  const keys = { ...custody, signInput(request) { signCount++; return custody.signInput(request); } };
+  const open = (store = new MemoryCasStore()) => new WalletRuntime({
+    store, keys, chain, protectedTokenOverlay: overlay,
+    approval: { authorize(request) { if (request.protectedTokens) approvals.push(request.protectedTokens); return 'authorized'; } },
+  });
+  let runtime = open();
+  let stop = runtime.startProtectedPaymentMonitor({ intervalMs: 60000 });
+  const broadcast = sim.peer.broadcaster.broadcast;
+  sim.peer.broadcaster.broadcast = async (tx) => {
+    published.push(toHex(consumer.hash256(tx).digest));
+    const response = broadcast(tx);
+    sim.mineTx(tx);
+    await headers.syncFrom(sim.peer.headerSync);
+    return response;
+  };
+  try {
+    sim.mineTx(token.rawTx);
+    const deposit = await runtime.createReceiveAddress();
+    const funding = buildFundingTx(0x97, [{ satoshis: 14000n, lockingScript: deposit.lockingScript }]);
+    const proof = sim.mineTx(funding.rawTx);
+    await headers.syncFrom(sim.peer.headerSync);
+    await runtime.internalizeDeposit({ atomicBeef: buildMinedAtomicBeef({ ...funding, bumpBytes: proof.bumpBytes }), index: deposit.index });
+    const root = await runtime.createProtectedPayment({
+      address: pubKeyToP2pkhAddress(custody.fundingPub, 'mainnet'), amountSatoshis: 1800n, reference: 'token-root',
+      label: 'p nosend expiry seconds 300', batch: true,
+    });
+    const delivery = await runtime.exportProtectedGraph({ reference: root.reference });
+    const carrier = concat(new Uint8Array([32]), token.txid, new Uint8Array([0x59, 0x6d]), lock(custody));
+    const input = (id) => concat(id, u32le(0), new Uint8Array([0]), u32le(0xffffffff));
+    const output = (sat, script) => concat(u64le(sat), encodeVarInt(script.length), script);
+    const draftTx = concat(u32le(2), new Uint8Array([2]), input(fromHex(root.txidHex)), input(token.txid),
+      new Uint8Array([2]), output(10n, carrier), output(1300n, lock(custody)), u32le(0));
+    const evidence = consumer.mergeBeef(delivery.beef, await chain.getInputBeef(token.txidHex));
+    assert.equal(evidence.status, 'ok');
+    const signing = { batchReference: 'color-batch', reference: 'color-child' };
+    const prepare = { ...signing, roots: [root.reference], draftTx, beef: evidence.beef };
+    const priorSignCount = signCount;
+    await assert.rejects(runtime.prepareProtectedBatchChild(prepare), { status: 'invalid-format' });
+    await assert.rejects(runtime.prepareProtectedBatchChild({ ...prepare, tokenInputs }), { status: 'outpoint-not-spendable' });
+    current = true;
+    await runtime.prepareProtectedBatchChild({ ...prepare, tokenInputs });
+    const backup = await runtime.exportBackup({ includeProtectedState: true });
+    stop();
+    runtime = open();
+    await runtime.restoreBackup(backup);
+    stop = runtime.startProtectedPaymentMonitor({ intervalMs: 60000 });
+    const signature = tokenOwner.signInput({ draftTx, inputIndex: 1, sourceSatoshis: 10n, sourceLockingScript: tokenLock });
+    assert.equal(signature.status, 'ok');
+    const complete = { ...signing, callerSpends: [{ inputIndex: 1, unlockingScript: signature.unlockingScript }] };
+    current = false;
+    await assert.rejects(runtime.signProtectedBatchChild(complete), { status: 'outpoint-not-spendable' });
+    assert.equal(signCount, priorSignCount);
+    current = true;
+    const signed = await runtime.signProtectedBatchChild(complete);
+    assert.deepEqual(approvals.at(-1), [{ txidHex: token.txidHex, vout: 0, assetId, units: 9n }]);
+    assert.equal(signCount, priorSignCount + 1);
+    assert.equal(published.length, 1);
+    const graph = await runtime.exportProtectedGraph({ reference: signing.batchReference });
+    assert.deepEqual(graph.tokenInputs, tokenInputs);
+
+    const readyBackup = await runtime.exportBackup({ includeProtectedState: true });
+    const publish = { reference: signing.batchReference, sendWith: [signed.txidHex] };
+    current = false;
+    await assert.rejects(runtime.publishProtectedBatch(publish), { status: 'outpoint-not-spendable' });
+    assert.equal(published.length, 1);
+    current = true;
+    assert.deepEqual((await runtime.publishProtectedBatch(publish)).sendWithResults, [{ txidHex: signed.txidHex, status: 'accepted' }]);
+    assert.deepEqual(published.slice(1), [root.txidHex, signed.txidHex]);
+    assert.equal(submissions.length, 1);
+    const stored = async () => (await runtime.store.load()).metadata.protectedBatches177[signing.batchReference];
+    assert.equal((await stored()).tokenAdmitted, undefined);
+    overlayAccepts = true;
+    await runtime.reconcileProtectedPayments();
+    assert.deepEqual((await stored()).tokenAdmitted, [signed.txidHex]);
+    assert.equal(submissions.length, 2);
+    assert.deepEqual(submissions[0], submissions[1]);
+    assert.deepEqual(published.slice(1), [root.txidHex, signed.txidHex]);
+    // A restored copy can reconcile an already accepted spend of the token
+    // input without treating that consumed input as currently spendable.
+    current = false;
+    const recovered = open();
+    await recovered.restoreBackup(readyBackup);
+    const stopRecovered = recovered.startProtectedPaymentMonitor({ intervalMs: 60000 });
+    try {
+      assert.deepEqual((await recovered.publishProtectedBatch(publish)).sendWithResults,
+        [{ txidHex: signed.txidHex, status: 'accepted' }]);
+      assert.deepEqual(submissions[2], submissions[0]);
+      assert.deepEqual(published.slice(1), [root.txidHex, signed.txidHex]);
+    } finally {
+      stopRecovered();
+    }
+  } finally {
+    stop();
+  }
+}
+
+console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok brc177_sync=ok brc177_batch_sync=ok brc177_fence=ok brc177_reclaim_reorg=ok brc177_cross_wallet=ok brc177_mixed_roots=ok brc177_signable_child=ok brc177_signable_delivery=ok brc177_color=ok browser_safe=ok');

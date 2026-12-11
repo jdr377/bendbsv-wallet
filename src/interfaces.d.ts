@@ -714,6 +714,7 @@ export interface ApprovalRequest {
   basket?: string | null;
   satoshis?: bigint;
   protectedRoots?: Array<{ txidHex: string; mode: 'timestamp' | 'blockheight'; deadline: bigint; foreign: boolean }>;
+  protectedTokens?: Array<ProtectedTokenOutpoint & { assetId: string; units: bigint }>;
 }
 
 export interface ApprovalPolicy {
@@ -764,10 +765,21 @@ export interface ProtectedPaymentTransition {
   phase: 'active' | 'revoking' | 'root-observed' | 'signable' | 'cancelling' | 'cancelled' | 'publishing';
 }
 
+export interface ProtectedTokenOutpoint { txidHex: string; vout: number }
+export interface ProtectedTokenOverlay {
+  /** Verify this exact asset outpoint under the wallet's authenticated overlay policy. */
+  checkInput(request: ProtectedTokenOutpoint & {
+    assetId: string; origin: string; mode: 'current' | 'historical';
+  }): boolean | Promise<boolean>;
+  /** Idempotently submit the exact Bitcoin-accepted transfer and verify its admission. */
+  submit(request: { txidHex: string; origin: string; assetIds: string[]; atomicBeef: Uint8Array }): boolean | Promise<boolean>;
+}
+
 export interface ProtectedGraphDelivery {
   roots: Array<{ rootTx: Uint8Array; statementBytes: Uint8Array; signer: string; signature: string }>;
   ancestors: Uint8Array[];
   beef: Uint8Array;
+  tokenInputs?: ProtectedTokenOutpoint[];
 }
 
 export type ProtectedPaymentReport = ProtectedPaymentTransition | { reference: string; error: string };
@@ -777,6 +789,7 @@ export declare class WalletRuntime {
     store: WalletStore;
     /** Durable linearizable CAS shared by every active protected publisher for this wallet. */
     protectedAuthorityStore?: Pick<WalletStore, 'load' | 'commitCas'> | null;
+    protectedTokenOverlay?: ProtectedTokenOverlay | null;
     protectedCounterparty?: (request: { origin: string; signer: Uint8Array; statement: unknown }) => boolean | Promise<boolean>;
     keys: KeyProvider;
     chain: ChainProvider;
@@ -882,7 +895,7 @@ export declare class WalletRuntime {
     Promise<{ reference: string; txids: string[] }>;
   prepareProtectedBatchChild(options: {
     batchReference: string; reference: string; roots?: string[]; graph?: ProtectedGraphDelivery;
-    draftTx: Uint8Array; beef?: Uint8Array; origin?: string;
+    draftTx: Uint8Array; beef?: Uint8Array; tokenInputs?: ProtectedTokenOutpoint[]; origin?: string;
   }): Promise<{ batchReference: string; reference: string; signableTransaction: Uint8Array; inputBeef: Uint8Array;
     protectedRoots: NonNullable<ApprovalRequest['protectedRoots']> }>;
   signProtectedBatchChild(options: {
