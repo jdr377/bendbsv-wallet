@@ -13,3 +13,7 @@ target_compile_options(wallet_shell PRIVATE -Wall -Wextra -Werror)
 add_executable(header_archive header_archive.c)
 target_link_libraries(header_archive PRIVATE BendBSV::bendbsv)
 target_compile_options(header_archive PRIVATE -Wall -Wextra -Werror)
+
+add_executable(wallet_endpoint wallet_endpoint.c wallet_http.c)
+target_link_libraries(wallet_endpoint PRIVATE BendBSV::bendbsv)
+target_compile_options(wallet_endpoint PRIVATE -Wall -Wextra -Werror)

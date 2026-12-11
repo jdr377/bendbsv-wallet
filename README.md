@@ -45,7 +45,7 @@ The **Receive wallet** panel uses a BRC-75 wallet opened from its recovery phras
 
 ## Native C99 Desktop Shell (`native-c/`)
 
-See [native-c/README.md](native-c/README.md) for the pure C99 reference wallet shell using Wave 4's persistent `bendbsv_session` API and an atomic POSIX CAS file store against an installed `libbendbsv` release archive.
+See [native-c/README.md](native-c/README.md) for the pure C99 reference wallet shell using Wave 4's persistent `bendbsv_session` API and an atomic POSIX CAS file store against an installed `libbendbsv` release archive. The native build also includes a [loopback BRC-100 endpoint](native-c/README.md#local-brc-100-endpoint) for dApp authentication, wallet identity and verified header reads.
 
 ## Capability Disclosure & Host Assumptions
 

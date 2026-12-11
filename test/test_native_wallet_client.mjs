@@ -1,0 +1,254 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { mainnetBlock1HeaderHex } from './fixtures/mainnet_header.mjs';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const [endpoint, archive, worker] = process.argv.slice(2);
+assert.ok(endpoint && archive && worker,
+  'Usage: node test/test_native_wallet_client.mjs <Linux wallet_endpoint> <Linux header_archive> <Linux Bend worker>');
+const chromeBin = process.env.CHROME_BIN ?? (process.platform === 'win32'
+  ? 'C:/Program Files/Google/Chrome/Application/chrome.exe' : 'google-chrome');
+const sdk = path.resolve(process.env.BRC100_SDK_SOURCE ??
+  path.join(root, '../bendbsv/ReferenceRepos/ts-stack/packages/sdk/src/wallet/WalletClient.ts'));
+const temporary = await mkdtemp(path.join(tmpdir(), 'bendbsv-native-wallet-client-'));
+
+function nativeArgs(command, args) {
+  if (process.platform === 'win32') {
+    const distro = process.env.BSV_WSL_DISTRO;
+    return ['wsl.exe', [...(distro ? ['-d', distro] : []), '-e', command, ...args]];
+  }
+  return [command, args];
+}
+
+function native(command, args, input) {
+  const [program, commandArgs] = nativeArgs(command, args);
+  const result = spawnSync(program, commandArgs, { input, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  return result.stdout.trim();
+}
+
+async function listen(server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return 'http://127.0.0.1:' + server.address().port;
+}
+
+async function waitUntil(predicate, description) {
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    const value = await predicate();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  throw new Error('Timed out waiting for ' + description);
+}
+
+function startChrome() {
+  const chrome = spawn(chromeBin, [
+    '--headless=new', '--no-first-run', '--disable-sync', '--remote-debugging-pipe',
+    '--user-data-dir=' + path.join(temporary, 'chrome'), 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: true });
+  const pending = new Map();
+  let id = 0;
+  let buffer = '';
+  const read = chrome.stdio[4].setEncoding('utf8');
+  read.on('data', (data) => {
+    buffer += data;
+    let end;
+    while ((end = buffer.indexOf('\0')) !== -1) {
+      const frame = JSON.parse(buffer.slice(0, end));
+      buffer = buffer.slice(end + 1);
+      const waiter = pending.get(frame.id);
+      if (!waiter) continue;
+      clearTimeout(waiter.timer);
+      pending.delete(frame.id);
+      if (frame.error) waiter.reject(new Error(frame.error.message));
+      else waiter.resolve(frame.result);
+    }
+  });
+  chrome.once('exit', () => {
+    for (const { timer, reject } of pending.values()) {
+      clearTimeout(timer);
+      reject(new Error('Chrome exited'));
+    }
+    pending.clear();
+  });
+  const cdp = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    const sequence = ++id;
+    const timer = setTimeout(() => {
+      pending.delete(sequence);
+      reject(new Error('Chrome command timed out: ' + method));
+    }, 12000);
+    pending.set(sequence, { resolve, reject, timer });
+    chrome.stdio[3].write(JSON.stringify({ id: sequence, method, params, sessionId }) + '\0');
+  });
+  return { chrome, cdp };
+}
+
+async function browserPage(cdp, origin) {
+  const { targetId } = await cdp('Target.createTarget', { url: origin });
+  const { sessionId } = await cdp('Target.attachToTarget', { targetId, flatten: true });
+  const evaluate = async (expression) => {
+    const reply = await cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
+    if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text);
+    return reply.result.value;
+  };
+  await waitUntil(() => evaluate('location.origin === ' + JSON.stringify(origin)), 'local dApp page');
+  return evaluate;
+}
+
+function rawRequest(baseUrl, method, origin, headers = {}, bytes = []) {
+  const url = new URL('/' + method, baseUrl);
+  return new Promise((resolve, reject) => {
+    const request = http.request(url, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Length': bytes.length, 'Content-Type': 'application/octet-stream', ...headers },
+    }, (response) => {
+      const chunks = [];
+      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('end', () => resolve({
+        status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks),
+      }));
+    });
+    request.on('error', reject);
+    request.end(Buffer.from(bytes));
+  });
+}
+
+let directory;
+let service;
+let browser;
+let firstSite;
+let secondSite;
+try {
+  const entry = path.join(temporary, 'sdk-entry.ts');
+  const browserBundle = path.join(temporary, 'client.js');
+  const modules = path.join(path.dirname(sdk), 'substrates');
+  const portable = (file) => JSON.stringify(file.replaceAll('\\', '/'));
+  await writeFile(entry, [
+    'export { default as WalletClient } from ' + portable(sdk),
+    'export { default as HTTPWalletWire } from ' + portable(path.join(modules, 'HTTPWalletWire.ts')),
+    'export { default as WalletWireTransceiver } from ' + portable(path.join(modules, 'WalletWireTransceiver.ts')),
+  ].join('\n'));
+  const built = spawnSync('bun', ['build', entry, '--target', 'browser', '--outfile', browserBundle], { stdio: 'inherit' });
+  assert.equal(built.status, 0, built.error?.message ?? 'Bundle the pinned WalletClient first');
+  const bundle = await readFile(browserBundle);
+  const site = (request, response) => {
+    if (request.url === '/client.js') response.writeHead(200, { 'content-type': 'application/javascript' }).end(bundle);
+    else response.writeHead(200, { 'content-type': 'text/html' }).end('<title>Native dApp test</title>');
+  };
+  firstSite = http.createServer(site);
+  secondSite = http.createServer(site);
+  const first = await listen(firstSite), second = await listen(secondSite);
+
+  directory = native('mktemp', ['-d', '/tmp/bendbsv-native-wallet-test-XXXXXXXX']);
+  const walletDir = directory + '/wallet';
+  const archiveDir = directory + '/headers';
+  native(endpoint, ['init', walletDir]);
+  assert.equal(native('stat', ['-c', '%a', walletDir + '/identity.key']), '600');
+  native(archive, [worker, archiveDir, 'append'], Buffer.from(mainnetBlock1HeaderHex, 'hex'));
+  const [program, args] = nativeArgs(endpoint, ['serve', walletDir, worker, archive, archiveDir, '0']);
+  service = spawn(program, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  let stdout = '', stderr = '', serviceError;
+  service.on('error', (error) => { serviceError = error; });
+  service.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+  service.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+  const port = await waitUntil(() => {
+    if (serviceError) throw serviceError;
+    if (service.exitCode !== null) throw new Error(stderr || 'Native wallet exited');
+    return /^Ready http:\/\/(?:localhost|127\.0\.0\.1):(\d+)/m.exec(stdout)?.[1];
+  }, 'native wallet endpoint');
+  const baseUrl = 'http://127.0.0.1:' + port;
+  // WSL can announce the Linux socket before the Windows loopback forward is ready.
+  await waitUntil(async () => {
+    const result = await rawRequest(baseUrl, 'getVersion', first).catch(() => null);
+    return result?.status === 200 && result.body[0] === 0;
+  }, 'wallet endpoint on host loopback');
+  browser = startChrome();
+  const firstPage = await browserPage(browser.cdp, first);
+  const secondPage = await browserPage(browser.cdp, second);
+  const connect = `import('/client.js').then(({ WalletClient, WalletWireTransceiver, HTTPWalletWire }) => {
+      window.client = new WalletClient(new WalletWireTransceiver(new HTTPWalletWire(undefined, ${JSON.stringify(baseUrl)})));
+      window.call = async (method, args = {}) => {
+        try { return { value: await window.client[method](args) }; }
+        catch (error) { return { error: { code: error.code, message: error.message } }; }
+      };
+      return true;
+    })`;
+  await firstPage(connect);
+  await secondPage(connect);
+
+  const discovery = await firstPage('call("getVersion")');
+  assert.ok(discovery.value, JSON.stringify(discovery));
+  assert.match(discovery.value.version, /^BendBSV-Native /);
+  // The binary transport returns the BRC-100 false verdict. This pinned WalletClient rejects false at its result-validation layer.
+  assert.deepEqual([...(await rawRequest(baseUrl, 'isAuthenticated', first)).body], [0, 0]);
+  assert.match((await firstPage('call("isAuthenticated")')).error.message, /expected true/);
+  assert.equal((await firstPage('call("getPublicKey", { identityKey: true })')).error.code, 1);
+  await firstPage('window.waiting = call("waitForAuthentication"); true');
+  await waitUntil(() => stderr.includes('Connection requested by ' + first), 'desktop approval prompt');
+  assert.match((await secondPage('call("isAuthenticated")')).error.message, /expected true/);
+  native(endpoint, ['approve', walletDir, first]);
+  assert.deepEqual(await firstPage('waiting'), { value: { authenticated: true } });
+  assert.deepEqual(await firstPage('call("isAuthenticated")'), { value: { authenticated: true } });
+  const identity = (await firstPage('call("getPublicKey", { identityKey: true })')).value.publicKey;
+  assert.match(identity, /^0[23][0-9a-f]{64}$/);
+  assert.deepEqual(await firstPage('call("getNetwork")'), { value: { network: 'mainnet' } });
+  assert.deepEqual(await firstPage('call("getHeight")'), { value: { height: 1 } });
+  assert.deepEqual(await firstPage('call("getHeaderForHeight", { height: 1 })'), {
+    value: { header: mainnetBlock1HeaderHex },
+  });
+  assert.equal((await firstPage('call("getHeaderForHeight", { height: 2 })')).error.code, 1);
+  assert.equal((await secondPage('call("getPublicKey", { identityKey: true })')).error.code, 1);
+
+  const wrongHost = await rawRequest(baseUrl, 'getVersion', first, { Host: 'attacker.example:' + port });
+  assert.equal(wrongHost.status, 403);
+  assert.equal(wrongHost.headers['access-control-allow-origin'], undefined);
+  assert.equal((await rawRequest(baseUrl, 'getVersion', 'null')).status, 403);
+  const forged = await rawRequest(baseUrl, 'isAuthenticated', second, { Originator: first });
+  assert.deepEqual([...forged.body], [0, 0]);
+  assert.equal(forged.headers['access-control-allow-origin'], second);
+  assert.equal((await rawRequest(baseUrl, 'getHeaderForHeight', first, {}, [253, 1, 0])).body[0], 6);
+
+  native(endpoint, ['revoke', walletDir, first]);
+  assert.deepEqual([...(await rawRequest(baseUrl, 'isAuthenticated', first)).body], [0, 0]);
+  assert.equal((await firstPage('call("getHeight")')).error.code, 1);
+  console.log('NATIVE_WALLET_CLIENT_OK transport=brc5 origin_approval=ok exact_origin=ok host_guard=ok revoke=ok bend_identity=ok native_headers=ok');
+} finally {
+  if (browser) {
+    const exited = once(browser.chrome, 'exit');
+    await browser.cdp('Browser.close').catch(() => browser.chrome.kill());
+    await exited;
+  }
+  if (service) {
+    const exited = once(service, 'exit');
+    if (service.exitCode === null && service.signalCode === null) {
+      if (directory && process.platform === 'win32') {
+        const [find, findArgs] = nativeArgs('pgrep', ['-f', '--',
+          '[w]allet_endpoint serve ' + directory + '/wallet ']);
+        const pids = (spawnSync(find, findArgs, { encoding: 'utf8' }).stdout ?? '').match(/^\d+$/gm) ?? [];
+        if (pids.length) {
+          const [kill, killArgs] = nativeArgs('kill', ['--', ...pids]);
+          spawnSync(kill, killArgs, { stdio: 'ignore' });
+        }
+      }
+      service.kill();
+      await exited.catch(() => {});
+    }
+  }
+  firstSite?.close();
+  secondSite?.close();
+  if (directory && /^\/tmp\/bendbsv-native-wallet-test-[a-z0-9]+$/i.test(directory)) {
+    native('rm', ['-r', '--', directory]);
+  }
+  const relative = path.relative(tmpdir(), temporary);
+  if (!path.isAbsolute(relative) && !relative.includes(path.sep) && relative.startsWith('bendbsv-native-wallet-client-')) {
+    await rm(temporary, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
