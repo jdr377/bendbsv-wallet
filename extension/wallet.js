@@ -62,14 +62,17 @@ async function refresh() {
   element('grants').replaceChildren(...grants);
 }
 
-function paymentCard({ origin, address, satoshis, fee, description, outputDescription }, buttons) {
+function paymentCard({ origin, address, satoshis, fee, description, outputDescription, callerSatoshis }, buttons) {
   const card = document.createElement('article');
   const details = document.createElement('dl');
   const fields = [
     ['Site', origin], ['Description', description],
     ...(outputDescription ? [['Output', outputDescription]] : []),
     ['Recipient', address], ['Amount', satoshis + ' sats'], ['Miner fee', fee + ' sats'],
-    ['Total debit', (BigInt(satoshis) + BigInt(fee)).toString() + ' sats'],
+    ...(callerSatoshis === undefined ? [['Total debit', (BigInt(satoshis) + BigInt(fee)).toString() + ' sats']] : [
+      ['Caller funding', callerSatoshis + ' sats'],
+      ['Wallet balance change', (BigInt(callerSatoshis) - BigInt(satoshis) - BigInt(fee)).toString() + ' sats'],
+    ]),
   ];
   for (const [label, value] of fields) {
     const term = document.createElement('dt');

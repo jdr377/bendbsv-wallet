@@ -552,30 +552,56 @@ export class WalletRuntime {
     });
   }
 
-  async _fundDraft(candidates, { distribution = null, ...options }, allowUnconfirmed) {
+  async _callerFunding({ inputs, beef }, state, indexer) {
+    const tracked = new Set(state.outputs.map((row) => outpointKey(row.txid, row.vout)));
+    if (inputs.some((row) => tracked.has(outpointKey(row.txid, row.vout)))) {
+      throw new WalletError('bad-argument', 'caller-signed inputs must be external to the wallet');
+    }
+    const bare = bytesEq(beef.slice(0, 4), Uint8Array.of(1, 1, 1, 1))
+      ? unwrap(consumer.decodeAtomicBeef(beef), 'decode caller Atomic BEEF').beef : beef;
+    const spv = await this.chain.getSpvOptions('beef', { beefBytes: bare });
+    const checked = spv.canonicalHeaders
+      ? consumer.verifySpvAtHeights(bare, { ...spv, headers: spv.canonicalHeaders })
+      : consumer.verifySpv(bare, spv);
+    unwrap(checked, 'verify caller funding BEEF');
+    const { outputs } = unwrap(consumer.beefSourceOutputs(bare, inputs), 'resolve caller funding outputs');
+    const reports = await this._checkSpends(inputs, indexer);
+    if (!reports || reports.some(({ spent }) => spent)) {
+      throw new WalletError('outpoint-not-spendable', 'caller input is unavailable');
+    }
+    return {
+      beef: bare,
+      sources: inputs.map((input, index) => ({ ...input, ...outputs[index], caller: true })),
+    };
+  }
+
+  async _fundDraft(candidates, { distribution = null, required = null, ...options }, allowUnconfirmed) {
     const proofRequired = this.chain.requiresFundingEvidence === true;
     const proofs = new Map();
     let eligible = candidates;
     let unavailableEvidence = null;
-    while (eligible.length) {
+    const requiredSources = required?.sources ?? [];
+    while (eligible.length || requiredSources.length) {
+      const available = [...requiredSources, ...eligible];
       const request = {
         ...options,
-        sources: eligible.map((source) => ({
+        sources: available.map((source) => ({
           txid: source.txid,
           vout: source.vout,
           satoshis: source.satoshis,
-          unlockingSize: 107,
-          sequence: 0xffffffff,
+          unlockingSize: source.unlockingSize ?? 107,
+          sequence: source.sequence ?? 0xffffffff,
           lockingScript: source.lockingScript,
           groupKey: new Uint8Array([1]),
         })),
       };
       const draft = distribution
         ? consumer.buildDistribution({ ...request, ...distribution })
-        : consumer.buildTx(request);
+        : required ? consumer.buildTxWithRequired({ ...request, requiredInputCount: requiredSources.length })
+          : consumer.buildTx(request);
       if (draft.status === 'insufficient-funds' && unavailableEvidence?.status === 'untrusted-anchor') throw unavailableEvidence;
       const built = unwrap(draft, distribution ? 'buildDistribution' : 'buildTx');
-      const offered = new Map(eligible.map((output) => [outpointKey(output.txid, output.vout), output]));
+      const offered = new Map(available.map((output) => [outpointKey(output.txid, output.vout), output]));
       const { outpoints } = unwrap(consumer.txInputOutpoints(built.rawTx), 'txInputOutpoints');
       const selected = outpoints.map((input) => offered.get(outpointKey(input.txid, input.vout)));
       if (!selected.length || selected.some((output) => !output)) {
@@ -584,8 +610,8 @@ export class WalletRuntime {
 
       const missing = new Set();
       const explicit = new Map();
-      const selectedTxids = new Set(selected.map((output) => toHex(output.txid)));
-      let inputBeef = null;
+      const selectedTxids = new Set(selected.filter((output) => !output.caller).map((output) => toHex(output.txid)));
+      let inputBeef = required?.beef ?? null;
       for (const txidHex of selectedTxids) {
         if (!proofs.has(txidHex)) {
           try {
@@ -607,7 +633,7 @@ export class WalletRuntime {
         unavailableEvidence ??= new WalletError('missing-dependency', 'selected funding has no usable BEEF evidence');
         if (distribution && allowUnconfirmed) throw unavailableEvidence;
         eligible = eligible.filter((output) => !missing.has(toHex(output.txid)));
-        if (!eligible.length) throw unavailableEvidence;
+        if (!eligible.length && !requiredSources.length) throw unavailableEvidence;
         continue;
       }
       for (const output of selected) {
@@ -669,6 +695,7 @@ export class WalletRuntime {
 
     const indexer = chainIndexer ?? peer?.chainIndexer ?? this.chain.chainIndexer;
     const sourceBasket = typeof basket === 'string' ? new TextEncoder().encode(basket) : basket;
+    const required = deferPayment?.callerFunding ? await this._callerFunding(deferPayment.callerFunding, state1, indexer) : null;
     const candidates = await this._excludeReportedSpends(
       this._spendCandidates(state1, registry1, outpoint, sourceBasket), indexer,
     );
@@ -694,6 +721,7 @@ export class WalletRuntime {
       secret: distribution ? undefined : this.entropy.randomBytes(32),
       recipients: distribution ? undefined : [{ satoshis: amount, lockingScript: recipientLock }],
       distribution: distribution ? { mode: distribution.mode, outputScripts } : null,
+      required,
     }, allowUnconfirmed);
     if (distribution) {
       await this._requireApproval({ origin, action: 'createPayment', basket, satoshis: built.inputTotal });
@@ -726,10 +754,14 @@ export class WalletRuntime {
       newOutputs.push({ outputIndex: recipientOutputIndex, basket: 'default' });
     }
 
+    if (required && (!spv.canonicalHeaders || explicitSources.length)) {
+      throw new WalletError('missing-dependency', 'caller inputs require canonical proof for every funding input');
+    }
     if ((includeAtomicBeef || deferPayment) && !inputBeef?.length) {
       throw new WalletError('missing-dependency', 'Atomic BEEF requires proved funding');
     }
-    if (reviewPayment && !(await reviewPayment({ fee: built.fee, change: built.change }))) {
+    const callerSatoshis = required?.sources.reduce((total, input) => total + input.satoshis, 0n);
+    if (reviewPayment && !(await reviewPayment({ fee: built.fee, change: built.change, callerSatoshis }))) {
       throw new WalletError('permission-denied', 'payment review declined');
     }
 
@@ -774,6 +806,10 @@ export class WalletRuntime {
         outputDescription: deferPayment.outputDescription, amount: amount.toString(),
         fee: built.fee.toString(), inputBeefHex: toHex(inputBeef), changeOutputIndex,
         changeIndex: changeOutputIndex === null ? null : changeIndex,
+        ...(required ? {
+          callerSatoshis: callerSatoshis.toString(),
+          callerInputs: required.sources.map(({ unlockingSize, sequence }) => ({ unlockingSize, sequence })),
+        } : {}),
       };
       const records = { ...nextMeta1?.[PENDING_SENDS], [ref]: record };
       await this.store.commitCas(snap1.version, created.nextStateBytes, [], { ...nextMeta1, [PENDING_SENDS]: records });
@@ -820,14 +856,15 @@ export class WalletRuntime {
   async _completeSpend({
     ref, draftTx, selected, inputBeef, spv, indexer, recipientLock, recipientSatoshis,
     inputTotal, expectedOutputs, tracked, approvedFee, includeAtomicBeef, noSend, autoBroadcast,
-    preserveDraft = false,
+    preserveDraft = false, callerSpends = [],
   }) {
     let snap2;
     let signed;
     let atomicBeef;
     try {
-      const spends = [];
+      const spends = [...callerSpends];
       for (const [inputIndex, source] of selected.entries()) {
+        if (source.caller) continue;
         const sig = await this.keys.signInput({
           draftTx,
           inputIndex,
@@ -906,14 +943,14 @@ export class WalletRuntime {
     return { signed, signedTxidHex, atomicBeef };
   }
 
-  async prepareSendToAddress({ reference, address, amountSatoshis, origin, peer, version, reviewPayment, description, outputDescription }) {
+  async prepareSendToAddress({ reference, address, amountSatoshis, origin, peer, version, reviewPayment, description, outputDescription, callerFunding }) {
     if (!reference || typeof reviewPayment !== 'function') {
       throw new WalletError('bad-argument', 'a reference and review are required to prepare a payment');
     }
     const parsed = p2pkhAddressToLockingScript(address, { network: this.network });
     return this._executeSpend({
       reference, recipientLock: parsed.lockingScript, amountSatoshis, origin, peer, version, reviewPayment,
-      deferPayment: { address: parsed.address, description, outputDescription },
+      deferPayment: { address: parsed.address, description, outputDescription, callerFunding },
     });
   }
 
@@ -931,7 +968,7 @@ export class WalletRuntime {
     return { record, draft, state, refBytes };
   }
 
-  async signPreparedSend({ reference, origin, reviewPayment, includeAtomicBeef = true }) {
+  async signPreparedSend({ reference, origin, reviewPayment, includeAtomicBeef = true, callerSpends = [] }) {
     if (typeof reviewPayment !== 'function') throw new WalletError('bad-argument', 'a payment review is required');
     const snapshot = await this.refreshChainEvidence();
     const { record, draft, state, refBytes } = this._preparedSend(snapshot, reference, origin);
@@ -941,8 +978,24 @@ export class WalletRuntime {
     const recipientLock = p2pkhAddressToLockingScript(record.address, { network: this.network }).lockingScript;
     const registry = readRegistryFromMetadata(snapshot.metadata, this._registryDefaults());
     const { outpoints } = unwrap(consumer.txInputOutpoints(draft.rawTx), 'read prepared payment inputs');
+    const inputBeef = hexToBytes(record.inputBeefHex);
+    const callerInputs = record.callerInputs ?? [];
+    const scripts = new Set(callerSpends.map(({ inputIndex }) => inputIndex));
+    if (callerSpends.length !== callerInputs.length || scripts.size !== callerInputs.length ||
+        callerSpends.some(({ inputIndex, unlockingScript, sequenceNumber }) => {
+          const caller = callerInputs[inputIndex];
+          return !caller || !Number.isInteger(inputIndex) || !(unlockingScript instanceof Uint8Array) ||
+            unlockingScript.length > caller.unlockingSize ||
+            (sequenceNumber !== undefined && sequenceNumber !== caller.sequence);
+        })) {
+      throw new WalletError('bad-argument', 'supply one bounded unlocking script for each caller input and preserve its sequence');
+    }
+    const callerOutputs = callerInputs.length
+      ? unwrap(consumer.beefSourceOutputs(inputBeef, outpoints.slice(0, callerInputs.length)), 'resolve prepared caller sources').outputs
+      : [];
     const byOutpoint = new Map(state.outputs.map((row) => [outpointKey(row.txid, row.vout), row]));
-    const selected = outpoints.map((input) => {
+    const selected = outpoints.map((input, index) => {
+      if (index < callerInputs.length) return { ...input, ...callerOutputs[index], caller: true };
       const row = byOutpoint.get(outpointKey(input.txid, input.vout));
       if (row?.status !== 'reserved' || !bytesEq(row.reservedBy, refBytes) || row.chainSpend) {
         throw new WalletError('outpoint-not-spendable', 'prepared input is unavailable');
@@ -953,7 +1006,6 @@ export class WalletRuntime {
       }
       return { ...row, derivation: registered ? toSignerDerivation(registered) : null };
     });
-    const inputBeef = hexToBytes(record.inputBeefHex);
     const spv = await this.chain.getSpvOptions('beef', { beefBytes: inputBeef });
     if (spv.canonicalHeaders) {
       unwrap(consumer.verifySpvAtHeights(inputBeef, { ...spv, headers: spv.canonicalHeaders }), 'verify prepared funding BEEF');
@@ -964,7 +1016,7 @@ export class WalletRuntime {
     }
     if (!(await reviewPayment({
       address: record.address, description: record.description, outputDescription: record.outputDescription,
-      fee, satoshis: amount,
+      fee, satoshis: amount, callerSatoshis: record.callerSatoshis,
     }))) {
       throw new WalletError('permission-denied', 'payment review declined');
     }
@@ -975,7 +1027,7 @@ export class WalletRuntime {
     const { signed, signedTxidHex, atomicBeef } = await this._completeSpend({
       ref: reference, draftTx: draft.rawTx, selected, inputBeef, spv, indexer,
       recipientLock, recipientSatoshis: amount, inputTotal: selected.reduce((total, row) => total + row.satoshis, 0n),
-      tracked, approvedFee: fee, includeAtomicBeef, preserveDraft: true,
+      tracked, approvedFee: fee, includeAtomicBeef, preserveDraft: true, callerSpends,
     });
     return { txidHex: signedTxidHex, signedTx: signed.signedTx, ...(atomicBeef ? { atomicBeef } : {}) };
   }
@@ -995,8 +1047,8 @@ export class WalletRuntime {
     const snapshot = await this.store.load();
     return Object.entries(snapshot.metadata?.[PENDING_SENDS] ?? {}).flatMap(([reference, record]) => {
       if (record.origin !== origin && origin !== this.defaultOrigin) return [];
-      const { origin: site, address, description, fee, amount } = record;
-      return [{ reference, origin: site, address, description, fee, satoshis: amount }];
+      const { origin: site, address, description, outputDescription, fee, amount, callerSatoshis } = record;
+      return [{ reference, origin: site, address, description, outputDescription, fee, satoshis: amount, callerSatoshis }];
     });
   }
 

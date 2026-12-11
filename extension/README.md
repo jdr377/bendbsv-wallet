@@ -35,11 +35,13 @@ A connected dApp can call `createAction` with a description and one P2PKH output
 
 For deferred signing, pass `options: { signAndProcess: false }`. The popup shows **Reserve draft inputs**. Approval stores the exact unsigned transaction and its reservations in IndexedDB, and the dApp receives a base64 reference and unsigned Atomic BEEF. The site can later call `signAction({ reference, spends: {} })` for a separate payment approval. It can also call `abortAction({ reference })` to release the inputs. The wallet owner can discard a draft from the popup. A prepared draft belongs to its original site and survives locking and reopening the wallet.
 
-This profile supports wallet-owned inputs, delayed broadcast, and the `returnTXIDOnly` option on the signing call. Caller-supplied inputs, immediate broadcast status, `noSend`/`sendWith`, tracked recipient metadata, and remaining BRC-100 calls are tracked in beads `bsv-c8yt.2` and `bsv-c8yt.3`.
+Wallet-owned inputs and caller inputs with verified BEEF can fund the same P2PKH payment. Supply each caller outpoint, input description, and unlocking-script length in `createAction`. The draft preserves caller input order and sequence. In `signAction`, supply the unlocking script at each caller input index. The extension signs its own inputs after approval. Any excess funding becomes wallet change.
+
+This profile supports delayed broadcast and the `returnTXIDOnly` option on the signing call. Already-signed inputs in createAction, immediate broadcast status, `noSend`/`sendWith`, tracked recipient metadata, and remaining BRC-100 calls are tracked in beads `bsv-c8yt.2` and `bsv-c8yt.3`.
 
 ## Browser interoperability test
 
     npm run build:extension
     node test/test_extension_browser.mjs
 
-The test loads the unpacked extension in a temporary Chrome profile and bundles the pinned `WalletClient.ts` under the sibling Bend checkout's `ReferenceRepos/ts-stack`. Set `BRC100_SDK_SOURCE` or `CHROME_BIN` to override those paths. It uses fixture headers, funding, and a simulated broadcaster to verify payment approval, denial, cancellation, retry, deferred signing, abort, reopen, and site isolation.
+The test loads the unpacked extension in a temporary Chrome profile and bundles the pinned `WalletClient.ts` under the sibling Bend checkout's `ReferenceRepos/ts-stack`. Set `BRC100_SDK_SOURCE` or `CHROME_BIN` to override those paths. It uses fixture headers, funding, and a simulated broadcaster to verify payment approval, denial, cancellation, retry, deferred signing, abort, reopen, site isolation, and mixed caller/wallet funding.

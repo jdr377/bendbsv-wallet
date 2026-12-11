@@ -1,3 +1,4 @@
+import { limits } from '@bendbsv/core/consumer';
 import { lockingScriptToP2pkhAddress } from '../src/runtime/address.mjs';
 import { reverseHex } from '../src/adapters/net_http.mjs';
 
@@ -83,6 +84,40 @@ function paymentDescription(value) {
   return length >= 5 && length <= 50;
 }
 
+function callerFunding(inputs, inputBEEF) {
+  if (!inputs.length) {
+    if (inputBEEF !== undefined) throw unsupported('This payment requires an explicit input for caller funding BEEF.');
+    return undefined;
+  }
+  if (inputs.length > limits.buildSources || !Array.isArray(inputBEEF) || !inputBEEF.length ||
+      inputBEEF.length > limits.receiptBytes || !inputBEEF.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+    throw invalid('Caller inputs require bounded funding BEEF.');
+  }
+  const points = new Set();
+  const rows = inputs.map((input) => {
+    if (!input || Object.keys(input).some((key) => !['outpoint', 'inputDescription', 'unlockingScriptLength', 'sequenceNumber'].includes(key))) {
+      throw unsupported('Caller inputs must declare their unsigned script size.');
+    }
+    const { outpoint, inputDescription, unlockingScriptLength, sequenceNumber = 0xffffffff } = input;
+    const match = typeof outpoint === 'string' && /^([a-f0-9]{64})\.([0-9]{1,10})$/i.exec(outpoint);
+    const vout = match ? Number(match[2]) : -1;
+    if (!match || vout > 0xffffffff || !paymentDescription(inputDescription) ||
+        !Number.isInteger(unlockingScriptLength) || unlockingScriptLength < 0 || unlockingScriptLength > limits.dataBytes ||
+        !Number.isInteger(sequenceNumber) || sequenceNumber < 0 || sequenceNumber > 0xffffffff) {
+      throw invalid('Invalid caller input.');
+    }
+    const txid = match[1].toLowerCase();
+    const point = txid + '.' + vout;
+    if (points.has(point)) throw invalid('Duplicate caller input.');
+    points.add(point);
+    return {
+      txid: Uint8Array.from(reverseHex(txid).match(/../g), (byte) => parseInt(byte, 16)),
+      vout, unlockingSize: unlockingScriptLength, sequence: sequenceNumber,
+    };
+  });
+  return { inputs: rows, beef: Uint8Array.from(inputBEEF) };
+}
+
 function paymentRequest(args, network) {
   const { description, outputs, options = {}, inputs = [], labels = [], inputBEEF, version = 1, lockTime = 0 } = args;
   const fields = ['description', 'outputs', 'options', 'inputs', 'labels', 'inputBEEF', 'version', 'lockTime'];
@@ -91,8 +126,8 @@ function paymentRequest(args, network) {
     throw invalid('Invalid BRC-100 createAction arguments.');
   }
   if (Object.keys(args).some((key) => !fields.includes(key)) ||
-      outputs.length !== 1 || inputs.length || labels.length || inputBEEF !== undefined || lockTime !== 0) {
-    throw unsupported('This extension supports a single P2PKH payment funded by the wallet.');
+      outputs.length !== 1 || labels.length || lockTime !== 0) {
+    throw unsupported('This extension supports a single P2PKH payment.');
   }
   if (!Number.isSafeInteger(version) || version < 0 || version > 0xffffffff) throw invalid('Invalid transaction version.');
   const flags = new Map([
@@ -119,7 +154,11 @@ function paymentRequest(args, network) {
   const script = Uint8Array.from(lockingScript.match(/../g), (byte) => parseInt(byte, 16));
   const address = lockingScriptToP2pkhAddress(script, network);
   if (!address) throw unsupported('The payment output must be a standard P2PKH script.');
-  return { description, outputDescription, satoshis, address, version, defer: options.signAndProcess === false, returnTXIDOnly: options.returnTXIDOnly === true };
+  const funding = callerFunding(inputs, inputBEEF);
+  return {
+    description, outputDescription, satoshis, address, version, callerFunding: funding,
+    defer: Boolean(funding) || options.signAndProcess === false, returnTXIDOnly: options.returnTXIDOnly === true,
+  };
 }
 
 function draftReference(reference) {
@@ -136,14 +175,30 @@ function signRequest(args) {
       !options || typeof options !== 'object' || Array.isArray(options)) {
     throw invalid('Invalid BRC-100 signAction arguments.');
   }
-  if (Object.keys(spends).length !== 0) throw unsupported('This prepared payment is signed entirely by the wallet.');
+  const entries = Object.entries(spends);
+  if (entries.length > limits.buildSources) throw invalid('Too many caller signatures.');
+  const callerSpends = entries.map(([index, spend]) => {
+    const inputIndex = Number(index);
+    if (!/^(0|[1-9][0-9]*)$/.test(index) || !Number.isSafeInteger(inputIndex) ||
+        !spend || Object.keys(spend).some((key) => !['unlockingScript', 'sequenceNumber'].includes(key))) {
+      throw invalid('Invalid caller signature index.');
+    }
+    const { unlockingScript, sequenceNumber } = spend;
+    if (typeof unlockingScript !== 'string' || unlockingScript.length > limits.dataBytes * 2 ||
+        !/^(?:[a-f0-9]{2})*$/i.test(unlockingScript) ||
+        (sequenceNumber !== undefined && (!Number.isInteger(sequenceNumber) || sequenceNumber < 0 || sequenceNumber > 0xffffffff))) {
+      throw invalid('Invalid caller unlocking script.');
+    }
+    const script = Uint8Array.from(unlockingScript.match(/../g) ?? [], (byte) => parseInt(byte, 16));
+    return { inputIndex, unlockingScript: script, sequenceNumber };
+  });
   for (const [key, value] of Object.entries(options)) {
     if (key === 'returnTXIDOnly' && typeof value === 'boolean') continue;
     if (key === 'acceptDelayedBroadcast' && value === true) continue;
     if (key === 'noSend' && value === false) continue;
     throw unsupported('This signAction option is not implemented.');
   }
-  return { reference: draftReference(reference), returnTXIDOnly: options.returnTXIDOnly === true };
+  return { reference: draftReference(reference), callerSpends, returnTXIDOnly: options.returnTXIDOnly === true };
 }
 
 export async function handleBrc100(request, origin, { version, getAuthorizedWallet, requestConnection, createPayment, signPayment, abortPayment }) {

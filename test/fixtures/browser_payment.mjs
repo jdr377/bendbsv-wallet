@@ -6,9 +6,13 @@ export function paymentFixture(publicKeyHex) {
   const publicKey = Buffer.from(publicKeyHex, 'hex');
   const lockingScript = consumer.p2pkhLockScript(consumer.hash160(publicKey).digest).script;
   const output = Buffer.concat([Buffer.from('e80300000000000019', 'hex'), lockingScript]);
+  const callerPrivate = Buffer.from('00'.repeat(31) + '02', 'hex');
+  const callerPublic = consumer.publicKeyFromPrivate(callerPrivate).publicKey;
+  const callerScript = consumer.p2pkhLockScript(consumer.hash160(callerPublic).digest).script;
+  const callerOutput = Buffer.concat([Buffer.from('640000000000000019', 'hex'), callerScript]);
   const funding = Buffer.concat([
-    Buffer.from('0200000001' + '00'.repeat(32) + 'ffffffff03025501ffffffff02', 'hex'),
-    output, output, Buffer.alloc(4),
+    Buffer.from('0200000001' + '00'.repeat(32) + 'ffffffff03025501ffffffff04', 'hex'),
+    output, output, callerOutput, output, Buffer.alloc(4),
   ]);
   const txid = consumer.hash256(funding).digest;
   const sibling = Buffer.alloc(32, 0x99);
@@ -36,6 +40,7 @@ export function paymentFixture(publicKeyHex) {
   const outputScript = Buffer.from('76a914' + 'ab'.repeat(20) + '88ac', 'hex');
   return {
     funding, txid, bump, header, headerId, stateBytes: wallet.encodeWalletState(state),
-    secondOutput: { ...outputState, vout: 1 }, outputScript, displayTxid: Buffer.from(txid).reverse().toString('hex'),
+    secondOutput: { ...outputState, vout: 1 }, thirdOutput: { ...outputState, vout: 3 },
+    callerPrivate, callerPublic, callerScript, outputScript, displayTxid: Buffer.from(txid).reverse().toString('hex'),
   };
 }

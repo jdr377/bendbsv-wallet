@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import * as consumer from '@bendbsv/core/consumer';
 import * as bendWallet from '@bendbsv/core/wallet';
+import { buildMinedBeef } from '../browser.mjs';
 import { paymentFixture } from './fixtures/browser_payment.mjs';
 import { mainnetBlock1HeaderHex } from './fixtures/mainnet_header.mjs';
 import { spawn, spawnSync } from 'node:child_process';
@@ -153,6 +154,7 @@ try {
     assert.match(key, /^(02|03)[a-f0-9]{64}$/);
     const funding = paymentFixture(key);
     const broadcasts = [];
+    let callerSpent = false;
     headerFixture = async ({ sessionId, params }) => {
       const { pathname } = new URL(params.request.url);
       let body;
@@ -165,7 +167,7 @@ try {
       } else if (pathname.endsWith('/arcade/policy')) {
         body = { policy: { miningFee: { satoshis: 100, bytes: 1000 } } };
       } else if (pathname.endsWith('/txo/spends')) {
-        body = {};
+        body = callerSpent ? { [funding.displayTxid + '.2']: '99'.repeat(32) } : {};
       } else if (pathname.endsWith('/beef/' + funding.displayTxid + '/proof')) {
         body = funding.bump;
       } else if (pathname.endsWith('/beef/' + funding.displayTxid + '/tx')) {
@@ -371,6 +373,73 @@ try {
     assert.ok((await evaluate(dapp, call('abortAction', { reference }))).error);
     assert.equal(broadcasts.length, 3);
 
+    const lastState = Uint8Array.from(await evaluate(popup, '(' + updateState + ')(' + JSON.stringify(key) + ')'));
+    const funded = bendWallet.decodeWalletState(lastState);
+    funded.outputs.push(funding.thirdOutput);
+    await evaluate(popup, '(' + updateState + ')(' + JSON.stringify(key) + ',' + JSON.stringify([...bendWallet.encodeWalletState(funded)]) + ')');
+    const caller = {
+      ...args,
+      inputs: [{ outpoint: funding.displayTxid + '.2', inputDescription: 'Caller coin',
+        unlockingScriptLength: 107, sequenceNumber: 0xfffffffe }],
+      inputBEEF: Array.from(buildMinedBeef({ rawTx: funding.funding, bumpBytes: funding.bump })),
+    };
+    const missing = { ...caller, inputs: [{ ...caller.inputs[0], outpoint: funding.displayTxid + '.99' }] };
+    assert.ok((await evaluate(dapp, call('createAction', missing))).error);
+    await startPayment('createAction', caller);
+    const preview = await evaluate(popup, 'document.querySelector("#payment-list").textContent');
+    assert.ok(preview.includes('Caller funding100 sats') && preview.includes('Wallet balance change'));
+    await evaluate(popup, 'document.querySelector("[data-approval=true]").click(); true');
+    const preparedMixed = await evaluate(dapp, 'window.payment');
+    assert.ok(preparedMixed.value, JSON.stringify(preparedMixed));
+    const mixed = preparedMixed.value.signableTransaction;
+    const unpack = async (beef) => {
+      const { Transaction } = await import('/client.js');
+      return Transaction.fromAtomicBEEF(beef).toBinary();
+    };
+    const shape = await evaluate(dapp, '(' + readTransactionShape + ')(' + JSON.stringify(mixed.tx) + ')');
+    assert.deepEqual(shape.inputs, [
+      { txid: funding.displayTxid, vout: 2, sequence: 0xfffffffe },
+      { txid: funding.displayTxid, vout: 3, sequence: 0xffffffff },
+    ]);
+    assert.ok(shape.unlocks.every((script) => script.length === 0));
+    const rawDraft = Uint8Array.from(await evaluate(dapp, '(' + unpack + ')(' + JSON.stringify(mixed.tx) + ')'));
+    const digest = consumer.sighashDigest(rawDraft, {
+      inputIndex: 0, sourceSatoshis: 100n, subscript: funding.callerScript, sighashScope: 0x41,
+    });
+    assert.equal(digest.status, 'ok');
+    const signature = consumer.ecdsaSign(digest.digest, funding.callerPrivate, { lowS: true });
+    assert.equal(signature.status, 'ok');
+    const unlocking = consumer.p2pkhUnlockScript(signature.signature, 0x41, funding.callerPublic);
+    assert.equal(unlocking.status, 'ok');
+    const unlockingScript = Buffer.from(unlocking.script).toString('hex');
+    const sign = (spends) => call('signAction', { reference: mixed.reference, spends });
+    assert.ok((await evaluate(dapp, sign({ 0: { unlockingScript: '00'.repeat(108) } }))).error);
+    assert.ok((await evaluate(dapp, sign({ 0: { unlockingScript, sequenceNumber: 1 } }))).error);
+    assert.ok((await evaluate(dapp, sign({ 1: { unlockingScript } }))).error);
+    await startPayment('signAction', { reference: mixed.reference, spends: { 0: { unlockingScript: '00' } } });
+    await evaluate(popup, 'document.querySelector("[data-approval=true]").click(); true');
+    assert.ok((await evaluate(dapp, 'window.payment')).error);
+    assert.equal(broadcasts.length, 3);
+    await waitPage(popup, 'document.querySelector("[data-approval]") === null');
+    await startPayment('signAction', { reference: mixed.reference, spends: { 0: { unlockingScript } } });
+    callerSpent = true;
+    await evaluate(popup, 'document.querySelector("[data-approval=true]").click(); true');
+    assert.match((await evaluate(dapp, 'window.payment')).error.message, /no longer spendable/);
+    assert.equal(broadcasts.length, 3);
+    callerSpent = false;
+    await waitPage(popup, 'document.querySelector("[data-approval]") === null');
+    await startPayment('signAction', { reference: mixed.reference, spends: { 0: { unlockingScript, sequenceNumber: 0xfffffffe } } });
+    await evaluate(popup, 'document.querySelector("[data-approval=true]").click(); true');
+    const signedCaller = await evaluate(dapp, 'window.payment');
+    assert.ok(signedCaller.value, JSON.stringify(signedCaller));
+    assert.equal(verify(signedCaller.value.tx).status, 'ok');
+    const signedMixed = await evaluate(dapp, '(' + readTransactionShape + ')(' + JSON.stringify(signedCaller.value.tx) + ')');
+    assert.deepEqual({ ...signedMixed, unlocks: [] }, { ...shape, unlocks: [] });
+    assert.equal(signedMixed.unlocks[0], unlockingScript);
+    assert.ok(signedMixed.unlocks[1].length > 0);
+    for (let i = 0; i < 50 && broadcasts.length === 3; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(broadcasts.length, 4);
+
     const records = await evaluate(popup, 'chrome.storage.local.get(null).then(data => ({keys:Object.keys(data).sort(), encrypted:Boolean(data["vault-v1"]?.sealed?.length)}))');
     assert.equal(records.encrypted, true);
     assert.deepEqual(records.keys, ['read-origins-v1', 'vault-v1']);
@@ -381,7 +450,7 @@ try {
     assert.equal((await evaluate(dapp, call('getPublicKey', { identityKey: true }))).value.publicKey, key);
     assert.equal((await evaluate(popup, management('revoke', { origin }))).ok, true);
     assert.match((await evaluate(dapp, call('getPublicKey', { identityKey: true }))).error.message, /connect/i);
-    console.log('BRC100_CHROME_OK discovery=auto identity=ok header=ok outputs=ok origin_grants=ok custody=ok payment=ok decline=ok navigation_cancel=ok outbox_retry=ok deferred_sign=ok deferred_abort=ok durable_reference=ok foreign_reference_denied=ok');
+    console.log('BRC100_CHROME_OK discovery=auto identity=ok header=ok outputs=ok origin_grants=ok custody=ok payment=ok decline=ok navigation_cancel=ok outbox_retry=ok deferred_sign=ok deferred_abort=ok durable_reference=ok foreign_reference_denied=ok mixed_funding=ok caller_script_gates=ok caller_spend_race=ok');
   } finally {
     await cdp('Browser.close').catch(() => {});
     await exited;

@@ -37,7 +37,7 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
     active.set(reference, entry);
     const cancel = () => cancelEntry(entry);
     signal.addEventListener('abort', cancel, { once: true });
-    async function review({ address, description, outputDescription, satoshis, fee }) {
+    async function review({ address, description, outputDescription, satoshis, fee, callerSatoshis }) {
       const currentWallet = await getAuthorizedWallet(origin);
       if (entry.cancelled || currentWallet !== runtime) return false;
       return new Promise((resolve) => {
@@ -45,6 +45,7 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
         entry.preview = {
           reference, origin, address, satoshis: satoshis.toString(), fee: fee.toString(),
           description, outputDescription, phase,
+          ...(callerSatoshis === undefined ? {} : { callerSatoshis: callerSatoshis.toString() }),
         };
       });
     }
@@ -54,6 +55,8 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
       if (error.status === 'insufficient-funds') throw failure(7, 'The wallet has insufficient spendable funds.');
       if (error.status === 'permission-denied') throw failure(1, 'The payment was not approved.');
       if (error.status === 'unknown-reference') throw failure(1, 'The prepared payment is unavailable.');
+      if (error.status === 'bad-argument') throw failure(6, error.message);
+      if (error.status === 'script-invalid') throw failure(4, 'The transaction unlocking script failed verification.');
       if (error.status === 'outpoint-not-spendable') throw failure(1, 'A payment input is no longer spendable.');
       if (['missing-dependency', 'untrusted-anchor'].includes(error.status)) {
         throw failure(1, 'The wallet needs verified funding proofs to make this payment.');
@@ -94,11 +97,11 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
         const options = {
           address: action.address, amountSatoshis: BigInt(action.satoshis), origin, reference,
           peer, version: action.version,
-          reviewPayment: ({ fee }) => review({ ...action, fee }),
+          reviewPayment: ({ fee, callerSatoshis }) => review({ ...action, fee, callerSatoshis }),
         };
         if (action.defer) {
           const draft = await runtime.prepareSendToAddress({
-            ...options, description: action.description, outputDescription: action.outputDescription,
+            ...options, description: action.description, outputDescription: action.outputDescription, callerFunding: action.callerFunding,
           });
           return { signableTransaction: { reference: draft.reference, tx: Array.from(draft.atomicBeef) } };
         }
@@ -110,10 +113,10 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
       });
     },
 
-    sign(runtime, origin, { reference, returnTXIDOnly }, signal) {
+    sign(runtime, origin, { reference, callerSpends, returnTXIDOnly }, signal) {
       return run(runtime, origin, reference, 'sign', signal, async (review) => {
         const result = await runtime.signPreparedSend({
-          reference, origin, reviewPayment: review, includeAtomicBeef: !returnTXIDOnly,
+          reference, origin, reviewPayment: review, includeAtomicBeef: !returnTXIDOnly, callerSpends,
         });
         onQueued(runtime);
         return signedResult(result);

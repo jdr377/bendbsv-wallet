@@ -928,16 +928,18 @@ export declare class WalletRuntime {
   prepareSendToAddress(options: {
     reference: string; address: string; amountSatoshis: bigint; origin: string;
     peer?: WalletNetworkPeer | null; version?: number; description: string; outputDescription: string;
-    reviewPayment: (draft: { fee: bigint; change: bigint }) => boolean | Promise<boolean>;
+    callerFunding?: { inputs: Array<{ txid: Uint8Array; vout: number; unlockingSize: number; sequence: number }>; beef: Uint8Array };
+    reviewPayment: (draft: { fee: bigint; change: bigint; callerSatoshis?: bigint }) => boolean | Promise<boolean>;
   }): Promise<{ reference: string; atomicBeef: Uint8Array }>;
   signPreparedSend(options: {
     reference: string; origin: string; includeAtomicBeef?: boolean;
-    reviewPayment: (draft: { address: string; description: string; outputDescription: string; satoshis: bigint; fee: bigint }) =>
+    callerSpends?: Array<{ inputIndex: number; unlockingScript: Uint8Array; sequenceNumber?: number }>;
+    reviewPayment: (draft: { address: string; description: string; outputDescription: string; satoshis: bigint; fee: bigint; callerSatoshis?: string }) =>
       boolean | Promise<boolean>;
   }): Promise<{ txidHex: string; signedTx: Uint8Array; atomicBeef?: Uint8Array }>;
   abortPreparedSend(options: { reference: string; origin: string }): Promise<void>;
   listPreparedSends(origin?: string): Promise<Array<{
-    reference: string; origin: string; address: string; description: string; fee: string; satoshis: string;
+    reference: string; origin: string; address: string; description: string; outputDescription: string; fee: string; satoshis: string; callerSatoshis?: string;
   }>>;
   startProtectedPaymentMonitor(options?: { intervalMs?: number; onError?: (error: unknown) => void }): () => void;
   createProtectedPayment(options: { address: string; amountSatoshis: bigint; label: string; reference: string; batch?: boolean; peer?: WalletNetworkPeer | null; origin?: string }):
