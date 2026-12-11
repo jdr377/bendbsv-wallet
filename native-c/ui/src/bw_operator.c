@@ -116,6 +116,9 @@ gboolean bw_launch_config_validate(const bw_launch_config *config, gchar **error
 static void ptr_array_free_full(GPtrArray *array, GDestroyNotify free_fn) {
     if (array == NULL)
         return;
+    /* Callers pass plain arrays (no element destructor); the manual loop
+     * is the single release path. Never pass arrays created with
+     * g_ptr_array_new_with_free_func here (double-free). */
     if (free_fn != NULL) {
         for (guint i = 0; i < array->len; i++)
             free_fn(g_ptr_array_index(array, i));

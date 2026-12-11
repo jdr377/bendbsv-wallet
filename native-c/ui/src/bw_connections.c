@@ -140,6 +140,9 @@ static void bw_conn_ptr_array_free_full(GPtrArray *array, GDestroyNotify free_fu
     guint i;
     if (array == NULL)
         return;
+    /* All arrays freed here are plain (no element destructor) so this
+     * manual loop is the single release path. Never pass arrays created
+     * with g_ptr_array_new_with_free_func (double-free). */
     if (free_func != NULL) {
         for (i = 0; i < array->len; i++)
             free_func(g_ptr_array_index(array, i));
@@ -446,14 +449,14 @@ static bw_review *review_dup(const bw_review *review) {
     copy->expires_at_ms = review->expires_at_ms;
     copy->import_txid = g_strdup(review->import_txid);
     if (review->outputs != NULL) {
-        copy->outputs = g_ptr_array_new_with_free_func((GDestroyNotify)bw_review_output_free);
+        copy->outputs = g_ptr_array_new() /* plain; released by bw_review_free's manual loop */;
         for (i = 0; i < review->outputs->len; i++)
             g_ptr_array_add(
                 copy->outputs,
                 review_output_dup((const bw_review_output *)g_ptr_array_index(review->outputs, i)));
     }
     if (review->publications != NULL) {
-        copy->publications = g_ptr_array_new_with_free_func(g_free);
+        copy->publications = g_ptr_array_new(); /* plain; see outputs note above */
         for (i = 0; i < review->publications->len; i++)
             g_ptr_array_add(copy->publications,
                             g_strdup((const gchar *)g_ptr_array_index(review->publications, i)));
@@ -1323,7 +1326,7 @@ static void on_snapshot(bw_client *client, gboolean ok, const gchar *code, const
 
     if (state->pending != NULL)
         bw_conn_ptr_array_free_full(state->pending, (GDestroyNotify)bw_pending_origin_free);
-    state->pending = g_ptr_array_new_with_free_func((GDestroyNotify)bw_pending_origin_free);
+    state->pending = g_ptr_array_new() /* plain; freed via bw_conn_ptr_array_free_full */;
     if (snapshot->pending_origins != NULL) {
         for (i = 0; i < snapshot->pending_origins->len; i++) {
             bw_pending_origin *copy = pending_dup(
@@ -1334,7 +1337,7 @@ static void on_snapshot(bw_client *client, gboolean ok, const gchar *code, const
     }
     if (state->grants != NULL)
         bw_conn_ptr_array_free_full(state->grants, g_free);
-    state->grants = g_ptr_array_new_with_free_func(g_free);
+    state->grants = g_ptr_array_new(); /* plain; freed via bw_conn_ptr_array_free_full */
     if (snapshot->grants != NULL) {
         for (i = 0; i < snapshot->grants->len; i++)
             g_ptr_array_add(state->grants,
@@ -1342,7 +1345,7 @@ static void on_snapshot(bw_client *client, gboolean ok, const gchar *code, const
     }
     if (state->reviews != NULL)
         bw_conn_ptr_array_free_full(state->reviews, (GDestroyNotify)bw_review_free);
-    state->reviews = g_ptr_array_new_with_free_func((GDestroyNotify)bw_review_free);
+    state->reviews = g_ptr_array_new() /* plain; freed via bw_conn_ptr_array_free_full */;
     if (snapshot->reviews != NULL) {
         for (i = 0; i < snapshot->reviews->len; i++) {
             bw_review *copy =
@@ -1413,7 +1416,7 @@ static void on_history_page(bw_client *client, gboolean ok, const gchar *code, c
     offset = ctx->offset;
     total = page->total;
     if (ctx->accum == NULL)
-        ctx->accum = g_ptr_array_new_with_free_func((GDestroyNotify)bw_history_entry_free);
+        ctx->accum = g_ptr_array_new() /* plain; freed via bw_conn_ptr_array_free_full */;
     if (page->entries != NULL) {
         for (i = 0; i < page->entries->len; i++) {
             const bw_history_entry *entry =
@@ -1455,7 +1458,7 @@ static void start_outbox_fetch(bw_conn_state *state) {
     if (state == NULL || state->client == NULL || state->history_inflight)
         return;
     ctx = ctx_new(state->root, state);
-    ctx->accum = g_ptr_array_new_with_free_func((GDestroyNotify)bw_history_entry_free);
+    ctx->accum = g_ptr_array_new() /* plain; freed via bw_conn_ptr_array_free_full */;
     ctx->scanned = 0;
     ctx->offset = 0;
     g_clear_object(&state->history_cancel);

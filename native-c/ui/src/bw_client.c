@@ -899,8 +899,10 @@ static void invoke_callback_simple(bw_op_kind kind, bw_client *client, bw_any_ca
 
 /* Invoke one detached waiter exactly once. The waiter is freed before the
  * user callback runs (its callback/user/kind are copied out); a freshly
- * parsed payload is handed to the callback and freed right after it
- * returns, per the bw_operator.h ownership rule. */
+ * parsed payload is handed to the callback OWNED BY THE CALLER, per the
+ * bw_operator.h ownership rule (the caller frees it with the matching
+ * bw_*_free after rendering/copying). The client frees the payload only
+ * when no callback was registered to take ownership. */
 static void invoke_waiter_detached(bw_waiter *waiter, gboolean ok, const gchar *code,
                                    const gchar *message, JsonNode *result_node) {
     bw_client *client = waiter->client;
@@ -988,36 +990,49 @@ static void invoke_waiter_detached(bw_waiter *waiter, gboolean ok, const gchar *
     waiter_cleanup_resources(waiter);
     g_free(waiter);
 
+    gboolean invoked = FALSE;
     switch (kind) {
     case BW_OP_HELLO:
-        if (callback.hello != NULL)
+        if (callback.hello != NULL) {
+            invoked = TRUE;
             callback.hello(client, final_ok, final_code, final_message, (const bw_hello *)payload,
                            user);
+        }
         break;
     case BW_OP_SNAPSHOT:
     case BW_OP_REFRESH:
-        if (callback.snapshot != NULL)
+        if (callback.snapshot != NULL) {
+            invoked = TRUE;
             callback.snapshot(client, final_ok, final_code, final_message,
                               (const bw_snapshot *)payload, user);
+        }
         break;
     case BW_OP_HISTORY:
-        if (callback.history != NULL)
+        if (callback.history != NULL) {
+            invoked = TRUE;
             callback.history(client, final_ok, final_code, final_message,
                              (const bw_history_page *)payload, user);
+        }
         break;
     case BW_OP_SEND_DRAFT:
-        if (callback.review != NULL)
+        if (callback.review != NULL) {
+            invoked = TRUE;
             callback.review(client, final_ok, final_code, final_message, (const bw_review *)payload,
                             user);
+        }
         break;
     default:
-        if (callback.op_result != NULL)
+        if (callback.op_result != NULL) {
+            invoked = TRUE;
             callback.op_result(client, final_ok, final_code, final_message,
                                (const bw_op_result *)payload, user);
+        }
         break;
     }
 
-    if (payload != NULL) {
+    /* Caller-owned payload: freed by the callback. Only when nobody was
+     * invoked to take ownership does the client free it here. */
+    if (!invoked && payload != NULL) {
         switch (kind) {
         case BW_OP_HELLO:
             bw_hello_free((bw_hello *)payload);
@@ -1745,8 +1760,8 @@ static void on_stop_shutdown_done(bw_client *client, gboolean ok, const gchar *c
                                   const gchar *message, const bw_op_result *result, gpointer user) {
     (void)code;
     (void)message;
-    (void)result;
     (void)user;
+    bw_op_result_free((bw_op_result *)result); /* caller-owned payload */
     if (client == NULL)
         return;
     if (!ok && client->subprocess != NULL && !client->wait_done)

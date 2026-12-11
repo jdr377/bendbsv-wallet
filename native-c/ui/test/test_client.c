@@ -92,6 +92,7 @@ static void hello_cb(bw_client *client, gboolean ok, const gchar *code, const gc
         result->s2 = g_strdup(hello->wallet_version);
         result->n1 = (guint64)hello->protocol_version;
         result->count = hello->capabilities != NULL ? hello->capabilities->len : 0;
+        bw_hello_free((bw_hello *)hello); /* caller-owned payload */
     }
 }
 
@@ -109,6 +110,7 @@ static void snapshot_cb(bw_client *client, gboolean ok, const gchar *code, const
         result->n4 = snapshot->tip_height;
         result->flag = snapshot->balances_available;
         result->flag2 = snapshot->tip_available;
+        bw_snapshot_free((bw_snapshot *)snapshot); /* caller-owned payload */
     }
 }
 
@@ -121,6 +123,7 @@ static void history_cb(bw_client *client, gboolean ok, const gchar *code, const 
         result->n1 = page->total;
         result->count = page->entries != NULL ? page->entries->len : 0;
         result->flag = page->truncated;
+        bw_history_page_free((bw_history_page *)page); /* caller-owned payload */
     }
 }
 
@@ -133,6 +136,7 @@ static void op_result_cb(bw_client *client, gboolean ok, const gchar *code, cons
         record->flag = result->flag;
         record->s1 = g_strdup(result->origin != NULL ? result->origin : result->ticket);
         record->s2 = g_strdup(result->txid);
+        bw_op_result_free((bw_op_result *)result); /* caller-owned payload */
     }
 }
 

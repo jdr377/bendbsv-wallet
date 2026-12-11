@@ -688,8 +688,10 @@ static void diag_on_hello(bw_client *client, gboolean ok, const gchar *code, con
     (void)code;
     (void)message;
     bw_diag_refresh_ctx *ctx = (bw_diag_refresh_ctx *)user;
-    if (ctx == NULL)
+    if (ctx == NULL) {
+        bw_hello_free((bw_hello *)hello); /* caller-owned payload */
         return;
+    }
     bw_diag_state *state = diag_state(ctx->view);
     /* Generation + a live client identify a current request; the client
      * argument passed to the callback is not required to match (stub
@@ -698,6 +700,7 @@ static void diag_on_hello(bw_client *client, gboolean ok, const gchar *code, con
     gboolean current =
         (state != NULL && state->generation == ctx->generation && state->client != NULL);
     if (!current) {
+        bw_hello_free((bw_hello *)hello); /* caller-owned payload */
         diag_refresh_ctx_free(ctx);
         return;
     }
@@ -705,6 +708,7 @@ static void diag_on_hello(bw_client *client, gboolean ok, const gchar *code, con
         diag_apply_hello(state, hello);
         diag_update_info_grid(state);
     }
+    bw_hello_free((bw_hello *)hello); /* caller-owned payload */
     /* Snapshot is authoritative for health fields; hello failure alone
      * does not block it, and capabilities simply stay Unknown/retained. */
     bw_client_snapshot(state->client, ctx->cancellable, diag_on_snapshot, ctx);
@@ -714,8 +718,10 @@ static void diag_on_snapshot(bw_client *client, gboolean ok, const gchar *code,
                              const gchar *message, const bw_snapshot *snapshot, gpointer user) {
     (void)client;
     bw_diag_refresh_ctx *ctx = (bw_diag_refresh_ctx *)user;
-    if (ctx == NULL)
+    if (ctx == NULL) {
+        bw_snapshot_free((bw_snapshot *)snapshot); /* caller-owned payload */
         return;
+    }
     bw_diag_state *state = diag_state(ctx->view);
     gboolean current = (state != NULL && state->generation == ctx->generation);
 
@@ -738,6 +744,7 @@ static void diag_on_snapshot(bw_client *client, gboolean ok, const gchar *code,
         diag_update_info_grid(state);
         diag_update_status(state);
     }
+    bw_snapshot_free((bw_snapshot *)snapshot); /* caller-owned payload */
     diag_refresh_ctx_free(ctx);
 }
 

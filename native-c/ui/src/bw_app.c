@@ -294,6 +294,7 @@ static void snapshot_cb(bw_client *client, gboolean ok, const gchar *code, const
             set_status_error(state, code, ctx->is_refresh);
         }
     }
+    bw_snapshot_free((bw_snapshot *)snapshot); /* caller-owned payload */
     req_ctx_finish(ctx, state);
 }
 
@@ -319,6 +320,7 @@ static void hello_cb(bw_client *client, gboolean ok, const gchar *code, const gc
          * chrome labels reflect the hello instance when one is known. */
         issue_snapshot_req(state, FALSE);
     }
+    bw_hello_free((bw_hello *)hello); /* caller-owned payload */
     req_ctx_finish(ctx, state);
 }
 
