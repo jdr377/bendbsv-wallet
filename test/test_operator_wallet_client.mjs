@@ -135,13 +135,86 @@ async function waitUntil(predicate, description, timeoutMs = 10000) {
   throw new Error('Timed out waiting for ' + description);
 }
 
-function startChrome() {
-  const chrome = spawn(chromeBin, [
-    '--headless=new', '--no-first-run', '--disable-sync', '--disable-gpu', '--remote-debugging-pipe',
-    '--user-data-dir=' + path.join(temporary, 'chrome'), 'about:blank',
-  ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: true });
+async function startChrome() {
+  // Transport: WebSocket CDP when the Node runtime provides a global
+  // WebSocket (Node >= 22), else the fd pipe. The WS transport is
+  // required on Windows hosts: recent Chrome exits its launcher process
+  // immediately there, orphaning the browser, which kills pipe-fd CDP
+  // but leaves --remote-debugging-port fully functional. `exited`
+  // resolves when the transport closes (or the launcher exits in pipe
+  // mode); cleanup races it with a timeout either way.
+  const userDataDir = path.join(temporary, 'chrome');
   const pending = new Map();
   let id = 0;
+  let exitedResolve;
+  const exited = new Promise((resolve) => { exitedResolve = resolve; });
+  const settle = (frame) => {
+    const waiter = pending.get(frame?.id);
+    if (!waiter) return;
+    clearTimeout(waiter.timer);
+    pending.delete(frame.id);
+    if (frame.error) waiter.reject(new Error(frame.error.message));
+    else waiter.resolve(frame.result);
+  };
+  const failAll = (message) => {
+    for (const { timer, reject } of pending.values()) {
+      clearTimeout(timer);
+      reject(new Error(message));
+    }
+    pending.clear();
+  };
+  const mkCdp = (send) => (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    const sequence = ++id;
+    const timer = setTimeout(() => {
+      pending.delete(sequence);
+      reject(new Error('Chrome command timed out: ' + method));
+    }, 12000);
+    pending.set(sequence, { resolve, reject, timer });
+    try {
+      send(JSON.stringify({ id: sequence, method, params, sessionId }));
+    } catch (error) {
+      clearTimeout(timer);
+      pending.delete(sequence);
+      reject(error);
+    }
+  });
+
+  if (typeof WebSocket === 'function') {
+    const chrome = spawn(chromeBin, [
+      '--headless=new', '--no-first-run', '--disable-sync', '--disable-gpu',
+      '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
+      '--user-data-dir=' + userDataDir, 'about:blank',
+    ], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    let stderrTail = '';
+    chrome.stderr.on('data', (chunk) => { stderrTail = (stderrTail + chunk).slice(-4096); });
+    chrome.once('exit', () => exitedResolve());
+    chrome.once('error', () => exitedResolve());
+    const portFile = path.join(userDataDir, 'DevToolsActivePort');
+    let info;
+    try {
+      info = await waitUntil(async () => {
+        try {
+          const lines = (await readFile(portFile, 'utf8')).trim().split('\n');
+          return lines.length >= 2 ? lines : null;
+        } catch { return null; }
+      }, 'Chrome DevToolsActivePort file', 20000);
+    } catch (error) {
+      throw new Error(error.message + '; chrome stderr tail: ' + stderrTail.slice(-800));
+    }
+    const ws = new WebSocket(`ws://127.0.0.1:${info[0]}${info[1]}`);
+    await new Promise((resolve, reject) => {
+      ws.onopen = resolve;
+      ws.onerror = () => reject(new Error('Chrome WebSocket connect failed; stderr tail: ' + stderrTail.slice(-800)));
+    });
+    ws.onmessage = (event) => { try { settle(JSON.parse(String(event.data))); } catch { /* ignore non-JSON frames */ } };
+    ws.onclose = () => { failAll('Chrome WebSocket closed'); exitedResolve(); };
+    return { chrome, cdp: mkCdp((text) => ws.send(text)), exited, close: async () => { try { ws.close(); } catch { /* already closed */ } } };
+  }
+
+  const chrome = spawn(chromeBin, [
+    '--headless=new', '--no-first-run', '--disable-sync', '--disable-gpu', '--remote-debugging-pipe',
+    '--user-data-dir=' + userDataDir, 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: true });
   let buffer = '';
   const read = chrome.stdio[4].setEncoding('utf8');
   read.on('data', (data) => {
@@ -150,31 +223,16 @@ function startChrome() {
     while ((end = buffer.indexOf('\0')) !== -1) {
       const frame = JSON.parse(buffer.slice(0, end));
       buffer = buffer.slice(end + 1);
-      const waiter = pending.get(frame.id);
-      if (!waiter) continue;
-      clearTimeout(waiter.timer);
-      pending.delete(frame.id);
-      if (frame.error) waiter.reject(new Error(frame.error.message));
-      else waiter.resolve(frame.result);
+      settle(frame);
     }
   });
-  chrome.once('exit', () => {
-    for (const { timer, reject } of pending.values()) {
-      clearTimeout(timer);
-      reject(new Error('Chrome exited'));
-    }
-    pending.clear();
-  });
-  const cdp = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
-    const sequence = ++id;
-    const timer = setTimeout(() => {
-      pending.delete(sequence);
-      reject(new Error('Chrome command timed out: ' + method));
-    }, 12000);
-    pending.set(sequence, { resolve, reject, timer });
-    chrome.stdio[3].write(JSON.stringify({ id: sequence, method, params, sessionId }) + '\0');
-  });
-  return { chrome, cdp };
+  chrome.once('exit', () => { failAll('Chrome exited'); exitedResolve(); });
+  return {
+    chrome,
+    cdp: mkCdp((text) => chrome.stdio[3].write(text + '\0')),
+    exited,
+    close: async () => {},
+  };
 }
 
 async function browserPage(cdp, origin) {
@@ -333,13 +391,31 @@ try {
   const port = operatorPort ?? await pickFreePort();
   baseUrl = 'http://127.0.0.1:' + port;
   stderrLogStream = createWriteStream(path.join(temporary, 'endpoint-stderr.log'));
-  {
+  const fixtureFile = (file, contents) => native('python3', [
+    '-c', 'import sys, pathlib; pathlib.Path(sys.argv[1]).write_text(sys.stdin.read())', file,
+  ], contents);
+  const broadcaster = directory + '/broadcaster';
+  const broadcastAttempts = directory + '/broadcaster-attempts';
+  const broadcastMode = directory + '/broadcaster-mode';
+  fixtureFile(broadcaster, [
+    '#!/usr/bin/env python3',
+    'import pathlib, sys',
+    'data = sys.stdin.buffer.read()',
+    'pathlib.Path(' + JSON.stringify(broadcastAttempts) + ').open("a").write(sys.argv[1] + " " + data.hex() + "\\n")',
+    'mode = pathlib.Path(' + JSON.stringify(broadcastMode) + ')',
+    'sys.exit(1 if mode.exists() and mode.read_text().strip() == "fail" else 0)',
+  ].join('\n'));
+  native('chmod', ['700', broadcaster]);
+  const readAttempts = () => {
+    try { return native('cat', [broadcastAttempts]); } catch { return ''; }
+  };
+  async function startOperator(extraArgs = []) {
     const [program, args] = nativeArgs(endpoint,
-      ['serve-operator', walletDir, worker, fixtureArchive, archiveDir, String(port)]);
-    service = spawn(program, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-  }
-  let stdoutBuffer = '';
-  service.stdout.setEncoding('utf8').on('data', (chunk) => {
+      ['serve-operator', walletDir, worker, fixtureArchive, archiveDir, String(port), ...extraArgs]);
+    const svc = spawn(program, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    service = svc;
+    let stdoutBuffer = '';
+    svc.stdout.setEncoding('utf8').on('data', (chunk) => {
     stdoutBuffer += chunk;
     let end;
     while ((end = stdoutBuffer.indexOf('\n')) !== -1) {
@@ -378,8 +454,10 @@ try {
     const result = await rawRequest(baseUrl, 'getVersion', first).catch(() => null);
     return result?.status === 200 && result.body[0] === 0;
   }, 'wallet HTTP endpoint on host loopback');
+  }
+  await startOperator();
 
-  browser = startChrome();
+  browser = await startChrome();
   const firstPage = await browserPage(browser.cdp, first);
   const secondPage = await browserPage(browser.cdp, second);
   const connect = () => `import('/client.js').then(({ WalletClient, WalletWireTransceiver, HTTPWalletWire, Transaction }) => {
@@ -401,6 +479,13 @@ try {
     })`;
   await firstPage(connect());
   await secondPage(connect());
+
+  async function restartOperator(extraArgs = []) {
+    try { await operatorOk('shutdown', {}, 3000); } catch { /* stopOperator below is the backstop */ }
+    await stopOperator(walletDir).catch(() => {});
+    await startOperator(extraArgs);
+    await firstPage(connect());
+  }
 
   const invoke = (method, args) => 'call(' + JSON.stringify(method) + ',' + JSON.stringify(args) + ')';
 
@@ -428,11 +513,17 @@ try {
   // --- review decisions through the operator channel -----------------------
   const seenTickets = new Set();
   async function waitForNewReview(description) {
-    return waitUntil(async () => {
-      const snapshot = await operatorOk('snapshot');
-      const review = (snapshot.reviews ?? []).find((entry) => !seenTickets.has(entry.ticket));
-      return review ?? null;
-    }, description, 15000);
+    try {
+      return await waitUntil(async () => {
+        const snapshot = await operatorOk('snapshot');
+        const review = (snapshot.reviews ?? []).find((entry) => !seenTickets.has(entry.ticket));
+        return review ?? null;
+      }, description, 15000);
+    } catch (error) {
+      let waiting = null;
+      try { waiting = await firstPage('waiting'); } catch { /* page may be gone */ }
+      throw new Error(error.message + '; browser waiting=' + JSON.stringify(waiting));
+    }
   }
   async function decideReview(review, approve) {
     seenTickets.add(review.ticket);
@@ -544,6 +635,119 @@ try {
     spendable_sats: '776', held_sats: '0', reserved_sats: '0', output_count: 3,
   }, 'post-sign balances must reflect spent source, verified change, unsignable basket');
 
+  // --- held-batch publication through the operator channel -----------------
+  await restartOperator([broadcaster]);
+  const recipientScript = desktop.recipients[0].script;
+  const holdParent = {
+    description: 'Held parent', version: 2,
+    outputs: [{ satoshis: 100, lockingScript: recipientScript, outputDescription: 'Held parent' }],
+    options: { noSend: true, randomizeOutputs: false },
+  };
+  await firstPage('window.waiting = ' + invoke('createAction', holdParent) + '; true');
+  const parentReview = await waitForNewReview('held parent signing review');
+  assert.equal(parentReview.kind, 'signing');
+  assert.equal(parentReview.no_send, true);
+  await decideReview(parentReview, true);
+  const parent = await firstPage('waiting');
+  assert.ok(parent.value?.txid && parent.value?.noSendChange?.[0], JSON.stringify(parent));
+  await waitUntil(async () => {
+    const h = await operatorOk('history', { offset: 0, limit: 200 });
+    return h.entries.some((e) => e.txid === parent.value.txid && e.kind === 'outbox' &&
+      e.status === 'held') || null;
+  }, 'held parent in operator history', 15000);
+
+  const holdChild = {
+    ...holdParent, description: 'Held child',
+    outputs: [{ satoshis: 90, lockingScript: recipientScript, outputDescription: 'Held child' }],
+    options: { noSend: true, noSendChange: parent.value.noSendChange, randomizeOutputs: false },
+  };
+  await firstPage('window.waiting = ' + invoke('createAction', holdChild) + '; true');
+  const childReview = await waitForNewReview('held child signing review');
+  assert.equal(childReview.kind, 'signing');
+  await decideReview(childReview, true);
+  const child = await firstPage('waiting');
+  assert.ok(child.value?.txid, JSON.stringify(child));
+
+  // Restart like the sibling held-batch flow does before publishing:
+  // held state is durable, and the batch is evaluated fresh.
+  await restartOperator([broadcaster]);
+
+  // Publishing the child alone must be rejected before any review exists.
+  const childOnly = await firstPage(invoke('createAction', {
+    description: 'Publish held batch',
+    options: { sendWith: [child.value.txid], acceptDelayedBroadcast: false },
+  }));
+  assert.equal(childOnly.error?.code, 6, JSON.stringify(childOnly));
+
+  await firstPage('window.waiting = ' + invoke('createAction', {
+    description: 'Publish held batch',
+    options: { sendWith: [child.value.txid, parent.value.txid], acceptDelayedBroadcast: false },
+  }) + '; true');
+  const publicationReview = await waitForNewReview('publication review for held batch');
+  assert.equal(publicationReview.kind, 'publication');
+  assert.deepEqual(new Set(publicationReview.publications),
+    new Set([child.value.txid, parent.value.txid]),
+    'publication review must list the exact batch');
+  await decideReview(publicationReview, true);
+  const published = await firstPage('waiting');
+  assert.deepEqual(published.value, { sendWithResults: [
+    { txid: child.value.txid, status: 'unproven' },
+    { txid: parent.value.txid, status: 'unproven' },
+  ] }, 'batch publication results: peer acks are unproven, never confirmed');
+  await waitUntil(async () => {
+    const h = await operatorOk('history', { offset: 0, limit: 200 });
+    const byId = Object.fromEntries(
+      h.entries.filter((e) => e.kind === 'outbox').map((e) => [e.txid, e]));
+    return (byId[parent.value.txid]?.status === 'submitted' &&
+      byId[child.value.txid]?.status === 'submitted') ? byId : null;
+  }, 'held batch submitted in operator history', 20000);
+  assert.ok(readAttempts().includes(parent.value.txid), 'broadcaster saw the parent');
+  assert.ok(readAttempts().includes(child.value.txid), 'broadcaster saw the child');
+
+  // --- outbox status across a detached-proof reorg -------------------------
+  // Sign a probe payment against a failing broadcaster (queued -> retrying),
+  // then detach its funding proof: after a restart the entry must stay
+  // retrying with NO new broadcast attempt while the proof is detached.
+  fixtureFile(broadcastMode, 'fail');
+  const probe = {
+    description: 'Reorg probe payment', version: 2,
+    outputs: [{ satoshis: 50, lockingScript: recipientScript, outputDescription: 'Reorg probe' }],
+    options: { randomizeOutputs: false },
+  };
+  await firstPage('window.waiting = ' + invoke('createAction', probe) + '; true');
+  const probeReview = await waitForNewReview('reorg probe signing review');
+  await decideReview(probeReview, true);
+  const probeResult = await firstPage('waiting');
+  assert.ok(probeResult.value?.txid, JSON.stringify(probeResult));
+  const probeTxid = probeResult.value.txid;
+  const probeEntry = async () => {
+    const h = await operatorOk('history', { offset: 0, limit: 200 });
+    return h.entries.find((e) => e.txid === probeTxid && e.kind === 'outbox') ?? null;
+  };
+  await waitUntil(async () => {
+    const e = await probeEntry();
+    return e?.status === 'retrying' && e.attempts >= 1 ? e : null;
+  }, 'probe tx retrying after failed broadcast', 20000);
+  const probeAttemptsBefore = () =>
+    readAttempts().split('\n').filter((l) => l.startsWith(probeTxid)).length;
+  assert.equal(probeAttemptsBefore(), 1, 'exactly one failed broadcast attempt before reorg');
+
+  fixtureFile(broadcastMode, 'accept');
+  fixtureFile(detachedHeader, fixture.replacement.header);
+  await restartOperator([broadcaster]);
+  await new Promise((resolve) => setTimeout(resolve, 3500));
+  const detachedEntry = await probeEntry();
+  assert.equal(detachedEntry?.status, 'retrying',
+    'detached proof keeps probe retrying: ' + JSON.stringify(detachedEntry));
+  assert.equal(probeAttemptsBefore(), 1, 'no broadcast attempt while proof is detached');
+
+  native('rm', ['--', detachedHeader]);
+  await waitUntil(async () => {
+    const e = await probeEntry();
+    return e?.status === 'submitted' ? e : null;
+  }, 'probe tx submitted after proof restored', 25000);
+  assert.ok(probeAttemptsBefore() >= 2, 'delivery resumed after proof restored');
+
   // --- revoke through operator -> authentication gone ----------------------
   const revokeResult = await operatorOk('revoke', { origin: first });
   assert.equal(revokeResult.revoked, true);
@@ -552,16 +756,18 @@ try {
   const finalSnapshot = await operatorOk('snapshot');
   assert.ok(!(finalSnapshot.grants ?? []).includes(first), 'revoked origin absent from operator snapshot grants');
 
-  console.log('OPERATOR_WALLET_CLIENT_OK transport=operator+http exact_origin_grant=ok similar_origin_denied=ok import_review=ok draft_reject=ok draft_approve=ok signing_approve=ok outbox_history=ok revoke=ok');
+  console.log('OPERATOR_WALLET_CLIENT_OK transport=operator+http exact_origin_grant=ok similar_origin_denied=ok import_review=ok draft_reject=ok draft_approve=ok signing_approve=ok outbox_history=ok held_batch_publication=ok reorg_outbox_status=ok revoke=ok');
 } catch (error) {
   failure = error;
   console.error('OPERATOR_WALLET_CLIENT_FAILED: ' + (error?.stack ?? error));
   if (operatorStderr) console.error('endpoint stderr tail:\n' + operatorStderr.slice(-2000));
 } finally {
   if (browser) {
-    const exited = once(browser.chrome, 'exit').catch(() => []);
-    await browser.cdp('Browser.close').catch(() => browser.chrome.kill());
-    await exited;
+    await browser.cdp('Browser.close').catch(() => {});
+    if (browser.close) await browser.close().catch(() => {});
+    try { browser.chrome.kill(); } catch { /* launcher may already be gone */ }
+    await Promise.race([browser.exited, new Promise((resolve) => setTimeout(resolve, 5000))])
+      .catch(() => {});
   }
   if (directory) {
     if (service && service.exitCode === null && service.signalCode === null) {
