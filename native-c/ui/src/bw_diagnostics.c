@@ -25,10 +25,16 @@
  *     upper and digit becomes "[REDACTED]".
  * Output is capped at 4096 bytes on a UTF-8 boundary.
  *
- * Known gaps (deliberate): a bare BIP39 mnemonic or bare private key with
- * no keyword label is not reliably detectable without large false-positive
- * rates, and a keyword-labelled mnemonic only redacts its first token;
- * rule 3/4 still catch long unlabeled hex/base64-shaped blobs.
+ * Multi-word secrets: a keyword value followed by >= 4 more lowercase
+ * words is redacted as a whole sequence (up to 24 words), and a bare run
+ * of >= 8 consecutive lowercase words is redacted as mnemonic-shaped.
+ *
+ * Known gaps (deliberate): a bare private key with no keyword label is
+ * not reliably detectable without large false-positive rates; rules 3/4
+ * still catch long unlabeled hex/base64-shaped blobs. The support export
+ * therefore contains NO log text at all — only structured per-event
+ * metadata (sequence, byte length, redaction counts) plus allowlisted
+ * version/health fields — so no unredacted remainder can ride along.
  *
  * Store bounds: max 200 lines and 65536 bytes total; oldest lines are
  * dropped and counted. Pause freezes the *view* only — lines keep being
@@ -159,6 +165,36 @@ gchar *bw_diag_redact_line(const gchar *line) {
         guchar c = (guchar)clean[i];
         gboolean word_start = (i == 0 || !diag_is_ascii_alnum((guchar)clean[i - 1]));
 
+        if (word_start && clean[i] >= 'a' && clean[i] <= 'z') {
+            /* Bare mnemonic-shaped run: >= 8 consecutive lowercase words
+             * (2-10 chars each, single-space separated) is redacted as a
+             * whole. Ordinary log sentences break the run with capitals,
+             * digits or punctuation long before eight words. */
+            gsize j = i;
+            guint words = 0;
+            gsize run_end = i;
+            while (j < len) {
+                gsize ws = j;
+                while (j < len && clean[j] >= 'a' && clean[j] <= 'z')
+                    j++;
+                if (j - ws < 2 || j - ws > 10)
+                    break;
+                words++;
+                run_end = j;
+                if (j < len && clean[j] == ' ' && j + 1 < len && clean[j + 1] >= 'a' &&
+                    clean[j + 1] <= 'z') {
+                    j++;
+                    continue;
+                }
+                break;
+            }
+            if (words >= 8) {
+                diag_append_bounded(out, "[REDACTED]", strlen("[REDACTED]"));
+                i = run_end;
+                continue;
+            }
+        }
+
         if (word_start) {
             gsize klen = diag_keyword_length(clean + i);
             if (klen > 0) {
@@ -208,6 +244,25 @@ gchar *bw_diag_redact_line(const gchar *line) {
                             if (e > k)
                                 vend = e;
                         }
+                    }
+                    if (opening_quote == 0) {
+                        /* Mnemonic tail: a keyword value followed by >= 4 more
+                         * lowercase words is a multi-word secret — redact the
+                         * whole sequence (up to 24 words), not just word one. */
+                        gsize ext = vend;
+                        guint extra = 0;
+                        while (extra < 23 && ext < len && clean[ext] == ' ') {
+                            gsize ws = ext + 1;
+                            gsize we = ws;
+                            while (we < len && clean[we] >= 'a' && clean[we] <= 'z')
+                                we++;
+                            if (we - ws < 2 || we - ws > 10)
+                                break;
+                            extra++;
+                            ext = we;
+                        }
+                        if (extra >= 4)
+                            vend = ext;
                     }
                     diag_append_bounded(out, clean + i, vstart - i);
                     diag_append_bounded(out, "[REDACTED]", strlen("[REDACTED]"));
@@ -341,9 +396,23 @@ gchar *bw_diag_store_filtered_text(const GQueue *store, const gchar *filter) {
     return g_string_free(out, FALSE);
 }
 
-/* Allowlist bundle: caller-supplied header block (versions/health fields
- * only), then every stored line, capped at BW_DIAG_MAX_EXPORT_BYTES with
- * an explicit truncation marker inside the reserve budget. */
+static guint diag_count_substr(const gchar *text, const gchar *needle) {
+    guint count = 0;
+    gsize nlen = strlen(needle);
+    const gchar *p = text;
+    while ((p = strstr(p, needle)) != NULL) {
+        count++;
+        p += nlen;
+    }
+    return count;
+}
+
+/* Structured allowlist bundle: caller-supplied header block (versions/
+ * health fields only), then per-event METADATA derived from the stored
+ * redacted lines (sequence, byte length, redaction counts). Log text
+ * itself is NEVER exported: redaction is a display aid, not a secrecy
+ * boundary, and arbitrary helper stderr (e.g. an unlabelled multi-word
+ * mnemonic) must not be able to ride along in a support bundle. */
 gchar *bw_diag_build_support_bundle(const gchar *header_block, const GQueue *store) {
     GString *out = g_string_sized_new(8192);
 
@@ -363,23 +432,38 @@ gchar *bw_diag_build_support_bundle(const gchar *header_block, const GQueue *sto
             g_string_append_c(out, '\n');
     }
 
-    g_string_append(out, "--- BEGIN REDACTED LOGS ---\n");
+    g_string_append(out, "--- BEGIN LOG METADATA (structured; log text is not exported) ---\n");
     gboolean truncated = FALSE;
+    guint64 seq = 0, total_redactions = 0, total_hex = 0;
+    gsize total_bytes = 0;
     if (store != NULL) {
         for (GList *link = store->head; link != NULL; link = link->next) {
             const gchar *line = (const gchar *)link->data;
-            gsize need = strlen(line) + 1;
-            if (out->len + need + 256 > BW_DIAG_MAX_EXPORT_BYTES) {
+            guint redactions = diag_count_substr(line, "[REDACTED]");
+            guint hex_redactions = diag_count_substr(line, "[REDACTED-HEX]");
+            char event_line[160];
+            int event_len = g_snprintf(event_line, sizeof event_line,
+                                       "event seq=%" G_GUINT64_FORMAT " bytes=%zu redactions=%u "
+                                       "hex_redactions=%u\n",
+                                       seq + 1, strlen(line), redactions, hex_redactions);
+            if (event_len < 0 || out->len + (gsize)event_len + 256 > BW_DIAG_MAX_EXPORT_BYTES) {
                 truncated = TRUE;
                 break;
             }
-            g_string_append(out, line);
-            g_string_append_c(out, '\n');
+            g_string_append(out, event_line);
+            seq++;
+            total_redactions += redactions;
+            total_hex += hex_redactions;
+            total_bytes += strlen(line);
         }
     }
+    g_string_append_printf(out,
+                           "events=%" G_GUINT64_FORMAT " redactions=%" G_GUINT64_FORMAT
+                           " hex_redactions=%" G_GUINT64_FORMAT " stored_log_bytes=%zu\n",
+                           seq, total_redactions, total_hex, total_bytes);
     if (truncated)
-        g_string_append(out, "[Log truncated: support bundle capped at 131072 bytes]\n");
-    g_string_append(out, "--- END REDACTED LOGS ---\n");
+        g_string_append(out, "[Metadata truncated: support bundle capped at 131072 bytes]\n");
+    g_string_append(out, "--- END LOG METADATA ---\n");
 
     if (out->len > BW_DIAG_MAX_EXPORT_BYTES)
         g_string_truncate(out, BW_DIAG_MAX_EXPORT_BYTES);
@@ -854,7 +938,7 @@ static gchar *diag_build_header_block(bw_diag_state *state) {
         g_date_time_unref(now);
     g_string_append_printf(
         out,
-        "BendBSV Wallet — support bundle (redacted diagnostics)\n"
+        "BendBSV Wallet — support bundle (structured diagnostics; no log text)\n"
         "Exported (UTC): %s\n"
         "Connection: %s\n"
         "Wallet version: %s\n"
@@ -1063,7 +1147,9 @@ GtkWidget *bw_diagnostics_view_new(bw_client *client) {
     g_signal_connect(copy_button, "clicked", G_CALLBACK(diag_on_copy_clicked), root);
 
     GtkWidget *export_button = gtk_button_new_with_label("Export support bundle…");
-    gtk_widget_set_tooltip_text(export_button, "Export versions, health fields and redacted logs");
+    gtk_widget_set_tooltip_text(export_button,
+                                "Export versions, health fields and structured log metadata "
+                                "(no log text)");
     gtk_box_append(GTK_BOX(actions), export_button);
     g_signal_connect(export_button, "clicked", G_CALLBACK(diag_on_export_clicked), root);
 
