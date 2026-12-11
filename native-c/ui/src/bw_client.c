@@ -45,6 +45,7 @@ typedef enum {
     BW_OP_DENY_ORIGIN,
     BW_OP_APPROVE_REVIEW,
     BW_OP_REJECT_REVIEW,
+    BW_OP_SEND_RESULT,
     BW_OP_SEND_DRAFT,
     BW_OP_SHUTDOWN
 } bw_op_kind;
@@ -810,6 +811,7 @@ static gboolean parse_op_result(JsonObject *object, bw_op_kind kind, bw_op_resul
         break;
     case BW_OP_APPROVE_REVIEW:
     case BW_OP_REJECT_REVIEW:
+    case BW_OP_SEND_RESULT:
         flag_name = "decision_recorded";
         need_ticket = TRUE;
         break;
@@ -1720,6 +1722,8 @@ static const gchar *op_name_for_kind(bw_op_kind kind) {
         return "approve_review";
     case BW_OP_REJECT_REVIEW:
         return "reject_review";
+    case BW_OP_SEND_RESULT:
+        return "send_result";
     case BW_OP_SEND_DRAFT:
         return "send_draft";
     case BW_OP_SHUTDOWN:
@@ -2107,6 +2111,11 @@ void bw_client_approve_review(bw_client *client, GCancellable *cancellable, cons
 void bw_client_reject_review(bw_client *client, GCancellable *cancellable, const gchar *ticket,
                              bw_op_result_cb cb, gpointer user) {
     ticket_operation(client, cancellable, ticket, BW_OP_REJECT_REVIEW, cb, user);
+}
+
+void bw_client_send_result(bw_client *client, GCancellable *cancellable, const gchar *ticket,
+                           bw_op_result_cb cb, gpointer user) {
+    ticket_operation(client, cancellable, ticket, BW_OP_SEND_RESULT, cb, user);
 }
 
 void bw_client_send_draft(bw_client *client, GCancellable *cancellable, const gchar *script_hex,

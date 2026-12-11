@@ -54,6 +54,7 @@ typedef struct {
 
 typedef struct {
     gchar *txid;
+    gchar *ticket;
     gchar *amount_sats;
     gchar *script_hex;
 } fake_outbox_entry;
@@ -878,6 +879,7 @@ static void load_fixture_file(fake_state *state) {
 
 static void fake_outbox_entry_free(fake_outbox_entry *entry) {
     g_free(entry->txid);
+    g_free(entry->ticket);
     g_free(entry->amount_sats);
     g_free(entry->script_hex);
     g_free(entry);
@@ -1033,6 +1035,7 @@ int main(int argc, char **argv) {
                          "\"network\":\"mainnet\",\"capabilities\":[\"hello\",\"snapshot\","
                          "\"refresh\",\"history\",\"grants\",\"grant\",\"revoke\","
                          "\"deny_origin\",\"approve_review\",\"reject_review\",\"send_draft\","
+                         "\"send_result\","
                          "\"shutdown\"]}");
         } else if (g_strcmp0(op, "snapshot") == 0) {
             gchar *result = snapshot_json(state);
@@ -1165,6 +1168,7 @@ int main(int argc, char **argv) {
                         txid = g_string_free(txid_text, FALSE);
                         fake_outbox_entry *entry = g_new0(fake_outbox_entry, 1);
                         entry->txid = g_strdup(txid);
+                        entry->ticket = g_strdup(ticket);
                         entry->amount_sats = g_strdup(review->amount_sats);
                         entry->script_hex = g_strdup(review->script_hex);
                         g_ptr_array_add(state->extra_outbox, entry);
@@ -1181,6 +1185,32 @@ int main(int argc, char **argv) {
                     g_string_free(result, TRUE);
                     g_free(txid);
                 }
+            }
+            g_free(ticket);
+        } else if (g_strcmp0(op, "send_result") == 0) {
+            gchar *ticket = extract_string(line, "ticket");
+            if (ticket == NULL || strlen(ticket) != 36 ||
+                strspn(ticket, "0123456789abcdef") != 36) {
+                reply_error(id, "invalid_argument",
+                            "A local send ticket must be 36 lowercase hex characters.");
+            } else {
+                const gchar *txid = NULL;
+                for (guint i = 0; i < state->extra_outbox->len; ++i) {
+                    const fake_outbox_entry *entry = g_ptr_array_index(state->extra_outbox, i);
+                    if (g_strcmp0(entry->ticket, ticket) == 0) {
+                        txid = entry->txid;
+                        break;
+                    }
+                }
+                GString *result = g_string_new("{\"ticket\":");
+                append_json_escaped(result, ticket);
+                g_string_append_printf(
+                    result, ",\"target\":\"operator\",\"decision_recorded\":%s,\"txid\":",
+                    txid != NULL ? "true" : "false");
+                append_json_string_or_null(result, txid);
+                g_string_append_c(result, '}');
+                reply_ok(id, result->str);
+                g_string_free(result, TRUE);
             }
             g_free(ticket);
         } else if (g_strcmp0(op, "send_draft") == 0) {

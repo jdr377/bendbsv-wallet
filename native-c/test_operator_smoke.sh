@@ -198,14 +198,18 @@ try:
                      os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)
     counter += 1
-    frame = json.dumps({"id": f"bw-{counter}", "protocol": 1, "op": "snapshot", "params": {}})
+    max_id = "\x1f" * 128  # Forces the largest JSON encoding of a valid ID.
+    frame = json.dumps({"id": max_id, "protocol": 1, "op": "snapshot", "params": {}})
     proc.stdin.write(frame.encode() + b"\n")
     proc.stdin.flush()
     raw_line = proc.stdout.readline()
-    check(raw_line and len(raw_line) <= 262144 + 1,
+    check(raw_line and len(raw_line) <= 262144,
           f"snapshot frame within cap ({len(raw_line) if raw_line else 0} bytes)")
     big_snap = json.loads(raw_line.decode())
-    check(big_snap.get("ok") is True, "big snapshot ok")
+    check(big_snap.get("ok") is True and big_snap["id"] == max_id, "big snapshot ok with max ID")
+    long_id = send_raw(json.dumps({"id": "x" * 24000, "protocol": 1, "op": "snapshot"}))
+    check(long_id["id"] is None and error_code(long_id, "long ID") == "malformed",
+          "over-limit ID refused without echo")
     result = big_snap["result"]
     check(result["grants_total"] == 1151, f"grants_total {result.get('grants_total')}")
     check(result["grants_truncated"] is True, "snapshot grants truncated by budget")

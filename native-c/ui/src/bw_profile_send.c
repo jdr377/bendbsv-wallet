@@ -132,8 +132,7 @@ typedef enum {
     BW_PROFILE_ACTION_OPEN = 1,
     BW_PROFILE_ACTION_APPROVE = 2,
     BW_PROFILE_ACTION_REJECT = 3,
-    BW_PROFILE_ACTION_BASELINE_SCAN = 4,
-    BW_PROFILE_ACTION_RECOVERY_SCAN = 5,
+    BW_PROFILE_ACTION_RECOVER = 4,
 } bw_profile_action;
 
 /* Heap context handed to async client callbacks and alert dialogs. Holds a
@@ -145,8 +144,7 @@ typedef struct {
     guint generation;
     bw_profile_action action;
     GCancellable *cancellable; /* owned by the context */
-    GHashTable *scan_txids;    /* outbox scan chain: gchar* txid -> TRUE, or NULL */
-    guint scan_offset;
+    gchar *ticket;
 } bw_profile_op_ctx;
 
 struct bw_profile_send_state {
@@ -161,13 +159,12 @@ struct bw_profile_send_state {
     GCancellable *init_cancellable;
     GCancellable *draft_cancellable;
     GCancellable *decision_cancellable;
-    GCancellable *scan_cancellable;
-    gboolean baseline_ready;
+    GCancellable *recovery_cancellable;
     gboolean send_blocked_unknown; /* Send stays disabled until a recovery reload finishes */
-    gboolean recovery_in_flight;
-    gchar *recovery_code;        /* original approve error code while recovering */
-    gchar *reject_ticket;        /* ticket awaiting reject-recovery snapshot check */
-    GHashTable *baseline_outbox; /* gchar* txid -> TRUE, captured at draft time */
+    gchar *recovery_ticket;
+    gchar *recovery_profile;
+    gchar *recovery_distro;
+    gchar *reject_ticket; /* ticket awaiting reject-recovery snapshot check */
     gboolean snapshot_in_flight;
     gboolean hello_in_flight;
     gboolean init_in_flight;
@@ -227,10 +224,10 @@ static void state_unref(gpointer data) {
     g_clear_object(&state->init_cancellable);
     g_clear_object(&state->draft_cancellable);
     g_clear_object(&state->decision_cancellable);
-    g_clear_object(&state->scan_cancellable);
-    if (state->baseline_outbox != NULL)
-        g_hash_table_destroy(state->baseline_outbox);
-    g_free(state->recovery_code);
+    g_clear_object(&state->recovery_cancellable);
+    g_free(state->recovery_ticket);
+    g_free(state->recovery_profile);
+    g_free(state->recovery_distro);
     g_free(state->reject_ticket);
     g_free(state->snap_profile_name);
     g_free(state->snap_network);
@@ -264,8 +261,7 @@ static void cancel_all_ops(bw_profile_send_state *state) {
     cancel_one(&state->init_cancellable);
     cancel_one(&state->draft_cancellable);
     cancel_one(&state->decision_cancellable);
-    cancel_one(&state->scan_cancellable);
-    state->recovery_in_flight = FALSE;
+    cancel_one(&state->recovery_cancellable);
     state->snapshot_in_flight = FALSE;
     state->hello_in_flight = FALSE;
     state->init_in_flight = FALSE;
@@ -302,8 +298,7 @@ static bw_profile_op_ctx *op_ctx_new(bw_profile_send_state *state, bw_profile_ac
 static void op_ctx_free(bw_profile_op_ctx *ctx) {
     if (ctx == NULL)
         return;
-    if (ctx->scan_txids != NULL)
-        g_hash_table_destroy(ctx->scan_txids);
+    g_free(ctx->ticket);
     g_clear_object(&ctx->cancellable);
     state_unref(ctx->state);
     g_free(ctx);
@@ -517,7 +512,7 @@ static gboolean build_config(bw_profile_send_state *state, bw_launch_config *con
 /* Snapshot fetch (active line only)                                   */
 
 static void refresh_send_validation(bw_profile_send_state *state);
-static void start_outbox_scan(bw_profile_send_state *state, bw_profile_action action);
+static void recover_send(bw_profile_send_state *state);
 static void clear_draft_display(bw_profile_send_state *state, const gchar *placeholder);
 static void update_review_buttons(bw_profile_send_state *state);
 
@@ -557,9 +552,8 @@ static void snapshot_cb(bw_client *client, gboolean ok, const gchar *code, const
                 }
                 if (!still_live) {
                     clear_draft_display(state, "No draft review.");
-                    set_send_status(state,
-                                    "Draft dismissed (recovered after lost response); wallet "
-                                    "unchanged.");
+                    set_send_status(state, "The review is no longer pending. Check the outbox "
+                                           "if its decision is unclear.");
                 } else {
                     set_send_status(state,
                                     "Reject did not take effect — the draft is still live in the "
@@ -569,13 +563,7 @@ static void snapshot_cb(bw_client *client, gboolean ok, const gchar *code, const
                 update_review_buttons(state);
                 refresh_send_validation(state);
             }
-            /* Retry a missing baseline / recovery scan after a reload. */
-            if (state->draft_review != NULL && !state->baseline_ready &&
-                !state->recovery_in_flight && state->scan_cancellable == NULL)
-                start_outbox_scan(state, BW_PROFILE_ACTION_BASELINE_SCAN);
-            else if (state->send_blocked_unknown && !state->recovery_in_flight &&
-                     state->scan_cancellable == NULL)
-                start_outbox_scan(state, BW_PROFILE_ACTION_RECOVERY_SCAN);
+            recover_send(state);
         } else if (!state->has_snapshot) {
             g_free(state->snap_error_code);
             state->snap_error_code = g_strdup(code != NULL ? code : "error");
@@ -675,12 +663,9 @@ static GtkWidget *add_copy_button(GtkWidget *parent, const gchar *text) {
 }
 
 static void update_review_buttons(bw_profile_send_state *state) {
-    /* Approve/Reject require a completed outbox baseline and no pending
-     * outcome recovery: a ticket whose outcome is unknown is never
-     * re-offered for another decision click. */
     gboolean sensitive = state->draft_review != NULL && !state->decision_in_flight &&
-                         state->baseline_ready && state->reject_ticket == NULL &&
-                         !state->send_blocked_unknown && !state->recovery_in_flight;
+                         state->reject_ticket == NULL && !state->send_blocked_unknown &&
+                         state->recovery_cancellable == NULL;
     gboolean visible = state->draft_review != NULL;
     gtk_widget_set_visible(state->approve_button, visible);
     gtk_widget_set_visible(state->reject_button, visible);
@@ -890,7 +875,7 @@ static void refresh_send_validation(bw_profile_send_state *state) {
 
     gboolean sensitive = state->client != NULL && valid && !state->draft_in_flight &&
                          !state->decision_in_flight && state->draft_review == NULL &&
-                         !state->send_blocked_unknown && !state->recovery_in_flight;
+                         !state->send_blocked_unknown && state->recovery_cancellable == NULL;
     gtk_widget_set_sensitive(state->send_button, sensitive);
 }
 
@@ -968,141 +953,57 @@ static void hello_cb(bw_client *client, gboolean ok, const gchar *code, const gc
     op_ctx_free(ctx);
 }
 
-/* ---- outbox scans: baseline capture and lost-response recovery ----
- *
- * The endpoint's history lists outbox records first, so paging from
- * offset 0 finds every outbox entry. Scans are capped at 5000 entries;
- * beyond that the diff is best-effort and the status text says so via
- * the unknown-outcome wording. */
+/* Recover only a receipt bound to the original local approval ticket. */
+static void clear_send_recovery(bw_profile_send_state *state) {
+    g_clear_pointer(&state->recovery_ticket, g_free);
+    g_clear_pointer(&state->recovery_profile, g_free);
+    g_clear_pointer(&state->recovery_distro, g_free);
+    state->send_blocked_unknown = FALSE;
+}
 
-static void scan_cb(bw_client *client, gboolean ok, const gchar *code, const gchar *message,
-                    const bw_history_page *page, gpointer user) {
+static void recover_send_cb(bw_client *client, gboolean ok, const gchar *code, const gchar *message,
+                            const bw_op_result *result, gpointer user) {
     (void)client;
+    (void)code;
     (void)message;
-    bw_profile_op_ctx *ctx = (bw_profile_op_ctx *)user;
+    bw_profile_op_ctx *ctx = user;
     bw_profile_send_state *state = ctx->state;
     if (op_ctx_valid(ctx)) {
-        if (state->scan_cancellable == ctx->cancellable)
-            state->scan_cancellable = NULL;
-        if (!ok || page == NULL) {
-            if (ctx->action == BW_PROFILE_ACTION_RECOVERY_SCAN) {
-                state->recovery_in_flight = FALSE;
-                gchar *text =
-                    g_strdup_printf("Outcome unknown and the recovery reload failed (%s) — check "
-                                    "Connections/Outbox before sending again.",
-                                    code != NULL ? code : "error");
-                set_send_status(state, text);
-                g_free(text);
-            } else {
-                state->baseline_ready = FALSE;
-                gchar *text = g_strdup_printf(
-                    "Draft created but the outbox baseline could not be loaded (%s) — "
-                    "approving is disabled until it loads. Press Refresh to retry.",
-                    code != NULL ? code : "error");
-                set_send_status(state, text);
-                g_free(text);
-            }
-            update_review_buttons(state);
-            refresh_send_validation(state);
+        state->recovery_cancellable = NULL;
+        gboolean matched =
+            ok && result != NULL && g_strcmp0(result->ticket, state->recovery_ticket) == 0 &&
+            g_strcmp0(result->target, "operator") == 0 && result->flag == (result->txid != NULL);
+        if (matched && result->flag) {
+            render_result_txid(state, result->txid);
+            set_send_status(state, "Send recorded in the outbox. Broadcaster acknowledgement is "
+                                   "not confirmation.");
         } else {
-            guint i;
-            if (page->entries != NULL) {
-                for (i = 0; i < page->entries->len; i++) {
-                    const bw_history_entry *entry =
-                        (const bw_history_entry *)g_ptr_array_index(page->entries, i);
-                    if (entry != NULL && entry->kind != NULL &&
-                        g_strcmp0(entry->kind, "outbox") == 0 && entry->txid != NULL &&
-                        entry->txid[0] != '\0')
-                        g_hash_table_add(ctx->scan_txids, g_strdup(entry->txid));
-                }
-            }
-            guint page_len = page->entries != NULL ? page->entries->len : 0;
-            gboolean more = page_len > 0 && ctx->scan_offset + page_len < page->total &&
-                            ctx->scan_offset < 5000;
-            guint next_offset = ctx->scan_offset + page_len;
-            bw_history_page_free((bw_history_page *)page);
-            if (more) {
-                ctx->scan_offset = next_offset;
-                state->scan_cancellable = ctx->cancellable;
-                bw_client_history(state->client, ctx->cancellable, (guint)next_offset, 200, "", "",
-                                  scan_cb, ctx);
-                return; /* ctx (and its scan set) carries to the next page */
-            }
-            if (ctx->action == BW_PROFILE_ACTION_BASELINE_SCAN) {
-                if (state->baseline_outbox != NULL)
-                    g_hash_table_destroy(state->baseline_outbox);
-                state->baseline_outbox = g_steal_pointer(&ctx->scan_txids);
-                state->baseline_ready = TRUE;
-                if (state->draft_review != NULL)
-                    set_send_status(state, "Draft created — review it before approving.");
-            } else {
-                /* Recovery: any outbox txid not in the baseline was
-                 * committed by the approval whose response was lost. */
-                gchar *new_txid = NULL;
-                GHashTableIter iter;
-                gpointer key;
-                g_hash_table_iter_init(&iter, ctx->scan_txids);
-                while (!new_txid && g_hash_table_iter_next(&iter, &key, NULL)) {
-                    const gchar *txid = (const gchar *)key;
-                    if (state->baseline_outbox == NULL ||
-                        !g_hash_table_contains(state->baseline_outbox, txid))
-                        new_txid = g_strdup(txid);
-                }
-                gboolean was_stale = state->recovery_code != NULL &&
-                                     g_strcmp0(state->recovery_code, "stale_review") == 0;
-                state->recovery_in_flight = FALSE;
-                state->send_blocked_unknown = FALSE;
-                if (state->baseline_outbox != NULL)
-                    g_hash_table_destroy(state->baseline_outbox);
-                state->baseline_outbox = g_steal_pointer(&ctx->scan_txids);
-                state->baseline_ready = TRUE;
-                g_clear_pointer(&state->recovery_code, g_free);
-                if (new_txid != NULL) {
-                    clear_draft_display(state, "No draft review.");
-                    render_result_txid(state, new_txid);
-                    gchar *text = g_strdup_printf(
-                        "Send was recorded in the outbox (the approval response was lost or "
-                        "its ticket had already been consumed). TxID: %s — queued in outbox; "
-                        "broadcaster acknowledgement is not confirmation.",
-                        new_txid);
-                    set_send_status(state, text);
-                    g_free(text);
-                } else {
-                    clear_draft_display(state, "No draft review.");
-                    set_send_status(
-                        state, was_stale ? "Review expired or was superseded before any "
-                                           "commitment; no new outbox entry found after reloading "
-                                           "wallet state. Draft cleared."
-                                         : "Outcome unknown: the approval response was lost and "
-                                           "no new outbox entry was found after reloading wallet "
-                                           "and outbox state. Check Connections/Outbox before "
-                                           "sending again.");
-                }
-                g_free(new_txid);
-            }
-            update_review_buttons(state);
-            refresh_send_validation(state);
-            op_ctx_free(ctx);
-            return;
+            set_send_status(state, matched
+                                       ? "Outcome unknown. No receipt was found for this approval. "
+                                         "Check the outbox before sending again."
+                                       : "Outcome unknown. Wallet result unavailable. Reopen or "
+                                         "refresh this profile to retry the lookup.");
         }
+        if (matched)
+            clear_send_recovery(state);
+        refresh_send_validation(state);
     }
-    if (page != NULL)
-        bw_history_page_free((bw_history_page *)page);
+    bw_op_result_free((bw_op_result *)result);
     op_ctx_free(ctx);
 }
 
-static void start_outbox_scan(bw_profile_send_state *state, bw_profile_action action) {
-    bw_profile_op_ctx *ctx;
-    if (state->dead || state->view == NULL || state->client == NULL ||
-        state->scan_cancellable != NULL)
+static void recover_send(bw_profile_send_state *state) {
+    if (!state->send_blocked_unknown || state->client == NULL || state->recovery_ticket == NULL ||
+        state->recovery_cancellable != NULL)
         return;
-    ctx = op_ctx_new(state, action);
-    ctx->scan_txids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    ctx->scan_offset = 0;
-    state->scan_cancellable = ctx->cancellable;
-    if (action == BW_PROFILE_ACTION_RECOVERY_SCAN)
-        state->recovery_in_flight = TRUE;
-    bw_client_history(state->client, ctx->cancellable, 0, 200, "", "", scan_cb, ctx);
+    const bw_launch_config *config = bw_client_config(state->client);
+    if (config == NULL || g_strcmp0(config->profile_dir, state->recovery_profile) != 0 ||
+        g_strcmp0(config->wsl_distro, state->recovery_distro) != 0)
+        return;
+    bw_profile_op_ctx *ctx = op_ctx_new(state, BW_PROFILE_ACTION_RECOVER);
+    state->recovery_cancellable = ctx->cancellable;
+    bw_client_send_result(state->client, ctx->cancellable, state->recovery_ticket, recover_send_cb,
+                          ctx);
 }
 
 static void draft_cb(bw_client *client, gboolean ok, const gchar *code, const gchar *message,
@@ -1118,18 +1019,8 @@ static void draft_cb(bw_client *client, gboolean ok, const gchar *code, const gc
             if (state->draft_review != NULL)
                 bw_review_free(state->draft_review);
             state->draft_review = copy_review(review);
-            /* Capture the pre-send outbox set now: if the approval response
-             * is ever lost, recovery diffs against this baseline instead of
-             * guessing. Approving stays disabled until the baseline lands. */
-            if (state->baseline_outbox != NULL) {
-                g_hash_table_destroy(state->baseline_outbox);
-                state->baseline_outbox = NULL;
-            }
-            state->baseline_ready = FALSE;
             render_review(state);
-            set_send_status(state, "Draft created — loading outbox baseline…");
-            start_outbox_scan(state, BW_PROFILE_ACTION_BASELINE_SCAN);
-            refresh_send_validation(state);
+            set_send_status(state, "Draft created. Check the outputs and fee before approving.");
         } else {
             clear_draft_display(state, "No draft review.");
             if (code != NULL && g_strcmp0(code, "stale_review") == 0) {
@@ -1141,8 +1032,8 @@ static void draft_cb(bw_client *client, gboolean ok, const gchar *code, const gc
                 set_send_status(state, text);
                 g_free(text);
             }
-            refresh_send_validation(state);
         }
+        refresh_send_validation(state);
     }
     if (review != NULL)
         bw_review_free((bw_review *)review);
@@ -1152,51 +1043,31 @@ static void draft_cb(bw_client *client, gboolean ok, const gchar *code, const gc
 static void decision_cb_common(gboolean ok, const gchar *code, const gchar *message,
                                const bw_op_result *result, bw_profile_op_ctx *ctx,
                                gboolean approve) {
-    (void)message; /* outcomes are recovered from wallet state, not error text */
+    (void)code;
+    (void)message;
     bw_profile_send_state *state = ctx->state;
     if (op_ctx_valid(ctx)) {
         if (state->decision_cancellable == ctx->cancellable)
             state->decision_cancellable = NULL;
         state->decision_in_flight = FALSE;
-        if (ok) {
-            gchar *txid = result != NULL ? dup_or_null_if_empty(result->txid) : NULL;
+        if (ok && result != NULL && result->flag && g_strcmp0(result->ticket, ctx->ticket) == 0 &&
+            g_strcmp0(result->target, "operator") == 0 && (!approve || result->txid != NULL)) {
             clear_draft_display(state, "No draft review.");
             if (approve) {
-                render_result_txid(state, txid);
-                gtk_widget_set_visible(state->approve_button, FALSE);
-                gtk_widget_set_visible(state->reject_button, FALSE);
-                const gchar *phrase = "queued in outbox — see Connections/Outbox; broadcaster "
-                                      "acknowledgement is not confirmation";
-                gchar *text = NULL;
-                if (txid != NULL)
-                    text = g_strdup_printf("Approved and %s. TxID: %s", phrase, txid);
-                else
-                    text = g_strdup_printf("Approved and %s.", phrase);
-                set_send_status(state, text);
-                g_free(text);
-                g_free(txid);
+                clear_send_recovery(state);
+                render_result_txid(state, result->txid);
+                set_send_status(state, "Approved and queued in the outbox. Broadcaster "
+                                       "acknowledgement is not confirmation.");
                 fetch_snapshot(state);
             } else {
-                g_free(txid);
                 set_send_status(state, "Draft rejected; wallet unchanged.");
             }
             refresh_send_validation(state);
         } else if (approve) {
-            /* Any approve failure can hide a commit: a lost response leaves
-             * the client with timeout/io, and a retry on the consumed ticket
-             * then returns stale_review even though the send committed.
-             * Never re-offer this ticket and never claim the wallet is
-             * unchanged: clear the draft, block Send, and reload wallet +
-             * outbox state to recover the true outcome first. */
-            g_free(state->recovery_code);
-            state->recovery_code = g_strdup(code != NULL ? code : "wallet_error");
-            clear_draft_display(state, "No draft review.");
             state->send_blocked_unknown = TRUE;
-            state->recovery_in_flight = TRUE;
-            set_send_status(state, "Approval outcome unknown — reloading wallet and outbox "
-                                   "state…");
-            fetch_snapshot(state);
-            start_outbox_scan(state, BW_PROFILE_ACTION_RECOVERY_SCAN);
+            clear_draft_display(state, "No draft review.");
+            set_send_status(state, "Approval outcome unknown. Looking up its wallet receipt…");
+            recover_send(state);
             refresh_send_validation(state);
         } else {
             /* Reject commits nothing in the endpoint either way; a lost
@@ -1236,7 +1107,7 @@ static void reject_cb(bw_client *client, gboolean ok, const gchar *code, const g
 
 static void do_create_profile(bw_profile_send_state *state);
 static void do_open_profile(bw_profile_send_state *state);
-static void do_decision(bw_profile_send_state *state, gboolean approve);
+static void do_decision(bw_profile_send_state *state, const gchar *ticket, gboolean approve);
 
 static void on_alert_chosen(GObject *source, GAsyncResult *result, gpointer user) {
     bw_profile_op_ctx *ctx = (bw_profile_op_ctx *)user;
@@ -1255,13 +1126,12 @@ static void on_alert_chosen(GObject *source, GAsyncResult *result, gpointer user
             do_open_profile(state);
             break;
         case BW_PROFILE_ACTION_APPROVE:
-            do_decision(state, TRUE);
+            do_decision(state, ctx->ticket, TRUE);
             break;
         case BW_PROFILE_ACTION_REJECT:
-            do_decision(state, FALSE);
+            do_decision(state, ctx->ticket, FALSE);
             break;
-        case BW_PROFILE_ACTION_BASELINE_SCAN:
-        case BW_PROFILE_ACTION_RECOVERY_SCAN:
+        case BW_PROFILE_ACTION_RECOVER:
             break; /* scan actions never own an alert dialog */
         }
     }
@@ -1283,6 +1153,9 @@ static void confirm_action(bw_profile_send_state *state, bw_profile_action actio
     GtkWidget *root = state->view != NULL ? (GtkWidget *)gtk_widget_get_root(state->view) : NULL;
     GtkWindow *parent = (root != NULL && GTK_IS_WINDOW(root)) ? GTK_WINDOW(root) : NULL;
     bw_profile_op_ctx *ctx = op_ctx_new(state, action);
+    if ((action == BW_PROFILE_ACTION_APPROVE || action == BW_PROFILE_ACTION_REJECT) &&
+        state->draft_review != NULL)
+        ctx->ticket = g_strdup(state->draft_review->ticket);
     /* The dialog does not need the op cancellable; drop ours so the dialog
      * context's lifetime is only the state reference. */
     g_clear_object(&ctx->cancellable);
@@ -1420,25 +1293,30 @@ static void on_send_clicked(GtkButton *button, gpointer user) {
     g_free(amount);
 }
 
-static void do_decision(bw_profile_send_state *state, gboolean approve) {
+static void do_decision(bw_profile_send_state *state, const gchar *ticket, gboolean approve) {
     if (state->dead || state->view == NULL || state->client == NULL ||
-        state->draft_review == NULL || state->draft_review->ticket == NULL ||
-        state->decision_in_flight)
+        state->draft_review == NULL || ticket == NULL ||
+        g_strcmp0(state->draft_review->ticket, ticket) != 0 || state->decision_in_flight ||
+        state->send_blocked_unknown || state->reject_ticket != NULL)
         return;
-    gchar *ticket = g_strdup(state->draft_review->ticket);
     bw_profile_op_ctx *ctx =
         op_ctx_new(state, approve ? BW_PROFILE_ACTION_APPROVE : BW_PROFILE_ACTION_REJECT);
+    ctx->ticket = g_strdup(ticket);
     state->decision_cancellable = ctx->cancellable;
     state->decision_in_flight = TRUE;
     update_review_buttons(state);
     refresh_send_validation(state);
     set_send_status(state, approve ? "Approving…" : "Rejecting…");
     if (approve) {
-        bw_client_approve_review(state->client, ctx->cancellable, ticket, approve_cb, ctx);
+        const bw_launch_config *config = bw_client_config(state->client);
+        clear_send_recovery(state);
+        state->recovery_ticket = g_strdup(ctx->ticket);
+        state->recovery_profile = g_strdup(config != NULL ? config->profile_dir : NULL);
+        state->recovery_distro = g_strdup(config != NULL ? config->wsl_distro : NULL);
+        bw_client_approve_review(state->client, ctx->cancellable, ctx->ticket, approve_cb, ctx);
     } else {
-        bw_client_reject_review(state->client, ctx->cancellable, ticket, reject_cb, ctx);
+        bw_client_reject_review(state->client, ctx->cancellable, ctx->ticket, reject_cb, ctx);
     }
-    g_free(ticket);
 }
 
 static void on_approve_clicked(GtkButton *button, gpointer user) {
@@ -1689,19 +1567,17 @@ void bw_profile_send_view_set_client(GtkWidget *view, bw_client *client) {
     state->snap_instance = NULL;
     state->snap_error_code = NULL;
     state->has_snapshot = FALSE;
-    if (state->baseline_outbox != NULL) {
-        g_hash_table_destroy(state->baseline_outbox);
-        state->baseline_outbox = NULL;
-    }
-    state->baseline_ready = FALSE;
-    state->send_blocked_unknown = FALSE;
-    state->recovery_in_flight = FALSE;
-    g_clear_pointer(&state->recovery_code, g_free);
+    const bw_launch_config *config = client != NULL ? bw_client_config(client) : NULL;
+    state->send_blocked_unknown = state->recovery_ticket != NULL && config != NULL &&
+                                  g_strcmp0(config->profile_dir, state->recovery_profile) == 0 &&
+                                  g_strcmp0(config->wsl_distro, state->recovery_distro) == 0;
     g_clear_pointer(&state->reject_ticket, g_free);
     state->client = client;
     g_object_set_data(G_OBJECT(view), "bw-client", client);
     clear_draft_display(state, "No draft review.");
-    set_send_status(state, "");
+    set_send_status(state, state->send_blocked_unknown
+                               ? "Approval outcome unknown. Looking up its wallet receipt…"
+                               : "");
     set_profile_status(state, "");
     if (client != NULL && bw_client_config(client) != NULL)
         prefill_from_config(state, bw_client_config(client));

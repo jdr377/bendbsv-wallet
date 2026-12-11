@@ -27,7 +27,9 @@ enum {
      * the envelope and request id, so list-bearing results (snapshot
      * grants, history pages, grants pages) are built to fit this budget
      * and paginate/truncate explicitly instead of overflowing it. */
-    WALLET_OPERATOR_RESULT_BUDGET = 248000
+    WALLET_OPERATOR_RESULT_BUDGET = 248000,
+    WALLET_OPERATOR_MAX_ID = 128,
+    WALLET_OPERATOR_MAX_FRAME = 262144
 };
 
 static const char wallet_version_text[] = "BendBSV-Native 0.1.0";
@@ -297,7 +299,7 @@ static bool write_all(int fd, const char *bytes, size_t len) {
 }
 
 static void send_frame(strbuf *body) {
-    if (body->bad || !body->buf)
+    if (body->bad || !body->buf || body->len >= WALLET_OPERATOR_MAX_FRAME)
         return;
     sb_putc(body, '\n');
     if (!body->bad)
@@ -327,7 +329,12 @@ static void reply_result(const char *id, strbuf *result) {
     else
         sb_puts(&body, "null");
     sb_putc(&body, '}');
-    send_frame(&body);
+    if (body.bad)
+        reply_error(id, "io", "Could not build the response.");
+    else if (body.len >= WALLET_OPERATOR_MAX_FRAME)
+        reply_error(id, "frame_too_large", "The encoded response exceeds the frame limit.");
+    else
+        send_frame(&body);
     sb_free(&body);
 }
 
@@ -1091,15 +1098,12 @@ typedef struct {
     uint64_t confirmed, pending, reserved, held, spendable, output_count;
 } balances_projection;
 
-/* Verified-funding results are cached per distinct txid within one
- * projection pass (fresh_proof re-reads canonical headers per call).
- * The cache is capped: distinct funding txids beyond the cap are treated
- * as unverified (pending, never spendable) — the safe direction. */
+/* Reuse funding verification for outputs from the same transaction. */
 enum { WALLET_OP_VERIFIED_CACHE = 64 };
 
 typedef struct {
     uint8_t txid[32];
-    bool verified;
+    wallet_funding_status status;
 } verified_entry;
 
 typedef struct {
@@ -1107,23 +1111,23 @@ typedef struct {
     size_t count;
 } verified_cache;
 
-static bool verified_for_row(const wallet_operator_host *host, const wallet_snapshot *snapshot,
-                             const wallet_output *row, verified_cache *cache) {
-    if (row->funding_observed)
-        return true;
+static wallet_funding_status funding_for_row(const wallet_operator_host *host,
+                                              const wallet_snapshot *snapshot,
+                                              const wallet_output *row, verified_cache *cache) {
     if (host->commands == NULL || row->point.n < 32)
-        return false;
+        return FUNDING_UNVERIFIED;
     for (size_t i = 0; i < cache->count; ++i) {
         if (!memcmp(cache->entries[i].txid, row->point.p, 32))
-            return cache->entries[i].verified;
+            return cache->entries[i].status;
     }
-    bool verified = native_wallet_funding_verified(host->commands, snapshot, row);
+    wallet_funding_status status =
+        native_wallet_funding_status(host->commands, snapshot, slice(row->point.p, 32));
     if (cache->count < WALLET_OP_VERIFIED_CACHE) {
         memcpy(cache->entries[cache->count].txid, row->point.p, 32);
-        cache->entries[cache->count].verified = verified;
+        cache->entries[cache->count].status = status;
         ++cache->count;
     }
-    return verified;
+    return status;
 }
 
 static void compute_balances(const wallet_operator_host *host, balances_projection *balances) {
@@ -1131,6 +1135,10 @@ static void compute_balances(const wallet_operator_host *host, balances_projecti
     wallet_snapshot snapshot = {0};
     if (!wallet_snapshot_load(host->directory, &snapshot))
         return;
+    if (!host->commands || !wallet_reconcile(host->commands, &snapshot)) {
+        wallet_snapshot_free(&snapshot);
+        return;
+    }
     wallet_output *rows = calloc(MAX_OUTPUTS, sizeof *rows);
     if (!rows) {
         wallet_snapshot_free(&snapshot);
@@ -1151,21 +1159,21 @@ static void compute_balances(const wallet_operator_host *host, balances_projecti
                 balances->reserved = saturating_add(balances->reserved, row->satoshis);
             else if (row->held)
                 balances->held = saturating_add(balances->held, row->satoshis);
-            else if (verified_for_row(host, &snapshot, row, &cache)) {
-                /* Canonical mined funding, verified against the archive.
-                 * Spendable only when this wallet can also sign for the
-                 * output and no observed spend conflicts with its parent
-                 * — the exact candidate checks build_draft applies. */
-                balances->confirmed = saturating_add(balances->confirmed, row->satoshis);
+            else {
+                wallet_funding_status status = funding_for_row(host, &snapshot, row, &cache);
+                if (row->funding_observed || status == FUNDING_CONFIRMED)
+                    balances->confirmed = saturating_add(balances->confirmed, row->satoshis);
+                else
+                    balances->pending = saturating_add(balances->pending, row->satoshis);
+                if (status == FUNDING_UNVERIFIED)
+                    continue;
                 bytes parent = wallet_record(&snapshot, RECORD_OUTBOX, slice(row->point.p, 32));
                 bool conflict =
                     parent.p && wallet_conflicting_spend(host->commands, &snapshot, parent,
                                                          slice(row->point.p, 32));
-                if (!conflict && host->commands != NULL &&
-                    native_wallet_output_signable(host->commands, &snapshot, row))
+                if (!conflict && native_wallet_output_signable(host->commands, &snapshot, row))
                     balances->spendable = saturating_add(balances->spendable, row->satoshis);
-            } else
-                balances->pending = saturating_add(balances->pending, row->satoshis);
+            }
         }
     }
     free(rows);
@@ -1473,7 +1481,7 @@ static void hist_consider(hist_sink *sink, const hist_entry *entry) {
         (!entry->has_txid || !contains_ci(entry->txid, sink->txid_filter, sink->txid_len)))
         return;
     uint64_t index = sink->filtered_total++;
-    if (index < sink->offset || index - sink->offset >= sink->limit)
+    if (index < sink->offset || index - sink->offset >= sink->limit || sink->budget_truncated)
         return;
     /* Byte budget: serialize into a temp first so an oversized entry
      * (e.g. a very large locking script) truncates the page explicitly
@@ -1553,7 +1561,8 @@ static bool handle_hello(const op_request *request, wallet_operator_state *state
         return false;
     static const char *capabilities[] = {
         "hello",  "snapshot",    "refresh",        "history",       "grants",     "grant",
-        "revoke", "deny_origin", "approve_review", "reject_review", "send_draft", "shutdown"};
+        "revoke", "deny_origin", "approve_review", "reject_review", "send_draft", "send_result",
+        "shutdown"};
     sb_puts(result, "{\"protocol_version\":1,\"instance_id\":");
     sb_put_json(result, state->instance_id);
     sb_puts(result, ",\"wallet_version\":");
@@ -1728,6 +1737,12 @@ static bool handle_history(const op_request *request, const wallet_operator_host
         *message = "Could not load wallet state.";
         return false;
     }
+    if (!host->commands || !wallet_reconcile(host->commands, &snapshot)) {
+        wallet_snapshot_free(&snapshot);
+        *code = "wallet_error";
+        *message = "Could not reconcile wallet observations with the canonical archive.";
+        return false;
+    }
     hist_sink sink = {.first = true,
                       .offset = offset,
                       .limit = limit,
@@ -1857,14 +1872,16 @@ static bool handle_history(const op_request *request, const wallet_operator_host
                     snprintf(entry.id, sizeof entry.id, "output:%zu", i);
                     entry.vout = -1;
                 }
-                /* Confirmed means the retained funding proof verifies
-                 * against the canonical archive (or a chain observation
-                 * is present) — the same rule as the balance buckets. */
-                const char *status = row->spending_observed || row->local_status == 2 ? "spent"
-                                     : row->local_status == 1              ? "reserved"
-                                     : row->held                           ? "held"
-                                     : verified_for_row(host, &snapshot, row, &cache) ? "confirmed"
-                                                                                    : "pending";
+                const char *status = "pending";
+                if (row->spending_observed || row->local_status == 2)
+                    status = "spent";
+                else if (row->local_status == 1)
+                    status = "reserved";
+                else if (row->held)
+                    status = "held";
+                else if (row->funding_observed ||
+                         funding_for_row(host, &snapshot, row, &cache) == FUNDING_CONFIRMED)
+                    status = "confirmed";
                 snprintf(entry.status, sizeof entry.status, "%s", status);
                 entry.has_sats = true;
                 entry.sats = row->satoshis;
@@ -1963,6 +1980,41 @@ static void build_decision_result(strbuf *result, const char *ticket, const char
     sb_puts(result, ",\"decision_recorded\":true,\"txid\":");
     sb_put_json(result, txid);
     sb_putc(result, '}');
+}
+
+static bool handle_send_result(const op_request *request, const wallet_operator_host *host,
+                               strbuf *result, const char **code, const char **message) {
+    const op_param *ticket;
+    if (!check_ticket_param(request, &ticket, code, message))
+        return false;
+    uint8_t nonce[sizeof(((wallet_review *)0)->nonce)];
+    if (ticket->str_len != 2 * sizeof nonce || strspn(ticket->str, "0123456789abcdef") != ticket->str_len) {
+        *code = "invalid_argument";
+        *message = "A local send ticket must be 36 lowercase hex characters.";
+        return false;
+    }
+    for (size_t i = 0; i < sizeof nonce; ++i)
+        nonce[i] = (uint8_t)(16 * hex_value(ticket->str[2 * i]) + hex_value(ticket->str[2 * i + 1]));
+
+    wallet_snapshot snapshot = {0};
+    if (!wallet_snapshot_load(host->directory, &snapshot)) {
+        *code = "wallet_error";
+        *message = "Could not load the local send result.";
+        return false;
+    }
+    bytes txid = wallet_record(&snapshot, RECORD_OPERATOR_SEND, slice(nonce, sizeof nonce));
+    if (txid.n == 32) {
+        char display[65];
+        for (size_t i = 0; i < txid.n; ++i)
+            snprintf(display + 2 * i, 3, "%02x", txid.p[31 - i]);
+        build_decision_result(result, ticket->str, "operator", display);
+    } else {
+        sb_puts(result, "{\"ticket\":");
+        sb_put_json(result, ticket->str);
+        sb_puts(result, ",\"target\":\"operator\",\"decision_recorded\":false,\"txid\":null}");
+    }
+    wallet_snapshot_free(&snapshot);
+    return true;
 }
 
 static bool handle_review_decision(const op_request *request, wallet_operator_state *state,
@@ -2083,7 +2135,7 @@ static bool handle_send_draft(const op_request *request, wallet_operator_state *
      * origin (wallet_origin_valid requires an http/https origin), so no
      * dApp string can collide with or forge this source. */
     strcpy(wallet_req->method, "createAction");
-    strcpy(wallet_req->origin, "operator:local");
+    strcpy(wallet_req->origin, WALLET_OPERATOR_ORIGIN);
     writer body = {.p = wallet_req->body, .cap = sizeof wallet_req->body};
     put_field(&body, slice("Operator send", sizeof "Operator send" - 1));
     varint(&body, UINT64_MAX); /* optional-missing proof */
@@ -2188,6 +2240,8 @@ static bool dispatch_op(wallet_operator_state *state, const wallet_operator_host
         return handle_review_decision(request, state, host, false, result, code, message);
     if (!strcmp(op, "send_draft"))
         return handle_send_draft(request, state, host, result, code, message);
+    if (!strcmp(op, "send_result"))
+        return handle_send_result(request, host, result, code, message);
     if (!strcmp(op, "shutdown")) {
         if (!no_params(request, code, message))
             return false;
@@ -2205,13 +2259,14 @@ static void operator_process_line(wallet_operator_state *state, const wallet_ope
     json_parser parser = {.p = line, .len = len};
     op_request request;
     bool parsed = jp_request(&parser, &request);
+    bool valid_id = request.id && request.id[0] && strlen(request.id) <= WALLET_OPERATOR_MAX_ID;
     if (!parsed) {
-        reply_error(request.id, "malformed", "Request frame is malformed.");
+        reply_error(valid_id ? request.id : NULL, "malformed", "Request frame is malformed.");
         op_request_free(&request);
         return;
     }
-    if (!request.id) {
-        reply_error(NULL, "malformed", "Request id is required.");
+    if (!valid_id) {
+        reply_error(NULL, "malformed", "Request id must be 1 to 128 UTF-8 bytes.");
         op_request_free(&request);
         return;
     }

@@ -496,6 +496,9 @@ static int complete_spend(wallet_actions *wallet, wallet_snapshot *s, const draf
     if (fund.bad || !wallet_snapshot_state(s, state) ||
         !wallet_snapshot_record(s, RECORD_FUNDING, txid, slice(funding_record, fund.n)) ||
         !wallet_snapshot_record(s, RECORD_OUTBOX, txid, signed_tx)) return 1;
+    if (!strcmp(origin, WALLET_OPERATOR_ORIGIN) &&
+        !wallet_snapshot_record(s, RECORD_OPERATOR_SEND, slice(review->nonce, sizeof review->nonce), txid))
+        return 1;
     if (publication->no_send && !wallet_snapshot_record(s, RECORD_HELD_OWNER, txid, slice(origin, strlen(origin)))) return 1;
     for (size_t i = 0; i < publication->count; ++i)
         if (!wallet_snapshot_remove(s, RECORD_HELD_OWNER, slice(publication->ids[i], 32))) return 1;
@@ -709,12 +712,24 @@ static int abort_action(wallet_actions *wallet, wallet_snapshot *s, const wallet
     return 0;
 }
 
-bool native_wallet_funding_verified(wallet_actions *wallet, const wallet_snapshot *s,
-                                    const wallet_output *row) {
-    if (wallet == NULL || s == NULL || row == NULL || row->point.n < 32) return false;
-    if (row->funding_observed) return true;
-    bytes proof = lookup_funding(s, slice(row->point.p, 32), NULL);
-    return proof.n && fresh_proof(wallet, proof, BENDBSV_ATOMIC_BEEF);
+wallet_funding_status native_wallet_funding_status(wallet_actions *wallet, const wallet_snapshot *s,
+                                                    bytes txid) {
+    bytes proof = lookup_funding(s, txid, NULL);
+    bendbsv_canonical_header headers[BENDBSV_MAX_HEADERS];
+    bendbsv_sparse_spv_options spv;
+    bendbsv_result result;
+    if (!proof.n || !action_headers(wallet, proof, BENDBSV_ATOMIC_BEEF, &spv, headers) ||
+        bendbsv_session_verify_spv_at_heights(wallet->engine, proof.p, proof.n, &spv, &result) != BENDBSV_OK ||
+        !same(txid, slice(result.txid, sizeof result.txid))) return FUNDING_UNVERIFIED;
+
+    uint8_t observed[BENDBSV_MAX_REPLY_BYTES];
+    size_t observed_len;
+    /* Bend's mined observation rejects an unmined subject even when its
+       ancestors verify. Projection never commits the returned state. */
+    if (bendbsv_session_wallet_observe_mined(wallet->engine, s->state, s->state_len,
+                proof.p, proof.n, &spv, observed, sizeof observed, &observed_len) == BENDBSV_OK)
+        return FUNDING_CONFIRMED;
+    return FUNDING_PENDING;
 }
 
 bool native_wallet_output_signable(wallet_actions *wallet, const wallet_snapshot *s,

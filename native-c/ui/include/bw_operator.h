@@ -232,6 +232,8 @@ void bw_client_approve_review(bw_client *client, GCancellable *cancellable, cons
                               bw_op_result_cb cb, gpointer user);
 void bw_client_reject_review(bw_client *client, GCancellable *cancellable, const gchar *ticket,
                              bw_op_result_cb cb, gpointer user);
+void bw_client_send_result(bw_client *client, GCancellable *cancellable, const gchar *ticket,
+                           bw_op_result_cb cb, gpointer user);
 /* amount_sats is a strict decimal string (see bw_sats_parse). */
 void bw_client_send_draft(bw_client *client, GCancellable *cancellable, const gchar *script_hex,
                           const gchar *amount_sats, bw_review_cb cb, gpointer user);

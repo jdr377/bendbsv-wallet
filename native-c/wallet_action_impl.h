@@ -5,6 +5,9 @@
 
 enum { MAX_OUTPUTS = 512, MAX_TAGS = 64, WALLET_NEEDS_REVIEW = -1 };
 #define MAX_MONEY UINT64_C(2100000000000000)
+#define WALLET_OPERATOR_ORIGIN "operator:local"
+
+typedef enum { FUNDING_UNVERIFIED, FUNDING_PENDING, FUNDING_CONFIRMED } wallet_funding_status;
 
 bool action_count(reader *r, size_t max, size_t *count, bool optional);
 bool action_flag(reader *r, uint8_t *flag);
@@ -18,12 +21,9 @@ int action_error(bendbsv_status status, const char **error);
 int native_spend(wallet_actions *wallet, wallet_snapshot *snapshot, const wallet_request *request,
                  bool approved, writer *reply, wallet_review *review, const char **error);
 
-/* Operator balance projection (lane 2 fix): the same verified-funding and
- * signability checks build_draft applies to coin-selection candidates, so
- * the dashboard can never advertise funds the wallet cannot actually spend
- * (e.g. basket outputs whose keys the desktop wallet does not hold). */
-bool native_wallet_funding_verified(wallet_actions *wallet, const wallet_snapshot *snapshot,
-                                    const wallet_output *row);
+/* Bend distinguishes a verified unmined subject from canonical inclusion. */
+wallet_funding_status native_wallet_funding_status(wallet_actions *wallet,
+                                                    const wallet_snapshot *snapshot, bytes txid);
 bool native_wallet_output_signable(wallet_actions *wallet, const wallet_snapshot *snapshot,
                                    const wallet_output *row);
 

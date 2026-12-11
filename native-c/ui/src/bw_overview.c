@@ -245,7 +245,7 @@ static void request_free(BwOverviewRequest *request) {
 }
 
 static gboolean fixture_from_env(void) {
-    return g_getenv("BW_FIXTURE") != NULL;
+    return g_strcmp0(g_getenv("BW_FIXTURE"), "1") == 0;
 }
 
 static void set_accessible_label(GtkWidget *widget, const gchar *label) {
@@ -557,7 +557,7 @@ GtkWidget *bw_overview_view_new(bw_client *client) {
     gtk_grid_set_column_spacing(GTK_GRID(grid), 18);
     gtk_box_append(GTK_BOX(root), grid);
     add_balance_row(GTK_GRID(grid), 0, "Confirmed", &state->confirmed_label);
-    add_balance_row(GTK_GRID(grid), 1, "Pending (unconfirmed local)", &state->pending_label);
+    add_balance_row(GTK_GRID(grid), 1, "Pending (unconfirmed)", &state->pending_label);
     add_balance_row(GTK_GRID(grid), 2, "Spendable", &state->spendable_label);
     add_balance_row(GTK_GRID(grid), 3, "Held", &state->held_label);
     add_balance_row(GTK_GRID(grid), 4, "Reserved", &state->reserved_label);

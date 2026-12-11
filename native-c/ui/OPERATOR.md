@@ -31,8 +31,10 @@ remains the sole authority for keys, state, grants, reviews, and delivery.
 ## Framing
 
 - Newline-delimited UTF-8 JSON, one object per line, both directions.
-- Request frame (excluding newline) max 65536 bytes; response frame max
-  262144 bytes. Oversized, partial-at-EOF, malformed, or unsupported-version
+- Request frame (excluding newline) max 65536 bytes. A request ID is a
+  nonempty UTF-8 string of at most 128 bytes. The complete encoded response,
+  including its ID, envelope and newline, is at most 262144 bytes. Oversized,
+  partial-at-EOF, malformed, or unsupported-version
   frames are rejected with an error frame (or connection close at EOF) and
   never crash or wedge the peer. A frame without a trailing newline at EOF is
   discarded.
@@ -85,18 +87,15 @@ Params: none. Result fields:
   - output with a canonical spending observation, or local Spent: excluded
   - local Reserved: `reserved_sats`
   - held (noSend ancestry hidden set): `held_sats`
-  - **verified funding**: `confirmed_sats` — the output's retained funding
-    proof verifies against the canonical header archive (or a canonical
-    funding observation is present). This is the same check the native
-    draft path applies to coin-selection candidates; a merely local,
-    unverified output is never confirmed.
-  - otherwise (local unspent, proof absent or unverified): `pending_sats`
-  - `spendable_sats` is a subset of `confirmed_sats`: verified outputs the
-    wallet can also sign for (identity or BRC-29-derived key matches the
-    locking script) with no conflicting observed spend. It never includes
-    confirmed-but-unsignable outputs (e.g. basket insertions) and never
-    includes pending outputs. Verification is cached per funding txid
-    (cap 64 distinct txids per snapshot; excess is treated as unverified).
+  - `confirmed_sats`: Bend verifies canonical block inclusion for the
+    funding transaction itself, or a canonical funding observation remains
+    valid after reconciliation.
+  - `pending_sats`: live outputs without canonical inclusion, including
+    zero-conf change whose ancestry verifies.
+  - `spendable_sats`: confirmed or pending outputs with valid funding proof,
+    a matching signing key in the native wallet, and no observed conflict.
+    Reserved, held and unsignable basket outputs are excluded. The actual
+    draft still checks eligible inputs and the transaction fee.
   `available:false` (state unreadable) means the GUI shows balances as
   unavailable, distinct from a real zero.
 - `health`: `{tip_height (string|null), tip_id (hex|null), sync_state
@@ -128,7 +127,7 @@ available, held, attempts, retry_at_unix|null, time_unix|null, origin|null,
 fee_sats|null}`.
 Statuses: outbox -> `held|queued|retrying|submitted` (broadcaster
 acknowledgement is **submitted**, never "confirmed"); draft -> `draft`;
-output -> `confirmed` (verified funding, same rule as the balance buckets)
+output -> `confirmed` (canonical subject inclusion, same rule as the balances)
 | `pending|held|reserved|spent`. Times are `null` unless
 the wallet supplies them. `total` counts all entries before pagination;
 `truncated:true` when the endpoint's 2048-entry projection cap was hit.
@@ -176,7 +175,18 @@ Params: `{ticket}` — the exact 36-hex-char ticket from a live review object.
   `{ticket, target:"operator", decision_recorded:true, txid:"<display hex>"}`
   on success.
 - Unknown, expired, superseded, or already-decided tickets ->
-  `stale_review`, wallet state unchanged. The decisions are one-shot.
+  `stale_review`. This request does not mutate wallet state. An earlier
+  approval for the same ticket may already have committed.
+
+### send_result
+Params: `{ticket}`, the exact 36-character lowercase hex local send ticket.
+Read-only. A local approval saves its ticket and TXID in the same durable
+snapshot commit as the signed outbox entry. This operation returns
+`{ticket, target:"operator", decision_recorded:true, txid:"<display hex>"}`
+for that ticket across restarts. If no receipt exists, it returns
+`decision_recorded:false` and `txid:null`. The GUI displays an unknown
+outcome when it cannot recover the receipt. dApp decisions never produce
+a local send receipt.
 
 ### send_draft
 Params: `{script_hex, amount_sats:"<decimal>"}`. There is no canonical
@@ -204,11 +214,12 @@ Every output / batch item the wallet supplied is included.
 
 ## Client retry and freshness rules (GUI)
 
-- Only reads (`hello`, `snapshot`, `history`, `grants`) may be retried
+- Only reads (`hello`, `snapshot`, `history`, `grants`, `send_result`) may be retried
   automatically, and only once per user-visible operation unless the user
   refreshes again. Mutations (`grant`, `revoke`, `deny_origin`,
   `approve_review`, `reject_review`, `send_draft`, `shutdown`) are never
-  auto-retried: a lost response is resolved by re-fetching snapshot state.
+  auto-retried. For a lost local approval response, read `send_result`
+  for the original ticket.
 - Responses are matched by `id`. Unknown, duplicate, or pre-restart ids are
   discarded. A snapshot whose `instance_id` differs from the hello instance
   is discarded (`version_mismatch`).

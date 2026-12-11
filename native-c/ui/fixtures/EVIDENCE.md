@@ -348,3 +348,22 @@ Remaining gaps: Windows 150%-scaling screenshot; endpoint response
 budget is enforced for snapshot/history/grants (single-review results
 are bounded by the 64KiB raw-tx limit); installer/native-Windows wallet
 runtime remain follow-ups per the brief.
+
+## Alpha stabilization after the second review
+
+- The native WalletClient fixture distinguishes canonical block inclusion
+  from verified zero-conf ancestry. Immediately after signing it observes
+  50 confirmed sats, 776 pending sats and 776 spendable sats. The change
+  output is pending in history and funds a subsequent draft.
+- The fixture discards the local approval reply, then reads the exact
+  ticket's committed TXID after endpoint restart. A dApp approval and a
+  rejected local ticket return no local-send receipt. Replaying the
+  consumed approval returns a stale-review error.
+- The native smoke test uses 1,150 saved grants, a maximally escaped valid
+  request ID, and a 24,000-byte ID. The endpoint rejects the oversized ID
+  and enforces the byte limit on the complete encoded response.
+- The real WalletClient fixture passed on Linux and Windows-to-WSL,
+  including held-batch publication and outbox retry across a detached proof.
+  The GUI launched on Windows with a real empty WSL profile. These runs use
+  fixture transactions and a controlled broadcaster or no broadcaster.
+- Windows 150% scaling is deferred for the development alpha.

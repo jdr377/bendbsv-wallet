@@ -11,11 +11,10 @@ the existing Linux wallet through a configured WSL2 distribution
 (`wsl.exe -d <distro> --exec <linux exe> serve-operator ...`). There is no
 Windows port of the wallet runtime in this alpha and no public installer.
 
-## Scaffolding status
-
-Lane 1 skeleton: shared types/helpers, CMake presets, stub client/shell/
-views/fake child (each marked with its owning lane). Workers replace their
-stub file in place; see the ownership map in OPERATOR.md.
+The development alpha includes wallet balance and refresh, local history,
+origin grants and native approvals, outbox status, profile setup, P2PKH
+locking-script sends, and diagnostics. Fixture mode exercises the same GTK
+views with a scripted wallet process.
 
 ## Linux build
 
@@ -82,8 +81,8 @@ executable (on Windows: its Linux path inside the configured distro), and
 
 ## Lint and sanitizers
 
-Single entry points land with lane 10 (`scripts/check.sh` /
-`scripts/check.ps1`): clang-format, `-Wall -Wextra -Wpedantic -Werror
+Use `scripts/check.sh` on Linux and `scripts/check.ps1` on Windows.
+The checks cover clang-format, `-Wall -Wextra -Wpedantic -Werror
 -Wformat=2`, clang-tidy `clang-analyzer-*` over new C code, `git diff
---check`. Linux sanitizer build: configure with `-DBW_SANITIZERS=ON` and run
-`ctest --preset linux-dev` under it.
+--check`, and the GTK build and fixture suite. Configure a separate Linux
+build with `-DBW_SANITIZERS=ON` and run `ctest --test-dir <sanitizer-build>`.

@@ -412,7 +412,7 @@ int main(int argc, char **argv) {
         if (g_strcmp0(argv[i], "--fixture") == 0)
             fixture_mode = TRUE;
     }
-    if (g_getenv("BW_FIXTURE") != NULL)
+    if (g_strcmp0(g_getenv("BW_FIXTURE"), "1") == 0)
         fixture_mode = TRUE;
 
     /* Drop --fixture before handing argv to GApplication, which would

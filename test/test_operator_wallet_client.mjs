@@ -627,13 +627,19 @@ try {
     return history.entries.some((entry) => entry.txid === signedId && entry.kind === 'outbox') || null;
   }, 'outbox history entry for signed txid in operator history', 15000);
 
-  // After signing: source spent, change (776) confirmed+spendable, basket
-  // insertion (50) still confirmed but not spendable.
+  // Change is immediately spendable through its verified ancestry. Only
+  // the basket output's subject has canonical block inclusion.
   const afterSign = await operatorOk('snapshot');
   assert.deepEqual(afterSign.balances, {
-    available: true, confirmed_sats: '826', pending_sats: '0',
+    available: true, confirmed_sats: '50', pending_sats: '776',
     spendable_sats: '776', held_sats: '0', reserved_sats: '0', output_count: 3,
-  }, 'post-sign balances must reflect spent source, verified change, unsignable basket');
+  }, 'post-sign balances distinguish canonical inclusion from zero-conf spendability');
+  const signedRows = (await operatorOk('history', { txid: signedId })).entries;
+  assert.ok(signedRows.some((entry) =>
+    entry.kind === 'output' && entry.satoshis === '776' && entry.status === 'pending'));
+  const noDappReceipt = await operatorOk('send_result', { ticket: signingReview.ticket });
+  assert.equal(noDappReceipt.decision_recorded, false);
+  assert.equal(noDappReceipt.txid, null, 'dApp approvals cannot resolve a local send');
 
   // --- held-batch publication through the operator channel -----------------
   await restartOperator([broadcaster]);
@@ -748,6 +754,34 @@ try {
   }, 'probe tx submitted after proof restored', 25000);
   assert.ok(probeAttemptsBefore() >= 2, 'delivery resumed after proof restored');
 
+  // A local approval may commit even when the GUI never receives the reply.
+  // The exact approval ticket recovers the TXID after restart, with the
+  // unrelated dApp outbox entries still present.
+  await restartOperator();
+  const rejectedSend = await operatorOk('send_draft', { amount_sats: '50', script_hex: recipientScript });
+  await operatorOk('reject_review', { ticket: rejectedSend.ticket });
+  const localSend = await operatorOk('send_draft', { amount_sats: '50', script_hex: recipientScript });
+  const beforeApproval = await operatorOk('send_result', { ticket: localSend.ticket });
+  assert.equal(beforeApproval.decision_recorded, false);
+  // Leave the approval ID unregistered so the client drops the response.
+  service.stdin.write(JSON.stringify({
+    id: 'discarded-local-approval', protocol: 1, op: 'approve_review', params: { ticket: localSend.ticket },
+  }) + '\n');
+  const localApproval = await operatorOk('send_result', { ticket: localSend.ticket });
+  assert.equal(localApproval.decision_recorded, true);
+  assert.match(localApproval.txid, /^[0-9a-f]{64}$/);
+  assert.notEqual(localApproval.txid, probeTxid);
+  await restartOperator();
+  const recovered = await operatorOk('send_result', { ticket: localSend.ticket });
+  assert.deepEqual(recovered, localApproval, 'ticket result survives a native wallet restart');
+  const afterReject = await operatorOk('send_result', { ticket: rejectedSend.ticket });
+  assert.equal(afterReject.decision_recorded, false);
+  assert.equal(afterReject.txid, null);
+  const retried = await operatorRequest('approve_review', { ticket: localSend.ticket });
+  assert.equal(retried.error?.code, 'stale_review');
+  const localRows = (await operatorOk('history', { txid: recovered.txid })).entries;
+  assert.ok(localRows.some((entry) => entry.kind === 'outbox' && entry.txid === recovered.txid));
+
   // --- revoke through operator -> authentication gone ----------------------
   const revokeResult = await operatorOk('revoke', { origin: first });
   assert.equal(revokeResult.revoked, true);
@@ -756,7 +790,7 @@ try {
   const finalSnapshot = await operatorOk('snapshot');
   assert.ok(!(finalSnapshot.grants ?? []).includes(first), 'revoked origin absent from operator snapshot grants');
 
-  console.log('OPERATOR_WALLET_CLIENT_OK transport=operator+http exact_origin_grant=ok similar_origin_denied=ok import_review=ok draft_reject=ok draft_approve=ok signing_approve=ok outbox_history=ok held_batch_publication=ok reorg_outbox_status=ok revoke=ok');
+  console.log('OPERATOR_WALLET_CLIENT_OK transport=operator+http exact_origin_grant=ok similar_origin_denied=ok import_review=ok draft_reject=ok draft_approve=ok signing_approve=ok outbox_history=ok held_batch_publication=ok reorg_outbox_status=ok exact_send_receipt=ok zero_conf_balance=ok revoke=ok');
 } catch (error) {
   failure = error;
   console.error('OPERATOR_WALLET_CLIENT_FAILED: ' + (error?.stack ?? error));
