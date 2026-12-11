@@ -23,6 +23,7 @@ import {
   lookupDerivationForOutput,
   buildBackupBundle,
   validateBackupBundle,
+  notifyDiscovery,
 } from './derivation_registry.mjs';
 
 const reclaimTag = new TextEncoder().encode('p nosend reclaim');
@@ -288,47 +289,60 @@ export class WalletRuntime {
     origin = this.defaultOrigin,
   } = {}) {
     await this._requireApproval({ origin, action: 'createReceiveAddress' });
-    const snap = await this.store.load();
-    const registry = readRegistryFromMetadata(snap.metadata, this._registryDefaults());
-    const index = registry.nextReceiveIndex;
-    const derived = this._deriveIndexedAddress('receive', index);
+    if ([amount, expiresAt].some((value) => value != null && (!Number.isSafeInteger(Number(value)) || Number(value) < 0))) {
+      throw new WalletError('bad-argument', 'receive amount and expiry must be non-negative integers');
+    }
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const snap = await this.store.load();
+      const registry = readRegistryFromMetadata(snap.metadata, this._registryDefaults());
+      const index = registry.nextReceiveIndex;
+      if (!Number.isSafeInteger(index) || index < 0 || !Number.isSafeInteger(index + 1)) {
+        throw new WalletError('resource-limit', 'receive address counter exhausted');
+      }
+      const derived = this._deriveIndexedAddress('receive', index);
 
-    registry.nextReceiveIndex = index + 1;
-    const entry = {
-      index,
-      address: derived.address,
-      keyId: derived.deriv.keyId,
-      derivationPrefix: derived.deriv.derivationPrefix,
-      derivationSuffix: derived.deriv.derivationSuffix,
-      lockingScriptHex: derived.lockingScriptHex,
-      scriptHashHex: derived.scriptHashHex,
-      createdAt: Date.now(),
-      status: 'active',
-      everFunded: false,
-      seen: [],
-      ...(label != null ? { label: String(label) } : {}),
-      ...(amount != null ? { amount: Number(amount) } : {}),
-      ...(expiresAt != null ? { expiresAt: Number(expiresAt) } : {}),
-    };
-    registry.receiveEntries.push(entry);
-    registerDerivationRecord(registry, {
-      lockingScript: derived.lockingScript,
-      derivation: derived.deriv,
-    });
+      registry.nextReceiveIndex = index + 1;
+      const entry = {
+        index,
+        address: derived.address,
+        keyId: derived.deriv.keyId,
+        derivationPrefix: derived.deriv.derivationPrefix,
+        derivationSuffix: derived.deriv.derivationSuffix,
+        lockingScriptHex: derived.lockingScriptHex,
+        scriptHashHex: derived.scriptHashHex,
+        createdAt: Date.now(),
+        status: 'active',
+        everFunded: false,
+        seen: [],
+        ...(label != null ? { label: String(label) } : {}),
+        ...(amount != null ? { amount: Number(amount) } : {}),
+        ...(expiresAt != null ? { expiresAt: Number(expiresAt) } : {}),
+      };
+      registry.receiveEntries.push(entry);
+      registerDerivationRecord(registry, {
+        lockingScript: derived.lockingScript,
+        derivation: derived.deriv,
+      });
 
-    const nextMeta = writeRegistryToMetadata(snap.metadata, registry);
-    await this.store.commitCas(snap.version, snap.stateBytes, [], nextMeta);
+      const nextMeta = writeRegistryToMetadata(snap.metadata, registry);
+      try {
+        await this.store.commitCas(snap.version, snap.stateBytes, [], nextMeta);
+      } catch (error) {
+        if (error?.code !== 'CAS_CONFLICT' || attempt === 3) throw error;
+        continue;
+      }
 
-    return {
-      index,
-      address: derived.address,
-      pubKey: derived.pubKey,
-      lockingScript: derived.lockingScript,
-      keyId: derived.deriv.keyId,
-      derivationPrefix: derived.deriv.derivationPrefix,
-      derivationSuffix: derived.deriv.derivationSuffix,
-      senderIdentityKey: getAnyonePublicKey(),
-    };
+      return {
+        index,
+        address: derived.address,
+        pubKey: derived.pubKey,
+        lockingScript: derived.lockingScript,
+        keyId: derived.deriv.keyId,
+        derivationPrefix: derived.deriv.derivationPrefix,
+        derivationSuffix: derived.deriv.derivationSuffix,
+        senderIdentityKey: getAnyonePublicKey(),
+      };
+    }
   }
 
   async listReceiveAddresses() {
@@ -368,14 +382,15 @@ export class WalletRuntime {
     return reports ? outputs.filter((_, i) => !reports[i].spent) : outputs;
   }
 
-  async _updateWalletChainState(transition) {
+  async _updateWalletChainState(transition, updateMetadata) {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const snapshot = await this.store.load();
       const stateBytes = await transition(snapshot.stateBytes);
       if (bytesEq(snapshot.stateBytes, stateBytes)) return snapshot;
       try {
-        const version = await this.store.commitCas(snapshot.version, stateBytes);
-        return { ...snapshot, version, stateBytes };
+        const metadata = updateMetadata?.(snapshot, stateBytes);
+        const version = await this.store.commitCas(snapshot.version, stateBytes, [], metadata);
+        return { ...snapshot, version, stateBytes, metadata: metadata ?? snapshot.metadata };
       } catch (error) {
         if (error?.code !== 'CAS_CONFLICT' || attempt === 3) throw error;
       }
@@ -412,7 +427,37 @@ export class WalletRuntime {
         }), 'reconcile wallet evidence').nextStateBytes;
       }
       throw new WalletError('untrusted-anchor', 'canonical header tip changed during wallet reconciliation');
-    });
+    }, (snapshot, stateBytes) => this._resetDetachedReceiveMarks(snapshot, stateBytes));
+  }
+
+  _resetDetachedReceiveMarks(snapshot, stateBytes) {
+    if (!snapshot.metadata?.registry?.receiveEntries?.length) return;
+    const previous = wallet.decodeWalletState(snapshot.stateBytes).outputs;
+    const detached = new Set(previous.filter((row) => row.confirmation).map((row) => outpointKey(row.txid, row.vout)));
+    if (!detached.size) return;
+    for (const row of wallet.decodeWalletState(stateBytes).outputs) {
+      if (row.confirmation) detached.delete(outpointKey(row.txid, row.vout));
+    }
+    if (!detached.size) return;
+    const registry = readRegistryFromMetadata(snapshot.metadata, this._registryDefaults());
+    let changed = false;
+    for (const entry of registry.receiveEntries) {
+      const seen = entry.seen.filter((point) => !detached.has(point));
+      if (seen.length === entry.seen.length) continue;
+      entry.seen = seen;
+      entry.status = 'active';
+      changed = true;
+    }
+    if (changed) return writeRegistryToMetadata(snapshot.metadata, registry);
+  }
+
+  async _updateReceiveEntry(snapshot, index, update) {
+    const registry = readRegistryFromMetadata(snapshot.metadata, this._registryDefaults());
+    const entry = registry.receiveEntries.find((row) => row.index === index);
+    if (!entry) throw new WalletError('unknown-reference', 'unknown receive address index');
+    if (!update(entry)) return false;
+    await this.store.commitCas(snapshot.version, snapshot.stateBytes, [], writeRegistryToMetadata(snapshot.metadata, registry));
+    return true;
   }
 
   async reconcileChainSpends(indexer = this.chain.chainIndexer) {
@@ -1103,7 +1148,7 @@ export class WalletRuntime {
     senderIdentityKey = null,
     spvOptions = null,
     origin = this.defaultOrigin,
-  }) {
+  }, discovered = false) {
     await this._requireApproval({ origin, action: 'internalize' });
     const snap = await this.store.load();
     const registry = readRegistryFromMetadata(snap.metadata, this._registryDefaults());
@@ -1124,8 +1169,20 @@ export class WalletRuntime {
       : hexToBytes(deriv.counterpartyHex);
     const spv = spvOptions ?? await this.chain.getSpvOptions('atomic', { beefBytes: atomicBeef });
 
+    let prior = null;
+    if (discovered) {
+      if (deriv.role !== 'receive' || !registry.receiveEntries.some((entry) => entry.index === deriv.index)) {
+        throw new WalletError('unknown-reference', 'discovery requires a handed-out receive address');
+      }
+      const { subjectTxid } = unwrap(consumer.decodeAtomicBeef(atomicBeef), 'decode discovered deposit');
+      prior = wallet.decodeWalletState(snap.stateBytes).outputs.find(
+        (row) => row.vout === outputIndex && bytesEq(row.txid, subjectTxid),
+      );
+    }
     const res = this._callInternalize({
-      state: snap.stateBytes,
+      // A detached receipt still has a wallet row. Verify ownership and fresh
+      // evidence independently, then observe it on the existing Bend state.
+      state: prior ? wallet.encodeWalletState(wallet.emptyWalletState()) : snap.stateBytes,
       atomicBeef,
       outputs: [{
         outputIndex,
@@ -1144,6 +1201,10 @@ export class WalletRuntime {
     const internalizedOut = nextState.outputs.find(
       (o) => toHex(o.txid) === txidHex && o.vout === outputIndex,
     );
+    if (prior && (!internalizedOut || !bytesEq(prior.lockingScript, internalizedOut.lockingScript) ||
+        prior.satoshis !== internalizedOut.satoshis)) {
+      throw new WalletError('invalid-receipt', 'discovered output does not match the stored wallet row');
+    }
     if (internalizedOut) {
       registerDerivationRecord(registry, {
         lockingScript: internalizedOut.lockingScript,
@@ -1158,6 +1219,7 @@ export class WalletRuntime {
       const existing = registry.receiveEntries.find((e) => e.index === deriv.index);
       if (existing) {
         existing.everFunded = true;
+        if (discovered) existing.status = 'active';
         if (!existing.seen.includes(opKey)) existing.seen.push(opKey);
       }
     } else if (deriv.role === 'change' && deriv.index !== null) {
@@ -1167,7 +1229,7 @@ export class WalletRuntime {
     }
 
     const nextMeta = writeRegistryToMetadata(snap.metadata, registry);
-    const stateBytes = this._observeInternalized(ok.nextStateBytes, atomicBeef, spv);
+    const stateBytes = this._observeInternalized(prior ? snap.stateBytes : ok.nextStateBytes, atomicBeef, spv);
     await this.store.commitCas(snap.version, stateBytes, [], nextMeta);
     if (typeof this.chain.rememberAtomicBeef === 'function') {
       this.chain.rememberAtomicBeef(txidHex, atomicBeef);
@@ -1235,6 +1297,8 @@ export class WalletRuntime {
         everFunded: Boolean(prev?.everFunded),
         seen: Array.isArray(prev?.seen) ? prev.seen.slice() : [],
         ...(prev?.label != null ? { label: prev.label } : {}),
+        ...(prev?.amount != null ? { amount: prev.amount } : {}),
+        ...(prev?.expiresAt != null ? { expiresAt: prev.expiresAt } : {}),
       });
       registerDerivationRecord(rebuilt, {
         lockingScript: derived.lockingScript,
@@ -1324,6 +1388,7 @@ export class WalletRuntime {
     highestChangeIndex = null,
     gapLimit = 20,
     force = false,
+    onProgress,
     spvFlags = 25,
     scriptWork = 4096,
     origin = this.defaultOrigin,
@@ -1332,21 +1397,20 @@ export class WalletRuntime {
     if (!chainIndexer || !proofSource || !headerStore) {
       throw new WalletError('missing-dependency', 'recoverFromChain requires { chainIndexer, proofSource, headerStore }');
     }
-
-    let reg;
-    if (backup) {
-      reg = await this.restoreBackup(backup, { force: true });
-    } else {
-      const snap0 = await this.store.load();
-      const st0 = wallet.decodeWalletState(snap0.stateBytes);
-      reg = readRegistryFromMetadata(snap0.metadata, this._registryDefaults());
-      if (!force && (st0.outputs.length > 0 || reg.nextReceiveIndex > 0 || reg.nextChangeIndex > 0)) {
-        throw new WalletError('invalid-transition', 'refusing to recover into non-empty wallet without force=true');
-      }
+    const recvLimit = highestReceiveIndex ?? backup?.nextReceiveIndex ?? null;
+    const chgLimit = highestChangeIndex ?? backup?.nextChangeIndex ?? null;
+    if ([recvLimit, chgLimit].some((count) => count !== null && (!Number.isSafeInteger(count) || count < 0)) ||
+        !Number.isSafeInteger(gapLimit) || gapLimit < 1) {
+      throw new WalletError('bad-argument', 'recovery requires non-negative counters and a positive gap limit');
     }
 
-    const recvLimit = highestReceiveIndex ?? (backup ? backup.nextReceiveIndex : null);
-    const chgLimit = highestChangeIndex ?? (backup ? backup.nextChangeIndex : null);
+    const snap0 = await this.store.load();
+    const st0 = wallet.decodeWalletState(snap0.stateBytes);
+    let reg = readRegistryFromMetadata(snap0.metadata, this._registryDefaults());
+    if (!force && (st0.outputs.length > 0 || reg.nextReceiveIndex > 0 || reg.nextChangeIndex > 0)) {
+      throw new WalletError('invalid-transition', 'refusing to recover into non-empty wallet without force=true');
+    }
+    if (backup) reg = await this.restoreBackup(backup, { force });
 
     const recoveredOutputs = [];
     let skippedSpent = 0;
@@ -1442,6 +1506,7 @@ export class WalletRuntime {
       let highestObserved = explicitCount != null ? explicitCount : 0;
       while (explicitCount != null ? i < explicitCount : emptyRun < gapLimit) {
         const derived = this._deriveIndexedAddress(role, i);
+        await notifyDiscovery(onProgress, { role, index: i, address: derived.address });
         if (role === 'receive') scannedReceive += 1;
         else scannedChange += 1;
         const { foundAny } = await scanAndAbsorb({ address: derived.address, deriv: derived.deriv });

@@ -484,7 +484,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     w.reconciler.close();
     w = null;
 
-    // 5. Restart from disk ONLY — reconcileOnce recovers outbox, broadcasts (SEEN_ON_NETWORK),
+    // 5. Restart from disk ONLY â€” reconcileOnce recovers outbox, broadcasts (SEEN_ON_NETWORK),
     //    then after mining block 1002 promotes via Bend SPV (MINED -> completed)!
     const wRestarted = openStack(tmpDir1, { withCheckpoint: false, entropyHex: '55'.repeat(16) });
     const lifecycleEvents = [];
@@ -964,6 +964,20 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     assert.deepEqual(await runtime.getBalanceBreakdown(), { confirmed: 9000n, pending: 0n, total: 9000n });
     assert.equal(wallet.decodeWalletState((await runtime.store.load()).stateBytes).outputs[0].chainSpend, undefined);
     assert.deepEqual(await receiving.getBalanceBreakdown(), { confirmed: 0n, pending: 5000n, total: 5000n });
+    assert.deepEqual((await receiving.listReceiveAddresses())[0].seen, []);
+    receivingReconciler.peer = fork.peer;
+    assert.deepEqual((await receivingReconciler.discover()).discovered, []);
+    const remined = fork.mineTx(externalPayment.signedTx);
+    await headers.syncFrom(fork.peer.headerSync);
+    const rediscovered = await receivingReconciler.discover();
+    assert.deepEqual(rediscovered.errors, []);
+    assert.deepEqual(rediscovered.discovered.map(({ blockHeight }) => blockHeight), [remined.height]);
+    assert.deepEqual(await receiving.getBalanceBreakdown(), { confirmed: 5000n, pending: 0n, total: 5000n });
+    assert.equal(wallet.decodeWalletState((await receiving.store.load()).stateBytes).outputs.length, 1);
+    const receivePoint = externalPayment.txidHex + '.' + recipientVout;
+    assert.equal(await receivingReconciler.unsee(inboundAddress.index, receivePoint), true);
+    assert.equal(await receivingReconciler.unsee(inboundAddress.index, receivePoint), false);
+    assert.deepEqual((await receiving.listReceiveAddresses())[0].seen, []);
   } finally {
     reconciler.close();
     receivingReconciler?.close();
@@ -1924,4 +1938,114 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   }
 }
 
-console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok brc177_sync=ok brc177_batch_sync=ok brc177_fence=ok brc177_reclaim_reorg=ok brc177_cross_wallet=ok brc177_mixed_roots=ok brc177_signable_child=ok brc177_signable_delivery=ok brc177_color=ok browser_safe=ok');
+/* === BRC-155: Fresh pruning, rollback, and recovery of late deposits === */
+{
+  const sim = createSimChain();
+  const headers = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
+  const chain = createPeerChainProvider({ headerStore: headers, peer: sim.peer });
+  const keys = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '65') });
+  const store = new MemoryCasStore();
+  const runtime = new WalletRuntime({ store, keys, chain });
+  const [late, live, drained] = await Promise.all([
+    runtime.createReceiveAddress({ expiresAt: 1, label: 'invoice', amount: 800 }),
+    runtime.createReceiveAddress({ expiresAt: 1 }),
+    runtime.createReceiveAddress({ expiresAt: 1 }),
+  ]);
+  assert.deepEqual([late.index, live.index, drained.index].sort((a, b) => a - b), [0, 1, 2]);
+  const unreliable = await runtime.createReceiveAddress({ expiresAt: 1 });
+  const fresh = await runtime.createReceiveAddress();
+  const paid = (entry, tag, satoshis) => buildFundingTx(tag, [{ satoshis, lockingScript: entry.lockingScript }]);
+  const soon = paid(live, 0x9e, 1300n);
+  const spent = paid(drained, 0x9f, 700n);
+  const initiallySpent = sim.mineTx(spent.rawTx);
+  await headers.syncFrom(sim.peer.headerSync);
+  await runtime.internalizeDeposit({
+    atomicBeef: buildMinedAtomicBeef({ ...spent, bumpBytes: initiallySpent.bumpBytes }), index: drained.index,
+  });
+  sim.spendsByOutpoint.set(spent.txidHex + '.0', '91'.repeat(32));
+  let failUnreliable = true;
+  const scanned = [];
+  const originalScan = sim.peer.chainIndexer.getUtxosByScriptHash;
+  sim.peer.chainIndexer.getUtxosByScriptHash = (address) => {
+    scanned.push(address);
+    if (address === unreliable.address && failUnreliable) throw new Error('indexer offline for this address');
+    return originalScan(address);
+  };
+  const rec = new WalletReconciler({ runtime, headerStore: headers, peer: sim.peer });
+  try {
+    const initial = await rec.discover();
+    assert.deepEqual(initial.discovered, []);
+    assert.deepEqual(initial.errors.map(({ index }) => index), [unreliable.index]);
+    sim.mineTx(soon.rawTx);
+    await headers.syncFrom(sim.peer.headerSync);
+    scanned.length = 0;
+    const errors = [];
+    const pruned = await rec.prune({ onError(error) { errors.push(error); throw new Error('telemetry'); } });
+    assert.deepEqual(pruned.pruned, [late.index, drained.index].sort((a, b) => a - b));
+    assert.deepEqual(pruned.discovered.map(({ index }) => index), [live.index]);
+    assert.equal(pruned.skippedSpent, 1);
+    assert.deepEqual(errors.map(({ index }) => index), [unreliable.index]);
+    assert.ok(!scanned.includes(fresh.address));
+    const retired = await rec.deepScanRange();
+    assert.deepEqual(retired.map(({ index }) => index), pruned.pruned);
+    failUnreliable = false;
+
+    const latePayment = paid(late, 0xa0, 800n);
+    sim.mineTx(latePayment.rawTx);
+    await headers.syncFrom(sim.peer.headerSync);
+    scanned.length = 0;
+    assert.deepEqual((await rec.discover()).discovered, []);
+    assert.ok(!scanned.includes(late.address));
+
+    // A save failure must leave both the wallet credit and discovery mark retryable.
+    const commit = store.commitCas.bind(store);
+    let failCommit = true;
+    store.commitCas = (...args) => {
+      if (failCommit && args[3]?.registry?.receiveEntries.some(
+        (entry) => entry.index === late.index && entry.seen.includes(latePayment.txidHex + '.0'),
+      )) {
+        failCommit = false;
+        throw new Error('injected discovery save failure');
+      }
+      return commit(...args);
+    };
+    const failed = await rec.deepScan({ intervalMs: 0 });
+    assert.deepEqual(failed.reactivated, []);
+    assert.equal(failed.errors[0].error, 'injected discovery save failure');
+    assert.deepEqual((await rec.deepScanRange()).map(({ index }) => index), pruned.pruned);
+    const progress = [];
+    const retried = await rec.deepScan({
+      intervalMs: 0, async onProgress({ index }) { progress.push(index); throw new Error('telemetry'); },
+    });
+    assert.deepEqual(progress, pruned.pruned);
+    assert.deepEqual(retried.reactivated, [late.index]);
+    assert.deepEqual(retried.discovered.map(({ satoshis }) => satoshis), [800n]);
+    assert.deepEqual((await rec.discover()).discovered, []);
+    assert.deepEqual((await rec.deepScanRange()).map(({ index }) => index), [drained.index]);
+    const backup = await runtime.exportBackup();
+    const restoredStore = new MemoryCasStore();
+    const restored = new WalletRuntime({ store: restoredStore, keys, chain });
+    await restored.restoreBackup(backup);
+    const invoice = (await restored.listReceiveAddresses()).find(({ index }) => index === late.index);
+    assert.equal(invoice.amount, 800);
+    assert.equal(invoice.expiresAt, 1);
+    const recRestored = new WalletReconciler({ runtime: restored, headerStore: headers, peer: sim.peer });
+    try {
+      assert.deepEqual((await recRestored.deepScanRange()).map(({ index }) => index), [drained.index]);
+      const report = await recRestored.reconcileOnce({ broadcast: false, discoverInbound: true });
+      assert.ok(report.inbound.discovered.some(({ txidHex }) => txidHex === latePayment.txidHex));
+      await assert.rejects(restored.recoverFromChain({
+        chainIndexer: sim.peer.chainIndexer, proofSource: sim.peer.proofSource, highestReceiveIndex: -1, force: true,
+      }), { status: 'bad-argument' });
+      await assert.rejects(restored.recoverFromChain({
+        chainIndexer: sim.peer.chainIndexer, proofSource: sim.peer.proofSource, backup,
+      }), { status: 'invalid-transition' });
+    } finally {
+      await recRestored.close();
+    }
+  } finally {
+    await rec.close();
+  }
+}
+
+console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok brc177_sync=ok brc177_batch_sync=ok brc177_fence=ok brc177_reclaim_reorg=ok brc177_cross_wallet=ok brc177_mixed_roots=ok brc177_signable_child=ok brc177_signable_delivery=ok brc177_color=ok brc155_discovery=ok browser_safe=ok');

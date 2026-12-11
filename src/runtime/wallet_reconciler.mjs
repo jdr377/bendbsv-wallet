@@ -3,6 +3,7 @@ import * as wallet from '@bendbsv/core/wallet';
 import { WalletError } from './wallet_runtime.mjs';
 import { buildMinedAtomicBeef } from './atomic_beef.mjs';
 import { bytesToHex, hexToBytes } from './header_store.mjs';
+import { notifyDiscovery, outpointKey } from './derivation_registry.mjs';
 
 const VALID_STATUSES = new Set([
   'unsigned', 'nosend', 'nonfinal', 'sending', 'unproven', 'completed', 'failed',
@@ -10,6 +11,12 @@ const VALID_STATUSES = new Set([
 
 const NON_ABORTABLE_STATUSES = new Set(['sending', 'unproven', 'completed']);
 const MAX_TIMER_MS = 0x7fffffff;
+const PRUNE_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+function isReceiveOutpoint(txidHex, vout) {
+  return typeof txidHex === 'string' && /^[0-9a-f]{64}$/i.test(txidHex) &&
+    Number.isInteger(vout) && vout >= 0 && vout <= 0xffffffff;
+}
 
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
@@ -303,7 +310,10 @@ export class WalletReconciler {
   async _runPoll(run) {
     run.lastStartedAt = Date.now();
     try {
-      const report = await this.reconcileOnce();
+      const report = await this.reconcileOnce({ discoverInbound: true });
+      if (report.inbound?.errors.length) {
+        throw new Error('receive discovery: ' + report.inbound.errors[0].error);
+      }
       if (report.peerErrors?.length) {
         const { operation, message } = report.peerErrors[0];
         throw new Error(operation + ': ' + message);
@@ -603,106 +613,180 @@ export class WalletReconciler {
     return { ...sent, action };
   }
 
-  /**
-   * Scan active BRC-155 receive addresses and internalize deposits only after Bend verifies
-   * a canonical inclusion proof or the pending transaction's ancestry.
-   */
-  async syncInboundOnce({ origin = undefined } = {}) {
-    if (!this.peer.chainIndexer || !this.peer.proofSource) {
-      return { discovered: [], skippedSpent: 0, errors: [] };
+  syncInboundOnce(options) {
+    return this.discover(options);
+  }
+
+  discover(options = {}) {
+    return this._withLock(() => this._discoverLocked(options));
+  }
+
+  prune({ pruneAgeMs = PRUNE_AGE_MS, ...options } = {}) {
+    if (!Number.isSafeInteger(pruneAgeMs) || pruneAgeMs < 0) {
+      throw new WalletError('bad-argument', 'pruneAgeMs must be a non-negative integer');
     }
-    const entries = await this.runtime.listReceiveAddresses();
-    const active = entries.filter((e) => e.status === 'active');
-    const discovered = [];
-    const errors = [];
-    let skippedSpent = 0;
+    return this._withLock(() => this._walkReceiveAddresses('prune', { ...options, pruneAgeMs }));
+  }
 
-    const snap = await this.runtime.store.load();
-    const st = wallet.decodeWalletState(snap.stateBytes);
-    const trackedSet = new Set(st.outputs.map((o) => `${bytesToHex(o.txid)}.${o.vout}`));
+  async deepScanRange() {
+    return (await this.runtime.listReceiveAddresses()).filter(({ status }) => status === 'pruned');
+  }
 
-    for (const entry of active) {
+  deepScan({ intervalMs = 250, ...options } = {}) {
+    if (!Number.isSafeInteger(intervalMs) || intervalMs < 0 || intervalMs > MAX_TIMER_MS) {
+      throw new WalletError('bad-argument', 'invalid deep-scan interval');
+    }
+    return this._withLock(() => this._walkReceiveAddresses('deepScan', { ...options, intervalMs }));
+  }
+
+  // Called by the host when its proof monitor knows a receipt must be retried.
+  unsee(index, outpoint) {
+    const match = typeof outpoint === 'string' && /^([0-9a-f]{64})\.(0|[1-9][0-9]*)$/i.exec(outpoint);
+    if (!Number.isSafeInteger(index) || index < 0 || !match || !isReceiveOutpoint(match[1], Number(match[2]))) {
+      throw new WalletError('bad-argument', 'unsee requires a receive index and a valid txid.vout');
+    }
+    const key = outpointKey(match[1], Number(match[2]));
+    return this._withLock(async () => {
+      const snapshot = await this.runtime.store.load();
+      return this.runtime._updateReceiveEntry(snapshot, index, (entry) => {
+        if (!entry.seen.includes(key)) return false;
+        entry.seen = entry.seen.filter((point) => point !== key);
+        entry.status = 'active';
+        return true;
+      });
+    });
+  }
+
+  async _discoverLocked(options) {
+    const { discovered, skippedSpent, errors } = await this._walkReceiveAddresses('discover', options);
+    return { discovered, skippedSpent, errors };
+  }
+
+  async _scanReceiveAddress(address) {
+    const indexer = this.peer.chainIndexer;
+    const rows = await indexer.getUtxosByScriptHash(address);
+    if (!Array.isArray(rows) || rows.some((row) => !isReceiveOutpoint(row?.txidHex, row?.vout))) {
+      throw new WalletError('invalid-receipt', 'receive indexer returned malformed outpoints');
+    }
+    const unique = new Map(rows.map(({ txidHex, vout }) => [outpointKey(txidHex, vout), { txidHex, vout }]));
+    const utxos = [...unique.values()];
+    if (!indexer.getSpends || !utxos.length) return { utxos, skippedSpent: 0 };
+    const live = [];
+    for (let start = 0; start < utxos.length; start += 64) {
+      const batch = utxos.slice(start, start + 64);
+      const reports = await this.runtime._checkSpends(batch.map(({ txidHex, vout }) => ({ txid: hexToBytes(txidHex), vout })), indexer);
+      live.push(...batch.filter((_, index) => !reports[index].spent));
+    }
+    return { utxos: live, skippedSpent: utxos.length - live.length };
+  }
+
+  async _walkReceiveAddresses(mode, { origin, onError, onProgress, pruneAgeMs, intervalMs } = {}) {
+    const report = { discovered: [], skippedSpent: 0, errors: [], pruned: [], reactivated: [] };
+    if (!this.peer.chainIndexer?.getUtxosByScriptHash || !this.peer.proofSource) {
+      if (mode !== 'discover') throw new WalletError('missing-dependency', 'receive scan requires an indexer and proof source');
+      return report;
+    }
+
+    await this.runtime.refreshChainEvidence();
+    const now = Date.now();
+    const stale = (entry) => now - entry.createdAt >= pruneAgeMs || (entry.expiresAt != null && now >= entry.expiresAt);
+    const entries = mode === 'deepScan' ? await this.deepScanRange() : (await this.runtime.listReceiveAddresses())
+      .filter((entry) => entry.status === 'active' && (mode !== 'prune' || stale(entry)));
+    const initial = await this.runtime.store.load();
+    const tracked = new Set(wallet.decodeWalletState(initial.stateBytes).outputs.map((row) => outpointKey(row.txid, row.vout)));
+    let lastScanAt = null;
+
+    for (const entry of entries) {
+      const { address, index } = entry;
+      await notifyDiscovery(onProgress, { address, index });
+      if (mode === 'deepScan' && lastScanAt !== null) {
+        const remaining = intervalMs - (Date.now() - lastScanAt);
+        if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
+      }
+      const snapshot = mode === 'prune' ? await this.runtime.store.load() : null;
+      lastScanAt = Date.now();
+      const reportError = async (error) => {
+        const failure = { address, index, error: errorMessage(error) };
+        report.errors.push(failure);
+        await notifyDiscovery(onError, failure);
+      };
+
       try {
-        const utxos = await this.peer.chainIndexer.getUtxosByScriptHash(entry.address);
-        if (!Array.isArray(utxos) || utxos.length === 0) continue;
-
-        let spentSet = new Set();
-        if (typeof this.peer.chainIndexer.getSpends === 'function') {
-          const spends = await this.peer.chainIndexer.getSpends(
-            utxos.map((u) => ({ txidHex: u.txidHex, vout: u.vout })),
-          );
-          spentSet = new Set(
-            spends.filter((s) => s && s.spent).map((s) => `${String(s.txidHex).toLowerCase()}.${s.vout}`),
-          );
+        const { utxos, skippedSpent } = await this._scanReceiveAddress(address);
+        report.skippedSpent += skippedSpent;
+        if (mode === 'prune' && !utxos.length) {
+          const retired = await this.runtime._updateReceiveEntry(snapshot, index, (current) => {
+            if (current.status !== 'active' || current.address !== address || !stale(current)) return false;
+            current.status = 'pruned';
+            return true;
+          });
+          if (retired) report.pruned.push(index);
+          continue;
         }
 
-        for (const u of utxos) {
-          const opKey = `${String(u.txidHex).toLowerCase()}.${u.vout}`;
-          if (spentSet.has(opKey)) {
-            skippedSpent += 1;
+        for (const utxo of utxos) {
+          const point = outpointKey(utxo.txidHex, utxo.vout);
+          if (mode !== 'deepScan' && tracked.has(point) && entry.seen.includes(point)) continue;
+          let item;
+          try {
+            item = await this._internalizeReceiveHint(entry, utxo, origin);
+          } catch (error) {
+            await reportError(error);
             continue;
           }
-          if (trackedSet.has(opKey) || entry.seen?.includes(opKey)) continue;
-
-          const txidHex = String(u.txidHex).toLowerCase();
-          const mp = await this.peer.proofSource.getMerklePath?.(txidHex);
-          let atomicBeef;
-          let blockHeight = null;
-          let spvOptions;
-          if (mp?.bumpBytes instanceof Uint8Array && mp.bumpBytes.length > 0) {
-            const rawTx = await this.peer.proofSource.getRawTx?.(txidHex);
-            if (!(rawTx instanceof Uint8Array) || !rawTx.length) continue;
-            const hashed = consumer.hash256(rawTx);
-            if (hashed.status !== 'ok' || bytesToHex(hashed.digest) !== txidHex) continue;
-            blockHeight = readBumpBlockHeight(mp.bumpBytes);
-            if (blockHeight === null) continue;
-
-            atomicBeef = buildMinedAtomicBeef({ txid: hashed.digest, rawTx, bumpBytes: mp.bumpBytes });
-            const canonicalHeaders = await this.headerStore.getCanonicalHeaders?.([blockHeight]);
-            const anchor = canonicalHeaders ? { canonicalHeaders } : await this.headerStore.getSpvAnchorForHeight(blockHeight);
-            if (!anchor) continue;
-            spvOptions = { mode: 'atomic', ...anchor, flags: this.spvFlags, scriptWork: this.scriptWork };
-          } else {
-            if (!this.runtime.chain.requiresFundingEvidence) continue;
-            const beef = await this.runtime.chain.getInputBeef(txidHex);
-            if (!beef?.length) continue;
-            const encoded = consumer.encodeAtomicBeef(hexToBytes(txidHex), beef);
-            if (encoded.status !== 'ok') continue;
-            atomicBeef = encoded.atomicBeef;
-          }
-          const res = await this.runtime.internalizeDeposit({
-            atomicBeef,
-            outputIndex: u.vout,
-            role: 'receive',
-            index: entry.index,
-            spvOptions,
-            ...(origin ? { origin } : {}),
-          });
-          trackedSet.add(opKey);
-          const item = {
-            txidHex: res.txidHex,
-            vout: u.vout,
-            satoshis: res.satoshis,
-            address: entry.address,
-            index: entry.index,
-            blockHeight,
-          };
-          discovered.push(item);
+          if (!item) continue;
+          tracked.add(point);
+          report.discovered.push(item);
+          if (mode === 'deepScan' && !report.reactivated.includes(index)) report.reactivated.push(index);
           this._emit({
-            type: blockHeight === null ? 'inbound-pending' : 'inbound-confirmed',
-            txidHex: res.txidHex,
+            type: item.blockHeight === null ? 'inbound-pending' : 'inbound-confirmed',
+            txidHex: item.txidHex,
             previousStatus: null,
-            status: blockHeight === null ? 'unproven' : 'completed',
-            blockHeight,
-            detail: `internalized ${res.satoshis} sats to ${entry.address} (index ${entry.index})`,
+            status: item.blockHeight === null ? 'unproven' : 'completed',
+            blockHeight: item.blockHeight,
+            detail: 'internalized ' + item.satoshis + ' sats to ' + address + ' (index ' + index + ')',
           });
         }
-      } catch (err) {
-        errors.push({ address: entry.address, index: entry.index, error: err instanceof Error ? err.message : String(err) });
+      } catch (error) {
+        await reportError(error);
       }
     }
+    return report;
+  }
 
-    return { discovered, skippedSpent, errors };
+  async _internalizeReceiveHint(entry, utxo, origin) {
+    const txidHex = utxo.txidHex.toLowerCase();
+    const mp = await this.peer.proofSource.getMerklePath?.(txidHex);
+    let atomicBeef;
+    let blockHeight = null;
+    let spvOptions;
+    if (mp?.bumpBytes instanceof Uint8Array && mp.bumpBytes.length > 0) {
+      const rawTx = await this.peer.proofSource.getRawTx?.(txidHex);
+      if (!(rawTx instanceof Uint8Array) || !rawTx.length) return null;
+      const hashed = consumer.hash256(rawTx);
+      if (hashed.status !== 'ok' || bytesToHex(hashed.digest) !== txidHex) {
+        throw new WalletError('invalid-receipt', 'discovered transaction ID does not match the indexer hint');
+      }
+      blockHeight = readBumpBlockHeight(mp.bumpBytes);
+      if (blockHeight === null) throw new WalletError('invalid-receipt', 'invalid discovered BUMP height');
+
+      atomicBeef = buildMinedAtomicBeef({ txid: hashed.digest, rawTx, bumpBytes: mp.bumpBytes });
+      const canonicalHeaders = await this.headerStore.getCanonicalHeaders?.([blockHeight]);
+      const anchor = canonicalHeaders ? { canonicalHeaders } : await this.headerStore.getSpvAnchorForHeight(blockHeight);
+      if (!anchor) return null;
+      spvOptions = { mode: 'atomic', ...anchor, flags: this.spvFlags, scriptWork: this.scriptWork };
+    } else {
+      if (!this.runtime.chain.requiresFundingEvidence) return null;
+      const beef = await this.runtime.chain.getInputBeef(txidHex);
+      if (!beef?.length) return null;
+      const encoded = consumer.encodeAtomicBeef(hexToBytes(txidHex), beef);
+      if (encoded.status !== 'ok') return null;
+      atomicBeef = encoded.atomicBeef;
+    }
+    const res = await this.runtime.internalizeDeposit({
+      atomicBeef, outputIndex: utxo.vout, role: 'receive', index: entry.index, spvOptions, origin,
+    }, true);
+    return { txidHex: res.txidHex, vout: res.vout, satoshis: res.satoshis, address: entry.address, index: entry.index, blockHeight };
   }
 
   abortAction(reference, origin) {
@@ -1052,7 +1136,7 @@ export class WalletReconciler {
     return run;
   }
 
-  async _reconcileOnce({ syncHeaders = true, broadcast = true, pollProofs = true } = {}) {
+  async _reconcileOnce({ syncHeaders = true, broadcast = true, pollProofs = true, discoverInbound = false } = {}) {
     let headersSynced = 0n;
     const reorgsObserved = [];
     const downgraded = [];
@@ -1163,7 +1247,9 @@ export class WalletReconciler {
         }
       }
 
+      const inbound = discoverInbound ? await this._discoverLocked() : undefined;
       return {
+        ...(inbound ? { inbound } : {}),
         headersSynced,
         reorgsObserved,
         spendReconciliation,

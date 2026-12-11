@@ -69,6 +69,12 @@ Call `reconciler.start()` to run a pass immediately and poll again 15 seconds af
 
 `getHealth()` reports lifecycle state, the next poll time, the last successful pass, consecutive failures, and stream subscription errors. A scheduled pass that encounters a header, broadcast, proof, or status error retries with backoff. Await `stop()` to cancel polling, release stream subscriptions, and drain the active pass. The same reconciler can then restart. Reopening with the same persistent stores resumes the verified header archive and pending wallet actions.
 
+### Receive discovery
+
+Continuous passes discover payments to active handed-out addresses. Use `discover()` for a one-off scan (`syncInboundOnce()` remains available). `prune()` checks addresses past their expiry or older than 30 days against a fresh indexer result. It retires empty addresses, including addresses with spent deposits, and keeps addresses with live outputs active. `deepScanRange()` lists retired addresses. Run `deepScan()` explicitly to check them and reactivate addresses with verified deposits. It starts requests at least 250 ms apart by default. Discovery and recovery progress callbacks may be awaited for throttling. Keep callbacks observational while a scan is in progress.
+
+The indexer's hints never credit a deposit. Bend verifies the receipt and the wallet commits its state and seen marker together. A canonical reorg clears the discovery marker for detached deposits. Hosts can call `unsee(index, 'txid.vout')` when their proof monitor knows a receipt must be retried. This clears the marker and reactivates the address. It leaves wallet evidence to Bend. The backup's receive counter lets recovery rebuild every handed-out index, including addresses that are empty at restore time.
+
 ## Multi-input payments
 
 The runtime supplies eligible wallet outputs to Bend's coin selector, signs the selected inputs in Bend's transaction order with their registered derivations, and asks Bend to verify merged funding BEEF and reserve the draft inputs. Peer-backed spending uses verified pending ancestry by default. Pass `allowUnconfirmed: false` for mined funding only. Bend needs trusted canonical headers at the proof heights in the transaction's BEEF package. A verified checkpoint-backed header store can supply them, and a full local archive makes every verified height available. The CLI uses the configured header store for sends. Use `sync` to update the full archive or `send <address> <satoshis> --sync-headers` to sync before sending.

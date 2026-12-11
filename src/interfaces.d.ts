@@ -451,7 +451,52 @@ export interface ReconcilerHealth {
   streamErrors: Partial<Record<'tips' | 'statuses', string>>;
 }
 
+export interface ReceiveAddressEntry {
+  index: number;
+  address: string;
+  keyId: string;
+  derivationPrefix: string;
+  derivationSuffix: string;
+  lockingScriptHex: string;
+  scriptHashHex: string;
+  createdAt: number;
+  status: 'active' | 'pruned';
+  everFunded: boolean;
+  seen: string[];
+  amount?: number;
+  label?: string;
+  expiresAt?: number;
+}
+
+export interface ReceiveDiscoveryProgress { address: string; index: number }
+export interface ReceiveDiscoveryError extends ReceiveDiscoveryProgress { error: string }
+
+export interface ReceiveDiscoveryOptions {
+  origin?: string;
+  onError?: (failure: ReceiveDiscoveryError) => void | Promise<void>;
+  onProgress?: (progress: ReceiveDiscoveryProgress) => void | Promise<void>;
+}
+
+export interface ReceiveDiscoveryReport {
+  discovered: Array<{
+    txidHex: string;
+    vout: number;
+    satoshis: bigint;
+    address: string;
+    index: number;
+    blockHeight: bigint | null;
+  }>;
+  skippedSpent: number;
+  errors: ReceiveDiscoveryError[];
+}
+
+export interface ReceiveDiscoveryLifecycleReport extends ReceiveDiscoveryReport {
+  pruned: number[];
+  reactivated: number[];
+}
+
 export interface ReconcileReport {
+  inbound?: ReceiveDiscoveryReport;
   spendReconciliation?: SpendReconciliationReport;
   peerErrors?: Array<{ operation: 'broadcast' | 'proof' | 'status'; txidHex: string; message: string }>;
   headersSynced: bigint;
@@ -639,18 +684,12 @@ export declare class WalletReconciler {
     recipientAddress: string;
     action: TrackedAction;
   }>;
-  syncInboundOnce(options?: { origin?: string }): Promise<{
-    discovered: Array<{
-      txidHex: string;
-      vout: number;
-      satoshis: bigint;
-      address: string;
-      index: number;
-      blockHeight: bigint | null;
-    }>;
-    skippedSpent: number;
-    errors: Array<{ address: string; index: number; error: string }>;
-  }>;
+  syncInboundOnce(options?: ReceiveDiscoveryOptions): Promise<ReceiveDiscoveryReport>;
+  discover(options?: ReceiveDiscoveryOptions): Promise<ReceiveDiscoveryReport>;
+  prune(options?: ReceiveDiscoveryOptions & { pruneAgeMs?: number }): Promise<ReceiveDiscoveryLifecycleReport>;
+  deepScan(options?: ReceiveDiscoveryOptions & { intervalMs?: number }): Promise<ReceiveDiscoveryLifecycleReport>;
+  deepScanRange(): Promise<ReceiveAddressEntry[]>;
+  unsee(index: number, outpoint: string): Promise<boolean>;
   abortAction(reference: string, origin?: string): Promise<TrackedAction>;
   syncFromWalletOutbox(): Promise<TrackedAction[]>;
   broadcastPending(): Promise<{ attempted: number; accepted: number; failed: string[] }>;
@@ -660,7 +699,7 @@ export declare class WalletReconciler {
     action: TrackedAction;
   }>;
   handleReorg(event: ReorgEvent): Promise<string[]>;
-  reconcileOnce(options?: { syncHeaders?: boolean; broadcast?: boolean; pollProofs?: boolean }): Promise<ReconcileReport>;
+  reconcileOnce(options?: { syncHeaders?: boolean; broadcast?: boolean; pollProofs?: boolean; discoverInbound?: boolean }): Promise<ReconcileReport>;
 }
 
 /* ============================================================================
@@ -852,7 +891,7 @@ export declare class WalletRuntime {
     derivationSuffix: string;
     senderIdentityKey: Uint8Array;
   }>;
-  listReceiveAddresses(): Promise<Array<Record<string, unknown>>>;
+  listReceiveAddresses(): Promise<ReceiveAddressEntry[]>;
   getDerivationRegistry(): Promise<Record<string, unknown>>;
   sendToAddress(options: {
     address: string;
@@ -1009,6 +1048,7 @@ export declare class WalletRuntime {
     highestChangeIndex?: number | null;
     gapLimit?: number;
     force?: boolean;
+    onProgress?: (progress: ReceiveDiscoveryProgress & { role: 'receive' | 'change' }) => void | Promise<void>;
     spvFlags?: number;
     scriptWork?: number;
     origin?: string;

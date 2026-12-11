@@ -271,3 +271,12 @@ export function validateBackupBundle(bundle, { expectedIdentityPubHex, expectedK
   }
   return true;
 }
+
+/** Discovery telemetry can throttle scans without controlling the state transition. */
+export async function notifyDiscovery(callback, detail) {
+  try {
+    await callback?.(detail);
+  } catch {
+    // Telemetry must not abort a committed or retryable discovery step.
+  }
+}
