@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import * as consumer from '@bendbsv/core/consumer';
+import * as bendWallet from '@bendbsv/core/wallet';
 import { paymentFixture } from './fixtures/browser_payment.mjs';
 import { mainnetBlock1HeaderHex } from './fixtures/mainnet_header.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -18,7 +19,13 @@ const temporaryRoot = await realpath(tmpdir());
 const temporary = await mkdtemp(path.join(temporaryRoot, 'bendbsv-cwi-test-'));
 const clientPath = path.join(temporary, 'client.js');
 const extension = await realpath(path.join(root, 'extension/dist'));
-const build = spawnSync('bun', ['build', sdk, '--target', 'browser', '--outfile', clientPath], { stdio: 'inherit' });
+const adapterEntry = path.join(temporary, 'sdk-entry.ts');
+const transactionSource = path.resolve(path.dirname(sdk), '../transaction/Transaction.ts');
+await writeFile(adapterEntry, [
+  'export { default } from ' + JSON.stringify(path.resolve(sdk).replaceAll('\\', '/')) + ';',
+  'export { default as Transaction } from ' + JSON.stringify(transactionSource.replaceAll('\\', '/')) + ';',
+].join('\n'));
+const build = spawnSync('bun', ['build', adapterEntry, '--target', 'browser', '--outfile', clientPath], { stdio: 'inherit' });
 if (build.error) throw build.error;
 assert.equal(build.status, 0, 'Bundle the pinned WalletClient first');
 const client = await readFile(clientPath);
@@ -219,9 +226,9 @@ try {
       description: 'Offline fixture payment',
       outputs: [{ outputDescription: 'Return test funds', lockingScript: funding.outputScript.toString('hex'), satoshis: 125 }],
     };
-    assert.equal((await evaluate(dapp, call('createAction', { ...args, options: { signAndProcess: false } }))).error.code, 2);
-    const startPayment = async () => {
-      await evaluate(dapp, 'window.payment = ' + call('createAction', args) + '; true');
+    assert.equal((await evaluate(dapp, call('createAction', { ...args, options: { noSend: true } }))).error.code, 2);
+    const startPayment = async (method = 'createAction', params = args) => {
+      await evaluate(dapp, 'window.payment = ' + call(method, params) + '; true');
       await waitPage(popup, 'document.querySelector("[data-approval]") !== null');
       const text = await evaluate(popup, 'document.querySelector("#payment-list").textContent');
       assert.ok(text.includes(origin) && text.includes('125 sats') && text.includes('Miner fee'));
@@ -248,10 +255,11 @@ try {
     assert.ok(payment.value, JSON.stringify(payment));
     const { txid, tx } = payment.value;
     assert.match(txid, /^[a-f0-9]{64}$/);
-    const verified = consumer.verifySpvAtHeights(Uint8Array.from(tx), {
+    const verify = (beef) => consumer.verifySpvAtHeights(Uint8Array.from(beef), {
       mode: 'atomic', headers: [{ height: 2n, id: funding.headerId, header: funding.header }],
       flags: 25, scriptWork: 4096, minimumFee: 0n,
     });
+    const verified = verify(tx);
     assert.equal(verified.status, 'ok');
     assert.equal(Buffer.from(verified.txid).reverse().toString('hex'), txid);
     for (let i = 0; i < 50 && broadcasts.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 50));
@@ -270,6 +278,99 @@ try {
     assert.equal(await evaluate(foreign, 'window.CWI.getPublicKey({identityKey: true}).then(() => false, () => true)'), true);
     assert.equal(await evaluate(dapp, 'new Promise(resolve => { const frame = document.createElement("iframe"); frame.onload = () => resolve(typeof frame.contentWindow.CWI); frame.src = "/frame"; document.body.append(frame); })'), 'undefined');
 
+    // Introduce a second proved fixture outpoint after the first payment has been delivered.
+    const updateState = async (key, nextState) => new Promise((resolve, reject) => {
+      const request = indexedDB.open('bendbsv-ext-wallet', 1);
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const db = request.result;
+        const tx = db.transaction('wallets', nextState ? 'readwrite' : 'readonly');
+        const store = tx.objectStore('wallets');
+        const get = store.get(key);
+        let bytes;
+        get.onsuccess = () => {
+          const row = get.result;
+          bytes = Array.from(row.stateBytes);
+          if (nextState) store.put({ ...row, version: row.version + 1, stateBytes: Uint8Array.from(nextState) });
+        };
+        tx.oncomplete = () => { db.close(); resolve(bytes); };
+        tx.onerror = () => { db.close(); reject(tx.error); };
+      };
+    });
+    const persisted = Uint8Array.from(await evaluate(popup, '(' + updateState + ')(' + JSON.stringify(key) + ')'));
+    const withSecond = bendWallet.decodeWalletState(persisted);
+    withSecond.outputs.push(funding.secondOutput);
+    await evaluate(popup, '(' + updateState + ')(' + JSON.stringify(key) + ',' + JSON.stringify([...bendWallet.encodeWalletState(withSecond)]) + ')');
+    assert.equal((await evaluate(dapp, call('listOutputs', { basket: 'default' }))).value.totalOutputs, 1);
+
+    const prepare = async () => {
+      await startPayment('createAction', { ...args, options: { signAndProcess: false } });
+      assert.equal(await evaluate(popup, 'document.querySelector("[data-approval=true]").textContent'), 'Reserve draft inputs');
+      await evaluate(popup, 'document.querySelector("[data-approval=true]").click(); true');
+      const result = await evaluate(dapp, 'window.payment');
+      assert.ok(result.value, JSON.stringify(result));
+      const { signableTransaction } = result.value;
+      assert.ok(signableTransaction && !result.value.txid);
+      assert.equal(consumer.decodeAtomicBeef(Uint8Array.from(signableTransaction.tx)).status, 'ok');
+      assert.notEqual(verify(signableTransaction.tx).status, 'ok');
+      assert.equal((await evaluate(dapp, call('listOutputs', { basket: 'default' }))).value.totalOutputs, 0);
+      assert.equal(broadcasts.length, 2);
+      return signableTransaction;
+    };
+    const { reference: cancelled } = await prepare();
+    assert.deepEqual((await evaluate(dapp, call('abortAction', { reference: cancelled }))).value, { aborted: true });
+    assert.equal((await evaluate(dapp, call('listOutputs', { basket: 'default' }))).value.totalOutputs, 1);
+    assert.match((await evaluate(dapp, call('signAction', { reference: cancelled, spends: {} }))).error.message, /unavailable/);
+
+    const { reference, tx: unsignedBeef } = await prepare();
+    await waitPage(popup, 'document.querySelector("#prepared-list article") !== null');
+    // A separately approved origin still cannot touch the original site's prepared payment.
+    await evaluate(foreign, 'window.CWI.isAuthenticated({}).catch(() => true)');
+    assert.equal((await evaluate(popup, management('grant', { origin: foreignOrigin }))).ok, true);
+    assert.equal(await evaluate(foreign, 'window.CWI.abortAction({reference:' + JSON.stringify(reference) + '}).then(() => false, () => true)'), true);
+    assert.equal(await evaluate(foreign, 'window.CWI.signAction({reference:' + JSON.stringify(reference) + ',spends:{}}).then(() => false, () => true)'), true);
+
+    assert.equal((await evaluate(popup, management('lock'))).ok, true);
+    assert.equal((await evaluate(popup, management('unlock', { password: pass }))).ok, true);
+    await cdp('Page.reload', {}, dapp);
+    await waitPage(dapp, 'document.readyState === "complete" && Boolean(window.CWI) && !window.payment');
+    await evaluate(dapp, 'import("/client.js").then(({default: Client}) => { window.wallet = new Client("auto"); return true; })');
+    assert.equal((await evaluate(dapp, call('listOutputs', { basket: 'default' }))).value.totalOutputs, 0);
+    await startPayment('signAction', { reference, spends: {} });
+    assert.equal(await evaluate(popup, 'document.querySelector("[data-approval=true]").textContent'), 'Approve payment');
+    assert.equal(broadcasts.length, 2);
+    await evaluate(popup, 'document.querySelector("[data-approval=true]").click(); true');
+    const completed = await evaluate(dapp, 'window.payment');
+    assert.ok(completed.value, JSON.stringify(completed));
+    const readTransactionShape = async (beef) => {
+      const { Transaction } = await import('/client.js');
+      const tx = Transaction.fromAtomicBEEF(beef);
+      return {
+        version: tx.version, lockTime: tx.lockTime,
+        inputs: tx.inputs.map((input) => ({
+          txid: input.sourceTXID ?? input.sourceTransaction.id('hex'),
+          vout: input.sourceOutputIndex, sequence: input.sequence,
+        })),
+        outputs: tx.outputs.map((output) => ({
+          satoshis: output.satoshis, script: output.lockingScript.toHex(),
+        })),
+        unlocks: tx.inputs.map((input) => input.unlockingScript?.toHex() ?? ''),
+      };
+    };
+    const unsigned = await evaluate(dapp, '(' + readTransactionShape + ')(' + JSON.stringify(unsignedBeef) + ')');
+    const signed = await evaluate(dapp, '(' + readTransactionShape + ')(' + JSON.stringify(completed.value.tx) + ')');
+    assert.ok(unsigned.unlocks.every((script) => script.length === 0));
+    assert.ok(signed.unlocks.every((script) => script.length > 0));
+    assert.deepEqual({ ...signed, unlocks: [] }, { ...unsigned, unlocks: [] });
+    const deferredProof = verify(completed.value.tx);
+    assert.equal(deferredProof.status, 'ok');
+    assert.equal(Buffer.from(deferredProof.txid).reverse().toString('hex'), completed.value.txid);
+    for (let i = 0; i < 50 && broadcasts.length === 2; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(broadcasts.length, 3);
+    assert.match((await evaluate(dapp, call('signAction', { reference, spends: {} }))).error.message, /unavailable/);
+    assert.ok((await evaluate(dapp, call('abortAction', { reference }))).error);
+    assert.equal(broadcasts.length, 3);
+
     const records = await evaluate(popup, 'chrome.storage.local.get(null).then(data => ({keys:Object.keys(data).sort(), encrypted:Boolean(data["vault-v1"]?.sealed?.length)}))');
     assert.equal(records.encrypted, true);
     assert.deepEqual(records.keys, ['read-origins-v1', 'vault-v1']);
@@ -280,7 +381,7 @@ try {
     assert.equal((await evaluate(dapp, call('getPublicKey', { identityKey: true }))).value.publicKey, key);
     assert.equal((await evaluate(popup, management('revoke', { origin }))).ok, true);
     assert.match((await evaluate(dapp, call('getPublicKey', { identityKey: true }))).error.message, /connect/i);
-    console.log('BRC100_CHROME_OK discovery=auto identity=ok header=ok outputs=ok origin_grants=ok custody=ok payment=ok decline=ok navigation_cancel=ok outbox_retry=ok');
+    console.log('BRC100_CHROME_OK discovery=auto identity=ok header=ok outputs=ok origin_grants=ok custody=ok payment=ok decline=ok navigation_cancel=ok outbox_retry=ok deferred_sign=ok deferred_abort=ok durable_reference=ok foreign_reference_denied=ok');
   } finally {
     await cdp('Browser.close').catch(() => {});
     await exited;

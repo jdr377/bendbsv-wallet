@@ -23,7 +23,9 @@ The popup shows a recovery phrase when creating a wallet. The encrypted backup l
 | `getNetwork`, `getHeight`, `getHeaderForHeight` | Mainnet and locally Bend-verified headers. Sync from the popup to make heights available. |
 | `getPublicKey` | Identity-key requests |
 | `listOutputs` | Spendable basket outputs, tag filters, optional tags and pagination |
-| `createAction` | One wallet-funded P2PKH output with immediate signing and delayed broadcast. The extension reviews the requesting site, recipient, amount, and exact miner fee. |
+| `createAction` | One wallet-funded P2PKH output. Sign after approval or reserve an unsigned draft with `signAndProcess: false`. |
+| `signAction` | Review and sign a previously prepared wallet-funded draft. Supply `spends: {}` for this profile. |
+| `abortAction` | Release a prepared draft owned by the requesting site. |
 
 ## Make a payment
 
@@ -31,11 +33,13 @@ Use **Show receive address** and **Sync wallet** in the popup to fund the extens
 
 A connected dApp can call `createAction` with a description and one P2PKH output with its locking script, satoshi amount, and output description. Open the popup to approve the exact payment. The dApp receives the display-order TXID and Atomic BEEF after the wallet signs and durably queues it. The result represents a queued transaction. The wallet submits the signed bytes through the hosted peer and retries transient failures. Closing or navigating the dApp before approval cancels the request.
 
-This payment profile supports the default `signAndProcess` and `acceptDelayedBroadcast` behaviors and the `returnTXIDOnly` option. Explicit inputs, immediate broadcast status, `noSend`/`sendWith`, tracked recipient metadata, two-phase actions, and remaining BRC-100 calls are tracked in beads `bsv-c8yt.2` and `bsv-c8yt.3`.
+For deferred signing, pass `options: { signAndProcess: false }`. The popup shows **Reserve draft inputs**. Approval stores the exact unsigned transaction and its reservations in IndexedDB, and the dApp receives a base64 reference and unsigned Atomic BEEF. The site can later call `signAction({ reference, spends: {} })` for a separate payment approval. It can also call `abortAction({ reference })` to release the inputs. The wallet owner can discard a draft from the popup. A prepared draft belongs to its original site and survives locking and reopening the wallet.
+
+This profile supports wallet-owned inputs, delayed broadcast, and the `returnTXIDOnly` option on the signing call. Caller-supplied inputs, immediate broadcast status, `noSend`/`sendWith`, tracked recipient metadata, and remaining BRC-100 calls are tracked in beads `bsv-c8yt.2` and `bsv-c8yt.3`.
 
 ## Browser interoperability test
 
     npm run build:extension
     node test/test_extension_browser.mjs
 
-The test loads the unpacked extension in a temporary Chrome profile and bundles the pinned `WalletClient.ts` under the sibling Bend checkout's `ReferenceRepos/ts-stack`. Set `BRC100_SDK_SOURCE` or `CHROME_BIN` to override those paths. It uses fixture headers, funding, and a simulated broadcaster to verify signing, denial, cancellation, and retry.
+The test loads the unpacked extension in a temporary Chrome profile and bundles the pinned `WalletClient.ts` under the sibling Bend checkout's `ReferenceRepos/ts-stack`. Set `BRC100_SDK_SOURCE` or `CHROME_BIN` to override those paths. It uses fixture headers, funding, and a simulated broadcaster to verify payment approval, denial, cancellation, retry, deferred signing, abort, reopen, and site isolation.

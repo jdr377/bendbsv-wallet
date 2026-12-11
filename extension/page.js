@@ -24,11 +24,12 @@
   function request(method, args, originator) {
     return new Promise((resolve, reject) => {
       const id = crypto.randomUUID();
+      const reviewed = method === 'createAction' || method === 'signAction';
       const timer = setTimeout(() => {
         pending.delete(id);
-        if (method === 'createAction') window.postMessage({ protocol, direction: 'cancel', id }, target);
+        if (reviewed) window.postMessage({ protocol, direction: 'cancel', id }, target);
         reject(walletError('BendBSV wallet did not respond.', 1));
-      }, method === 'createAction' ? 120000 : timeoutMs);
+      }, reviewed ? 120000 : timeoutMs);
       pending.set(id, { resolve, reject, timer });
       try {
         window.postMessage({ protocol, direction: 'request', id, method, args, originator }, target);

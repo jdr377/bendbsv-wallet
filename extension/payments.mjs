@@ -3,6 +3,14 @@ import { reverseHex } from '../src/adapters/net_http.mjs';
 
 export const paymentReferencePrefix = 'cwi-pay-';
 
+function newDraftReference() {
+  return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(18))));
+}
+
+function signedResult(result) {
+  return { txid: reverseHex(result.txidHex), ...(result.atomicBeef ? { tx: Array.from(result.atomicBeef) } : {}) };
+}
+
 export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
   const active = new Map();
 
@@ -13,6 +21,48 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
     entry.preview = null;
     complete(allow);
     return true;
+  }
+
+  function cancelEntry(entry) {
+    entry.cancelled = true;
+    settle(entry, false);
+  }
+
+  async function run(runtime, origin, reference, phase, signal, operation) {
+    if (!signal || signal.aborted) throw failure(1, 'The dApp payment request is no longer open.');
+    if (active.size >= 8 || [...active.values()].some((entry) => entry.origin === origin) || active.has(reference)) {
+      throw failure(1, 'A payment is already waiting for review.');
+    }
+    const entry = { origin, runtime, complete: null, preview: null, cancelled: false };
+    active.set(reference, entry);
+    const cancel = () => cancelEntry(entry);
+    signal.addEventListener('abort', cancel, { once: true });
+    async function review({ address, description, outputDescription, satoshis, fee }) {
+      const currentWallet = await getAuthorizedWallet(origin);
+      if (entry.cancelled || currentWallet !== runtime) return false;
+      return new Promise((resolve) => {
+        entry.complete = resolve;
+        entry.preview = {
+          reference, origin, address, satoshis: satoshis.toString(), fee: fee.toString(),
+          description, outputDescription, phase,
+        };
+      });
+    }
+    try {
+      return await operation(review);
+    } catch (error) {
+      if (error.status === 'insufficient-funds') throw failure(7, 'The wallet has insufficient spendable funds.');
+      if (error.status === 'permission-denied') throw failure(1, 'The payment was not approved.');
+      if (error.status === 'unknown-reference') throw failure(1, 'The prepared payment is unavailable.');
+      if (error.status === 'outpoint-not-spendable') throw failure(1, 'A payment input is no longer spendable.');
+      if (['missing-dependency', 'untrusted-anchor'].includes(error.status)) {
+        throw failure(1, 'The wallet needs verified funding proofs to make this payment.');
+      }
+      throw error;
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      active.delete(reference);
+    }
   }
 
   return {
@@ -27,10 +77,7 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
 
     cancel(origin) {
       for (const entry of active.values()) {
-        if (origin === undefined || entry.origin === origin) {
-          entry.cancelled = true;
-          settle(entry, false);
-        }
+        if (origin === undefined || entry.origin === origin) cancelEntry(entry);
       }
     },
 
@@ -41,57 +88,48 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
       if (!settle(entry, eligible)) throw new Error('This payment is no longer waiting for review.');
     },
 
-    async create(runtime, origin, action, signal) {
-      if (!signal || signal.aborted) throw failure(1, 'The dApp payment request is no longer open.');
-      if (active.size >= 8 || [...active.values()].some((entry) => entry.origin === origin)) {
-        throw failure(1, 'A payment is already waiting for review.');
-      }
-      const reference = paymentReferencePrefix + crypto.randomUUID();
-      const entry = { origin, runtime, complete: null, preview: null, cancelled: false };
-      active.set(reference, entry);
-      const cancel = () => {
-        entry.cancelled = true;
-        settle(entry, false);
-      };
-      signal.addEventListener('abort', cancel, { once: true });
-      try {
+    create(runtime, origin, action, signal) {
+      const reference = action.defer ? newDraftReference() : paymentReferencePrefix + crypto.randomUUID();
+      return run(runtime, origin, reference, action.defer ? 'prepare' : 'sign', signal, async (review) => {
+        const options = {
+          address: action.address, amountSatoshis: BigInt(action.satoshis), origin, reference,
+          peer, version: action.version,
+          reviewPayment: ({ fee }) => review({ ...action, fee }),
+        };
+        if (action.defer) {
+          const draft = await runtime.prepareSendToAddress({
+            ...options, description: action.description, outputDescription: action.outputDescription,
+          });
+          return { signableTransaction: { reference: draft.reference, tx: Array.from(draft.atomicBeef) } };
+        }
         const result = await runtime.sendToAddress({
-          address: action.address,
-          amountSatoshis: BigInt(action.satoshis),
-          origin,
-          reference,
-          peer,
-          autoBroadcast: false,
-          version: action.version,
-          includeAtomicBeef: !action.returnTXIDOnly,
-          async reviewPayment({ fee }) {
-            const currentWallet = await getAuthorizedWallet(origin);
-            if (entry.cancelled || currentWallet !== runtime) return false;
-            return new Promise((resolve) => {
-              entry.complete = resolve;
-              entry.preview = {
-                reference, origin, address: action.address, satoshis: action.satoshis,
-                fee: fee.toString(), description: action.description, outputDescription: action.outputDescription,
-              };
-            });
-          },
+          ...options, autoBroadcast: false, includeAtomicBeef: !action.returnTXIDOnly,
         });
         onQueued(runtime);
-        return {
-          txid: reverseHex(result.txidHex),
-          ...(result.atomicBeef ? { tx: Array.from(result.atomicBeef) } : {}),
-        };
+        return signedResult(result);
+      });
+    },
+
+    sign(runtime, origin, { reference, returnTXIDOnly }, signal) {
+      return run(runtime, origin, reference, 'sign', signal, async (review) => {
+        const result = await runtime.signPreparedSend({
+          reference, origin, reviewPayment: review, includeAtomicBeef: !returnTXIDOnly,
+        });
+        onQueued(runtime);
+        return signedResult(result);
+      });
+    },
+
+    async abort(runtime, origin, reference) {
+      const entry = active.get(reference);
+      if (entry?.origin === origin || (entry && origin === runtime.defaultOrigin)) cancelEntry(entry);
+      try {
+        await runtime.abortPreparedSend({ reference, origin });
       } catch (error) {
-        if (error.status === 'insufficient-funds') throw failure(7, 'The wallet has insufficient spendable funds.');
-        if (error.status === 'permission-denied') throw failure(1, 'The payment was not approved.');
-        if (['missing-dependency', 'untrusted-anchor'].includes(error.status)) {
-          throw failure(1, 'The wallet needs verified funding proofs to make this payment.');
-        }
-        throw error;
-      } finally {
-        signal.removeEventListener('abort', cancel);
-        active.delete(reference);
+        if (error.status !== 'unknown-reference') throw error;
+        throw failure(8, 'The prepared payment is unavailable to abort.');
       }
+      return { aborted: true };
     },
   };
 }

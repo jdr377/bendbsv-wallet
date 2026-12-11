@@ -96,7 +96,7 @@ function paymentRequest(args, network) {
   }
   if (!Number.isSafeInteger(version) || version < 0 || version > 0xffffffff) throw invalid('Invalid transaction version.');
   const flags = new Map([
-    ['signAndProcess', true], ['acceptDelayedBroadcast', true], ['noSend', false], ['randomizeOutputs', true],
+    ['signAndProcess', undefined], ['acceptDelayedBroadcast', true], ['noSend', false], ['randomizeOutputs', true],
     ['returnTXIDOnly', undefined],
   ]);
   for (const [key, value] of Object.entries(options)) {
@@ -119,10 +119,34 @@ function paymentRequest(args, network) {
   const script = Uint8Array.from(lockingScript.match(/../g), (byte) => parseInt(byte, 16));
   const address = lockingScriptToP2pkhAddress(script, network);
   if (!address) throw unsupported('The payment output must be a standard P2PKH script.');
-  return { description, outputDescription, satoshis, address, version, returnTXIDOnly: options.returnTXIDOnly === true };
+  return { description, outputDescription, satoshis, address, version, defer: options.signAndProcess === false, returnTXIDOnly: options.returnTXIDOnly === true };
 }
 
-export async function handleBrc100(request, origin, { version, getAuthorizedWallet, requestConnection, createPayment }) {
+function draftReference(reference) {
+  if (typeof reference !== 'string' || !/^[A-Za-z0-9+/]{24}$/.test(reference)) {
+    throw invalid('A BendBSV prepared payment reference is required.');
+  }
+  return reference;
+}
+
+function signRequest(args) {
+  const { reference, spends, options = {} } = args;
+  if (Object.keys(args).some((key) => !['reference', 'spends', 'options'].includes(key)) ||
+      !spends || typeof spends !== 'object' || Array.isArray(spends) ||
+      !options || typeof options !== 'object' || Array.isArray(options)) {
+    throw invalid('Invalid BRC-100 signAction arguments.');
+  }
+  if (Object.keys(spends).length !== 0) throw unsupported('This prepared payment is signed entirely by the wallet.');
+  for (const [key, value] of Object.entries(options)) {
+    if (key === 'returnTXIDOnly' && typeof value === 'boolean') continue;
+    if (key === 'acceptDelayedBroadcast' && value === true) continue;
+    if (key === 'noSend' && value === false) continue;
+    throw unsupported('This signAction option is not implemented.');
+  }
+  return { reference: draftReference(reference), returnTXIDOnly: options.returnTXIDOnly === true };
+}
+
+export async function handleBrc100(request, origin, { version, getAuthorizedWallet, requestConnection, createPayment, signPayment, abortPayment }) {
   const { method, args, originator } = request;
   if (typeof method !== 'string' || !args || typeof args !== 'object' || Array.isArray(args)) {
     throw invalid('Invalid BRC-100 request.');
@@ -136,7 +160,8 @@ export async function handleBrc100(request, origin, { version, getAuthorizedWall
   }
   if (method === 'getVersion') return { version };
   if (!queryMethods.has(method) && method !== 'isAuthenticated' &&
-      !(method === 'createAction' && createPayment)) {
+      !(method === 'createAction' && createPayment) && !(method === 'signAction' && signPayment) &&
+      !(method === 'abortAction' && abortPayment)) {
     throw unsupported('This BRC-100 operation is not implemented through this connection.');
   }
   const runtime = await getAuthorizedWallet(origin);
@@ -172,6 +197,11 @@ export async function handleBrc100(request, origin, { version, getAuthorizedWall
       return { publicKey: bytesToHex(runtime.getIdentityKey()) };
     case 'createAction':
       return createPayment(runtime, origin, paymentRequest(args, runtime.network));
+    case 'signAction':
+      return signPayment(runtime, origin, signRequest(args));
+    case 'abortAction':
+      if (Object.keys(args).length !== 1) throw invalid('A reference is required to abort the prepared payment.');
+      return abortPayment(runtime, origin, draftReference(args.reference));
     case 'listOutputs':
       return listOutputs(runtime, args, origin);
   }

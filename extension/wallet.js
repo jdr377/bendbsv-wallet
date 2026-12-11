@@ -62,50 +62,60 @@ async function refresh() {
   element('grants').replaceChildren(...grants);
 }
 
+function paymentCard({ origin, address, satoshis, fee, description, outputDescription }, buttons) {
+  const card = document.createElement('article');
+  const details = document.createElement('dl');
+  const fields = [
+    ['Site', origin], ['Description', description],
+    ...(outputDescription ? [['Output', outputDescription]] : []),
+    ['Recipient', address], ['Amount', satoshis + ' sats'], ['Miner fee', fee + ' sats'],
+    ['Total debit', (BigInt(satoshis) + BigInt(fee)).toString() + ' sats'],
+  ];
+  for (const [label, value] of fields) {
+    const term = document.createElement('dt');
+    const text = document.createElement('dd');
+    term.textContent = label;
+    text.textContent = value;
+    details.append(term, text);
+  }
+  const controls = document.createElement('div');
+  controls.className = 'actions';
+  for (const { label, approval, method, args } of buttons) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    if (approval !== undefined) button.dataset.approval = String(approval);
+    button.textContent = label;
+    button.onclick = () => action(button, async () => {
+      await call(method, args);
+      await refreshPayments();
+    });
+    controls.append(button);
+  }
+  card.append(details, controls);
+  return card;
+}
+
 async function refreshPayments() {
   if (paymentRefreshRunning) return;
   paymentRefreshRunning = true;
   try {
-    const previews = await call('pendingPayments');
-    const current = JSON.stringify(previews);
+    const pending = await call('pendingPayments');
+    const current = JSON.stringify(pending);
     if (current === lastPreviews) return;
     lastPreviews = current;
-    element('payments').hidden = previews.length === 0;
-    const cards = previews.map(({ reference, origin, address, satoshis, fee, description, outputDescription }) => {
-      const card = document.createElement('article');
-      const details = document.createElement('dl');
-      for (const [label, value] of [
-        ['Site', origin],
-        ['Description', description],
-        ['Output', outputDescription],
-        ['Recipient', address],
-        ['Amount', satoshis + ' sats'],
-        ['Miner fee', fee + ' sats'],
-        ['Total debit', (BigInt(satoshis) + BigInt(fee)).toString() + ' sats'],
-      ]) {
-        const term = document.createElement('dt');
-        const text = document.createElement('dd');
-        term.textContent = label;
-        text.textContent = value;
-        details.append(term, text);
-      }
-      const controls = document.createElement('div');
-      controls.className = 'actions';
-      for (const [label, allow] of [['Approve payment', true], ['Decline', false]]) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.dataset.approval = String(allow);
-        button.textContent = label;
-        button.onclick = () => action(button, async () => {
-          await call('reviewPayment', { reference, allow });
-          await refreshPayments();
-        });
-        controls.append(button);
-      }
-      card.append(details, controls);
-      return card;
-    });
-    element('payment-list').replaceChildren(...cards);
+    const { reviews, prepared } = pending;
+    element('payments').hidden = reviews.length === 0;
+    element('prepared-payments').hidden = prepared.length === 0;
+    element('payment-list').replaceChildren(...reviews.map((preview) =>
+      paymentCard(preview, [
+        { label: preview.phase === 'prepare' ? 'Reserve draft inputs' : 'Approve payment',
+          approval: true, method: 'reviewPayment', args: { reference: preview.reference, allow: true } },
+        { label: 'Decline', approval: false, method: 'reviewPayment', args: { reference: preview.reference, allow: false } },
+      ])));
+    element('prepared-list').replaceChildren(...prepared.map((draft) =>
+      paymentCard(draft, [
+        { label: 'Discard draft', method: 'discardPreparedPayment', args: { reference: draft.reference } },
+      ])));
   } finally {
     paymentRefreshRunning = false;
   }

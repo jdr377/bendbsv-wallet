@@ -26,6 +26,9 @@ import {
   notifyDiscovery,
 } from './derivation_registry.mjs';
 
+const PENDING_SENDS = 'pendingAddressPaymentsV1';
+const encodeReference = (reference) => new TextEncoder().encode(reference);
+
 const reclaimTag = new TextEncoder().encode('p nosend reclaim');
 const reclaimAwaitingProof = (row) => !row.confirmation && row.tags.some((tag) => bytesEq(tag, reclaimTag));
 
@@ -640,12 +643,13 @@ export class WalletRuntime {
     reviewPayment = null,
     includeAtomicBeef = false,
     version = 2,
+    deferPayment = null,
   }) {
     const amount = distribution ? null : BigInt(amountSatoshis);
     if (amount !== null) {
       await this._requireApproval({
         origin, action: 'createPayment', satoshis: amount,
-        ...(reviewPayment ? { reference } : {}),
+        ...((reviewPayment || deferPayment) ? { reference } : {}),
       });
     }
 
@@ -722,7 +726,7 @@ export class WalletRuntime {
       newOutputs.push({ outputIndex: recipientOutputIndex, basket: 'default' });
     }
 
-    if (includeAtomicBeef && !inputBeef?.length) {
+    if ((includeAtomicBeef || deferPayment) && !inputBeef?.length) {
       throw new WalletError('missing-dependency', 'Atomic BEEF requires proved funding');
     }
     if (reviewPayment && !(await reviewPayment({ fee: built.fee, change: built.change }))) {
@@ -763,86 +767,27 @@ export class WalletRuntime {
       }
       nextMeta1 = writeRegistryToMetadata(snap1.metadata, registry1);
     }
+    if (deferPayment) {
+      const atomicBeef = this._addressPaymentBeef(built.rawTx, inputBeef);
+      const record = {
+        origin, address: deferPayment.address, description: deferPayment.description,
+        outputDescription: deferPayment.outputDescription, amount: amount.toString(),
+        fee: built.fee.toString(), inputBeefHex: toHex(inputBeef), changeOutputIndex,
+        changeIndex: changeOutputIndex === null ? null : changeIndex,
+      };
+      const records = { ...nextMeta1?.[PENDING_SENDS], [ref]: record };
+      await this.store.commitCas(snap1.version, created.nextStateBytes, [], { ...nextMeta1, [PENDING_SENDS]: records });
+      return { reference: ref, atomicBeef };
+    }
+
     await this.store.commitCas(snap1.version, created.nextStateBytes, [], nextMeta1);
-
-    let snap2;
-    let signed;
-    let atomicBeef;
-    try {
-      const spends = [];
-      for (const [inputIndex, source] of selected.entries()) {
-        const sig = await this.keys.signInput({
-          draftTx: built.rawTx,
-          inputIndex,
-          sourceSatoshis: source.satoshis,
-          sourceLockingScript: source.lockingScript,
-          expectedRecipientScript: recipientLock,
-          expectedRecipientSatoshis: amount ?? (distribution?.mode === 'sweep' ? built.outputTotal : null),
-          ...(distribution ? { expectedOutputs: draftOutputs.map(({ script, satoshis }) => ({ lockingScript: script, satoshis })) } : {}),
-          derivation: source.derivation,
-          totalInputSatoshis: built.inputTotal,
-        });
-        if (sig?.status !== 'ok') {
-          throw new WalletError(sig?.status ?? 'signer-rejected', 'KeyProvider declined to sign draft');
-        }
-        spends.push({ inputIndex, unlockingScript: sig.unlockingScript });
-      }
-      if ((await this._excludeReportedSpends(selected, indexer)).length !== selected.length) {
-        throw new WalletError('outpoint-not-spendable', 'external spend conflicted with the selected draft');
-      }
-
-      // Resolve proofs again after signing so a reorg during custody cannot publish
-      // a child on ancestry that is no longer verifiable.
-      if (spv.canonicalHeaders) {
-        const current = await this.chain.getSpvOptions('beef', { beefBytes: inputBeef });
-        unwrap(consumer.verifySpvAtHeights(inputBeef, { ...current, headers: current.canonicalHeaders }), 'funding BEEF after signing');
-      }
-      snap2 = await this.refreshChainEvidence();
-      signed = unwrap(wallet.signAction({ state: snap2.stateBytes, reference: ref, spends, spv, noSend }), 'signAction');
-      if (reviewPayment && signed.fee !== built.fee) {
-        throw new WalletError('invalid-receipt', 'signed fee differs from the approved draft');
-      }
-      if (includeAtomicBeef) {
-        const { beef } = unwrap(mergeRawTxIntoBeef(inputBeef, signed.signedTx), 'assemble signed transaction ancestry');
-        ({ atomicBeef } = unwrap(consumer.encodeAtomicBeef(signed.txid, beef), 'bind signed Atomic BEEF'));
-      }
-    } catch (error) {
-      await this._abortDraft(ref);
-      throw error;
-    }
-
-    const signedTxidHex = toHex(signed.txid);
-    let nextMeta2 = snap2.metadata;
-    if (tracked.length) {
-      const registry2 = readRegistryFromMetadata(snap2.metadata, this._registryDefaults());
-      for (const destination of tracked) {
-        registerDerivationRecord(registry2, {
-          lockingScript: destination.lockingScript,
-          outpoint: outpointKey(signedTxidHex, destination.outputIndex),
-          derivation: destination.deriv,
-        });
-      }
-      nextMeta2 = writeRegistryToMetadata(snap2.metadata, registry2);
-    }
-
-    const outboxEntries = signed.events
-      .filter((e) => e.kind === 'broadcast')
-      .map((e) => ({
-        kind: 'broadcast',
-        txidHex: toHex(e.txid),
-        txid: e.txid,
-        signedTx: signed.signedTx,
-      }));
-    try {
-      await this.store.commitCas(snap2.version, signed.nextStateBytes, outboxEntries, nextMeta2);
-    } catch (error) {
-      if (error instanceof CasConflictError) await this._abortDraft(ref);
-      throw error;
-    }
-
-    if (autoBroadcast && !noSend) {
-      await this.drainOutbox();
-    }
+    const { signed, signedTxidHex, atomicBeef } = await this._completeSpend({
+      ref, draftTx: built.rawTx, selected, inputBeef, spv, indexer, recipientLock,
+      recipientSatoshis: amount ?? (distribution?.mode === 'sweep' ? built.outputTotal : null),
+      inputTotal: built.inputTotal,
+      expectedOutputs: distribution ? draftOutputs.map(({ script, satoshis }) => ({ lockingScript: script, satoshis })) : null,
+      tracked, approvedFee: reviewPayment ? built.fee : null, includeAtomicBeef, noSend, autoBroadcast,
+    });
 
     return {
       txid: signed.txid,
@@ -864,6 +809,195 @@ export class WalletRuntime {
         })),
       } : {}),
     };
+  }
+
+  _addressPaymentBeef(rawTx, inputBeef, txid = null) {
+    const subject = txid ?? unwrap(consumer.hash256(rawTx), 'hash transaction').digest;
+    const { beef } = unwrap(mergeRawTxIntoBeef(inputBeef, rawTx), 'assemble transaction ancestry');
+    return unwrap(consumer.encodeAtomicBeef(subject, beef), 'bind Atomic BEEF').atomicBeef;
+  }
+
+  async _completeSpend({
+    ref, draftTx, selected, inputBeef, spv, indexer, recipientLock, recipientSatoshis,
+    inputTotal, expectedOutputs, tracked, approvedFee, includeAtomicBeef, noSend, autoBroadcast,
+    preserveDraft = false,
+  }) {
+    let snap2;
+    let signed;
+    let atomicBeef;
+    try {
+      const spends = [];
+      for (const [inputIndex, source] of selected.entries()) {
+        const sig = await this.keys.signInput({
+          draftTx,
+          inputIndex,
+          sourceSatoshis: source.satoshis,
+          sourceLockingScript: source.lockingScript,
+          expectedRecipientScript: recipientLock,
+          expectedRecipientSatoshis: recipientSatoshis,
+          ...(expectedOutputs ? { expectedOutputs } : {}),
+          derivation: source.derivation,
+          totalInputSatoshis: inputTotal,
+        });
+        if (sig?.status !== 'ok') {
+          throw new WalletError(sig?.status ?? 'signer-rejected', 'KeyProvider declined to sign draft');
+        }
+        spends.push({ inputIndex, unlockingScript: sig.unlockingScript });
+      }
+      if ((await this._excludeReportedSpends(selected, indexer)).length !== selected.length) {
+        throw new WalletError('outpoint-not-spendable', 'external spend conflicted with the selected draft');
+      }
+
+      // Resolve proofs again after signing so a reorg during custody cannot publish
+      // a child on ancestry that is no longer verifiable.
+      if (spv.canonicalHeaders) {
+        const current = await this.chain.getSpvOptions('beef', { beefBytes: inputBeef });
+        unwrap(consumer.verifySpvAtHeights(inputBeef, { ...current, headers: current.canonicalHeaders }), 'funding BEEF after signing');
+      }
+      snap2 = await this.refreshChainEvidence();
+      signed = unwrap(wallet.signAction({ state: snap2.stateBytes, reference: ref, spends, spv, noSend }), 'signAction');
+      if (approvedFee !== null && signed.fee !== approvedFee) {
+        throw new WalletError('invalid-receipt', 'signed fee differs from the approved draft');
+      }
+      if (includeAtomicBeef) atomicBeef = this._addressPaymentBeef(signed.signedTx, inputBeef, signed.txid);
+    } catch (error) {
+      if (!preserveDraft) await this._abortDraft(ref);
+      throw error;
+    }
+
+    const signedTxidHex = toHex(signed.txid);
+    let nextMeta2 = snap2.metadata;
+    if (tracked.length) {
+      const registry2 = readRegistryFromMetadata(snap2.metadata, this._registryDefaults());
+      for (const destination of tracked) {
+        registerDerivationRecord(registry2, {
+          lockingScript: destination.lockingScript,
+          outpoint: outpointKey(signedTxidHex, destination.outputIndex),
+          derivation: destination.deriv,
+        });
+      }
+      nextMeta2 = writeRegistryToMetadata(snap2.metadata, registry2);
+    }
+
+    if (preserveDraft) {
+      const records = { ...nextMeta2?.[PENDING_SENDS] };
+      delete records[ref];
+      nextMeta2 = { ...nextMeta2, [PENDING_SENDS]: records };
+    }
+
+    const outboxEntries = signed.events
+      .filter((e) => e.kind === 'broadcast')
+      .map((e) => ({
+        kind: 'broadcast',
+        txidHex: toHex(e.txid),
+        txid: e.txid,
+        signedTx: signed.signedTx,
+      }));
+    try {
+      await this.store.commitCas(snap2.version, signed.nextStateBytes, outboxEntries, nextMeta2);
+    } catch (error) {
+      if (!preserveDraft && error instanceof CasConflictError) await this._abortDraft(ref);
+      throw error;
+    }
+
+    if (autoBroadcast && !noSend) {
+      await this.drainOutbox();
+    }
+    return { signed, signedTxidHex, atomicBeef };
+  }
+
+  async prepareSendToAddress({ reference, address, amountSatoshis, origin, peer, version, reviewPayment, description, outputDescription }) {
+    if (!reference || typeof reviewPayment !== 'function') {
+      throw new WalletError('bad-argument', 'a reference and review are required to prepare a payment');
+    }
+    const parsed = p2pkhAddressToLockingScript(address, { network: this.network });
+    return this._executeSpend({
+      reference, recipientLock: parsed.lockingScript, amountSatoshis, origin, peer, version, reviewPayment,
+      deferPayment: { address: parsed.address, description, outputDescription },
+    });
+  }
+
+  _preparedSend(snapshot, reference, origin) {
+    const records = snapshot.metadata?.[PENDING_SENDS];
+    if (!records || !Object.hasOwn(records, reference)) throw new WalletError('unknown-reference', 'prepared payment');
+    const record = records[reference];
+    if (record.origin !== origin && origin !== this.defaultOrigin) {
+      throw new WalletError('unknown-reference', 'prepared payment');
+    }
+    const state = wallet.decodeWalletState(snapshot.stateBytes);
+    const refBytes = encodeReference(reference);
+    const draft = state.drafts.find((item) => item.state === 'pending' && bytesEq(item.reference, refBytes));
+    if (!draft) throw new WalletError('unknown-reference', 'prepared payment');
+    return { record, draft, state, refBytes };
+  }
+
+  async signPreparedSend({ reference, origin, reviewPayment, includeAtomicBeef = true }) {
+    if (typeof reviewPayment !== 'function') throw new WalletError('bad-argument', 'a payment review is required');
+    const snapshot = await this.refreshChainEvidence();
+    const { record, draft, state, refBytes } = this._preparedSend(snapshot, reference, origin);
+    const amount = BigInt(record.amount);
+    const fee = BigInt(record.fee);
+    await this._requireApproval({ origin, action: 'createPayment', satoshis: amount, reference });
+    const recipientLock = p2pkhAddressToLockingScript(record.address, { network: this.network }).lockingScript;
+    const registry = readRegistryFromMetadata(snapshot.metadata, this._registryDefaults());
+    const { outpoints } = unwrap(consumer.txInputOutpoints(draft.rawTx), 'read prepared payment inputs');
+    const byOutpoint = new Map(state.outputs.map((row) => [outpointKey(row.txid, row.vout), row]));
+    const selected = outpoints.map((input) => {
+      const row = byOutpoint.get(outpointKey(input.txid, input.vout));
+      if (row?.status !== 'reserved' || !bytesEq(row.reservedBy, refBytes) || row.chainSpend) {
+        throw new WalletError('outpoint-not-spendable', 'prepared input is unavailable');
+      }
+      const registered = lookupDerivationForOutput(registry, row);
+      if (!registered && !bytesEq(row.lockingScript, this._getFundingLockScript())) {
+        throw new WalletError('missing-derivation', 'prepared input has no signing derivation');
+      }
+      return { ...row, derivation: registered ? toSignerDerivation(registered) : null };
+    });
+    const inputBeef = hexToBytes(record.inputBeefHex);
+    const spv = await this.chain.getSpvOptions('beef', { beefBytes: inputBeef });
+    if (spv.canonicalHeaders) {
+      unwrap(consumer.verifySpvAtHeights(inputBeef, { ...spv, headers: spv.canonicalHeaders }), 'verify prepared funding BEEF');
+    }
+    const indexer = this.chain.chainIndexer;
+    if ((await this._excludeReportedSpends(selected, indexer)).length !== selected.length) {
+      throw new WalletError('outpoint-not-spendable', 'prepared input was spent');
+    }
+    if (!(await reviewPayment({
+      address: record.address, description: record.description, outputDescription: record.outputDescription,
+      fee, satoshis: amount,
+    }))) {
+      throw new WalletError('permission-denied', 'payment review declined');
+    }
+    this._preparedSend(await this.store.load(), reference, origin);
+    const tracked = record.changeIndex === null ? [] : [{
+      ...this._deriveIndexedAddress('change', record.changeIndex), outputIndex: record.changeOutputIndex,
+    }];
+    const { signed, signedTxidHex, atomicBeef } = await this._completeSpend({
+      ref: reference, draftTx: draft.rawTx, selected, inputBeef, spv, indexer,
+      recipientLock, recipientSatoshis: amount, inputTotal: selected.reduce((total, row) => total + row.satoshis, 0n),
+      tracked, approvedFee: fee, includeAtomicBeef, preserveDraft: true,
+    });
+    return { txidHex: signedTxidHex, signedTx: signed.signedTx, ...(atomicBeef ? { atomicBeef } : {}) };
+  }
+
+  async abortPreparedSend({ reference, origin }) {
+    const snapshot = await this.store.load();
+    this._preparedSend(snapshot, reference, origin);
+    await this._requireApproval({ origin, action: 'abortAction', reference });
+    const released = unwrap(wallet.abortAction(snapshot.stateBytes, reference), 'abort prepared payment');
+    const records = { ...snapshot.metadata[PENDING_SENDS] };
+    delete records[reference];
+    await this.store.commitCas(snapshot.version, released.nextStateBytes, [], { ...snapshot.metadata, [PENDING_SENDS]: records });
+  }
+
+  async listPreparedSends(origin = this.defaultOrigin) {
+    await this._requireApproval({ origin, action: 'listOutputs' });
+    const snapshot = await this.store.load();
+    return Object.entries(snapshot.metadata?.[PENDING_SENDS] ?? {}).flatMap(([reference, record]) => {
+      if (record.origin !== origin && origin !== this.defaultOrigin) return [];
+      const { origin: site, address, description, fee, amount } = record;
+      return [{ reference, origin: site, address, description, fee, satoshis: amount }];
+    });
   }
 
   startProtectedPaymentMonitor(options) {

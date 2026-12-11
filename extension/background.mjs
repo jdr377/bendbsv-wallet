@@ -74,6 +74,7 @@ function walletWithKey(key) {
         }
         if (!await isAuthorized(origin)) return 'denied';
         if (action === 'listOutputs' && basket !== 'internal-vault') return 'authorized';
+        if (action === 'abortAction' && reference) return 'authorized';
         if (action === 'createPayment' && payments.hasReference(reference, origin)) return 'authorized';
         return 'denied';
       },
@@ -201,6 +202,13 @@ async function manage(request) {
       const existing = entries.find(({ status }) => status === 'active');
       return { address: existing?.address ?? (await current.runtime.createReceiveAddress()).address };
     }
+    case 'discardPreparedPayment': {
+      const key = await privateSession();
+      if (!key) throw new Error('Unlock the wallet first.');
+      const current = walletWithKey(key);
+      await current.recovered;
+      return payments.abort(current.runtime, popup, request.reference);
+    }
     case 'reviewPayment':
       if (typeof request.allow !== 'boolean') throw new Error('A review decision is required.');
       await payments.decide(request.reference, request.allow);
@@ -214,7 +222,9 @@ async function dispatch(request, sender) {
   await ready;
   if (request.channel === 'cwi') {
     const origin = callerOrigin(sender, chrome.runtime.id);
-    return handleBrc100(request, origin, { version, getAuthorizedWallet: authorizedWallet, requestConnection });
+    return handleBrc100(request, origin, {
+      version, getAuthorizedWallet: authorizedWallet, requestConnection, abortPayment: payments.abort,
+    });
   }
   if (request.channel !== 'wallet-ui' || sender.id !== chrome.runtime.id || sender.url !== popup) {
     throw failure(1, 'Wallet management is only available in the extension.');
@@ -223,7 +233,13 @@ async function dispatch(request, sender) {
     await headerStore.syncFrom(headerSync, { maxBatches: 1 });
     return { height: Number(await headerStore.getHeight()) };
   }
-  if (request.method === 'pendingPayments') return payments.list();
+  if (request.method === 'pendingPayments') {
+    const key = await privateSession();
+    if (!key) return { reviews: [], prepared: [] };
+    const current = walletWithKey(key);
+    await current.recovered;
+    return { reviews: payments.list(), prepared: await current.runtime.listPreparedSends() };
+  }
   if (request.method === 'syncWallet') return syncWallet();
   return serializeManagement(() => manage(request));
 }
@@ -255,7 +271,7 @@ chrome.runtime.onConnect.addListener((port) => {
     controller.abort();
   });
   port.onMessage.addListener((request) => {
-    if (started || request?.method !== 'createAction') return;
+    if (started || !['createAction', 'signAction'].includes(request?.method)) return;
     started = true;
     const run = async () => {
       await ready;
@@ -263,6 +279,7 @@ chrome.runtime.onConnect.addListener((port) => {
       return handleBrc100(request, origin, {
         version, getAuthorizedWallet: authorizedWallet, requestConnection,
         createPayment: (runtime, site, action) => payments.create(runtime, site, action, controller.signal),
+        signPayment: (runtime, site, action) => payments.sign(runtime, site, action, controller.signal),
       });
     };
     run().then(
