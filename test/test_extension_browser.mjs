@@ -233,7 +233,8 @@ try {
       await evaluate(dapp, 'window.payment = ' + call(method, params) + '; true');
       await waitPage(popup, 'document.querySelector("[data-approval]") !== null');
       const text = await evaluate(popup, 'document.querySelector("#payment-list").textContent');
-      assert.ok(text.includes(origin) && text.includes('125 sats') && text.includes('Miner fee'));
+      const amount = params.outputs ? params.outputs.reduce((total, output) => total + output.satoshis, 0) : 125;
+      assert.ok(text.includes(origin) && text.includes(amount + ' sats') && text.includes('Miner fee'));
     };
     await startPayment();
     assert.equal(broadcasts.length, 0);
@@ -530,6 +531,60 @@ try {
     for (let i = 0; i < 50 && broadcasts.length === 5; i++) await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(broadcasts.length, 6);
 
+    const importedBasket = { basket: 'fixture tokens', customInstructions: 'Stored fixture context', tags: ['fixture'] };
+    const importArgs = {
+      description: 'Verified incoming transaction',
+      tx: Array.from(consumer.encodeAtomicBeef(funding.txid, Uint8Array.from(caller.inputBEEF)).atomicBeef),
+      outputs: [
+        { outputIndex: 7, protocol: 'wallet payment', paymentRemittance: funding.paymentRemittance },
+        { outputIndex: 8, protocol: 'basket insertion', insertionRemittance: importedBasket },
+      ],
+    };
+    const importCall = (options = importArgs) => call('internalizeAction', options);
+    const outputQuery = { basket: importedBasket.basket, include: 'locking scripts', includeTags: true, includeCustomInstructions: true };
+    const badRemittance = {
+      ...importArgs, outputs: [{ ...importArgs.outputs[0], paymentRemittance: {
+        ...funding.paymentRemittance, derivationSuffix: 'eA==',
+      } }, importArgs.outputs[1]],
+    };
+    assert.match((await evaluate(dapp, importCall(badRemittance))).error.message, /remittance/);
+    const reserved = { ...importArgs, outputs: [{ ...importArgs.outputs[1], insertionRemittance: {
+      ...importedBasket, basket: 'change',
+    } }] };
+    assert.match((await evaluate(dapp, importCall(reserved))).error.message, /reserved/);
+    assert.match((await evaluate(dapp, importCall({ ...importArgs, seekPermission: false }))).error.message, /approval/);
+    assert.equal((await evaluate(dapp, call('listOutputs', outputQuery))).value.totalOutputs, 0);
+    const requestImport = async () => {
+      await evaluate(dapp, 'window.payment = ' + importCall() + '; true');
+      await waitPage(popup, 'document.querySelector("[data-approval=true]")?.textContent === "Import transaction"');
+    };
+    await requestImport();
+    const importPreview = await evaluate(popup, 'document.querySelector("#payment-list").textContent');
+    assert.ok(importPreview.includes(funding.displayTxid) && importPreview.includes('5000 sats') &&
+      importPreview.includes('50 sats') && importPreview.includes(importedBasket.basket));
+    await evaluate(popup, 'document.querySelector("[data-approval=false]").click(); true');
+    assert.match((await evaluate(dapp, 'window.payment')).error.message, /not approved/);
+    assert.equal((await evaluate(dapp, call('listOutputs', outputQuery))).value.totalOutputs, 0);
+    const beforeImport = (await evaluate(popup, management('syncWallet'))).value;
+    await requestImport();
+    await evaluate(popup, 'document.querySelector("[data-approval=true]").click(); true');
+    assert.deepEqual(await evaluate(dapp, 'window.payment'), { value: { accepted: true } });
+    const checkImported = async () => {
+      const listing = (await evaluate(dapp, call('listOutputs', outputQuery))).value;
+      assert.deepEqual(listing, { totalOutputs: 1, outputs: [{
+        outpoint: funding.displayTxid + '.8', satoshis: 50, lockingScript: '51', spendable: true,
+        tags: importedBasket.tags, customInstructions: importedBasket.customInstructions,
+      }] });
+      const payments = (await evaluate(dapp, call('listOutputs', { basket: 'default' }))).value;
+      assert.ok(payments.outputs.some((row) => row.outpoint === funding.displayTxid + '.7' && row.satoshis === 5000));
+    };
+    await checkImported();
+    const afterImport = (await evaluate(popup, management('syncWallet'))).value;
+    const walletTotal = ({ confirmed, pending }) => BigInt(confirmed) + BigInt(pending);
+    assert.equal(walletTotal(afterImport) - walletTotal(beforeImport), 5000n);
+    assert.ok((await evaluate(dapp, importCall())).error);
+    assert.equal(broadcasts.length, 6);
+
     const records = await evaluate(popup, 'chrome.storage.local.get(null).then(data => ({keys:Object.keys(data).sort(), encrypted:Boolean(data["vault-v1"]?.sealed?.length)}))');
     assert.equal(records.encrypted, true);
     assert.deepEqual(records.keys, ['read-origins-v1', 'vault-v1']);
@@ -538,9 +593,17 @@ try {
     assert.equal((await evaluate(popup, management('unlock', { password: 'wrong-test-passphrase' }))).ok, false);
     assert.equal((await evaluate(popup, management('unlock', { password: pass }))).ok, true);
     assert.equal((await evaluate(dapp, call('getPublicKey', { identityKey: true }))).value.publicKey, key);
+    await checkImported();
+    await startPayment('createAction', { ...args, outputs: [{ ...args.outputs[0], satoshis: 4000 }] });
+    await evaluate(popup, 'document.querySelector("[data-approval=true]").click(); true');
+    const importedSpend = await evaluate(dapp, 'window.payment');
+    assert.ok(importedSpend.value?.tx, JSON.stringify(importedSpend));
+    assert.equal(verify(importedSpend.value.tx).status, 'ok');
+    const importedSpendShape = await evaluate(dapp, '(' + readTransactionShape + ')(' + JSON.stringify(importedSpend.value.tx) + ')');
+    assert.ok(importedSpendShape.inputs.some(({ txid, vout }) => txid === funding.displayTxid && vout === 7));
     assert.equal((await evaluate(popup, management('revoke', { origin }))).ok, true);
     assert.match((await evaluate(dapp, call('getPublicKey', { identityKey: true }))).error.message, /connect/i);
-    console.log('BRC100_CHROME_OK discovery=auto identity=ok header=ok outputs=ok origin_grants=ok custody=ok payment=ok decline=ok navigation_cancel=ok outbox_retry=ok deferred_sign=ok deferred_abort=ok durable_reference=ok foreign_reference_denied=ok mixed_funding=ok caller_script_gates=ok caller_spend_race=ok generalized_outputs=ok presigned=ok mixed_scripts=ok');
+    console.log('BRC100_CHROME_OK discovery=auto identity=ok header=ok outputs=ok origin_grants=ok custody=ok payment=ok decline=ok navigation_cancel=ok outbox_retry=ok deferred_sign=ok deferred_abort=ok durable_reference=ok foreign_reference_denied=ok mixed_funding=ok caller_script_gates=ok caller_spend_race=ok generalized_outputs=ok presigned=ok mixed_scripts=ok internalize_protocols=ok import_approval=ok import_reopen=ok');
   } finally {
     await cdp('Browser.close').catch(() => {});
     await exited;

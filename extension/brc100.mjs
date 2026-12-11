@@ -6,7 +6,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const queryMethods = new Set(['getNetwork', 'getHeight', 'getHeaderForHeight', 'getPublicKey', 'listOutputs']);
 const emptyMethods = new Set(['getVersion', 'isAuthenticated', 'getNetwork', 'getHeight']);
-const basketArgs = new Set(['basket', 'limit', 'offset', 'tags', 'tagQueryMode', 'seekPermission', 'includeTags', 'includeLabels', 'includeCustomInstructions']);
+const basketArgs = new Set(['basket', 'limit', 'offset', 'tags', 'tagQueryMode', 'seekPermission', 'includeTags', 'includeLabels', 'includeCustomInstructions', 'include', 'includeEntireTransactions']);
 
 export function failure(code, message, kind) {
   return Object.assign(new Error(message), { name: 'WalletError', isError: true, code, kind });
@@ -52,13 +52,13 @@ function validText(value) {
 
 async function listOutputs(runtime, args, origin) {
   if (Object.keys(args).some((key) => !basketArgs.has(key))) {
-    throw unsupported('This wallet supports output listing without optional transaction or script attachments.');
+    throw unsupported('This output listing option is unavailable.');
   }
-  const { basket, limit = 10, offset = 0, tags = [], tagQueryMode = 'any', seekPermission, includeTags, includeLabels, includeCustomInstructions } = args;
-  if (includeLabels === true || includeCustomInstructions === true) {
-    throw unsupported('This wallet does not return labels or custom instructions with output listings.');
+  const { basket, limit = 10, offset = 0, tags = [], tagQueryMode = 'any', seekPermission, includeTags, includeLabels, includeCustomInstructions, include, includeEntireTransactions } = args;
+  if (includeLabels === true || includeEntireTransactions === true || (include !== undefined && include !== 'locking scripts')) {
+    throw unsupported('This wallet returns locking scripts, tags and custom instructions with output listings.');
   }
-  if ([includeTags, includeLabels, includeCustomInstructions].some((flag) => flag !== undefined && typeof flag !== 'boolean')) {
+  if ([includeTags, includeLabels, includeCustomInstructions, includeEntireTransactions].some((flag) => flag !== undefined && typeof flag !== 'boolean')) {
     throw invalid('Invalid output-list flags.');
   }
   if (!validText(basket) || !Number.isSafeInteger(limit) || limit < 1 || limit > 10000 ||
@@ -67,12 +67,18 @@ async function listOutputs(runtime, args, origin) {
       (seekPermission !== undefined && typeof seekPermission !== 'boolean')) {
     throw invalid('Invalid BRC-100 output-list arguments.');
   }
-  const result = await runtime.listOutputs({ basket, limit, offset, tags, tagMode: tagQueryMode, origin });
+  const result = await runtime.listOutputs({
+    basket, limit, offset, tags, tagMode: tagQueryMode, origin,
+    includeDetails: include === 'locking scripts' || includeCustomInstructions === true,
+  });
   return {
     totalOutputs: walletNumber(result.total),
     outputs: result.rows.map((row) => ({
       outpoint: reverseHex(bytesToHex(row.txid)) + '.' + row.vout,
       satoshis: walletNumber(row.satoshis),
+      ...(include === 'locking scripts' ? { lockingScript: bytesToHex(row.lockingScript) } : {}),
+      ...(includeCustomInstructions && row.customInstructions != null
+        ? { customInstructions: decoder.decode(row.customInstructions) } : {}),
       spendable: row.spendable,
       ...(includeTags ? { tags: row.tags.map((tag) => decoder.decode(tag)) } : {}),
     })),
@@ -178,6 +184,55 @@ function paymentRequest(args, network) {
   };
 }
 
+const reservedBaskets = new Set(['default', 'change', 'internal-vault']);
+
+function importRequest(args) {
+  const { tx, outputs, description, labels = [], seekPermission = true } = args;
+  if (Object.keys(args).some((key) => !['tx', 'outputs', 'description', 'labels', 'seekPermission'].includes(key)) ||
+      !paymentDescription(description) || !Array.isArray(tx) || !tx.length || tx.length > limits.receiptBytes ||
+      !tx.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255) ||
+      !Array.isArray(outputs) || !outputs.length || outputs.length > limits.buildRecipients ||
+      !Array.isArray(labels) || typeof seekPermission !== 'boolean') {
+    throw invalid('Invalid BRC-100 internalizeAction arguments.');
+  }
+  if (labels.length) throw unsupported('Transaction labels are unavailable.');
+  if (!seekPermission) throw failure(1, 'Importing a transaction requires wallet approval.');
+
+  const specs = outputs.map((output) => {
+    if (!output || typeof output !== 'object' || Array.isArray(output) ||
+        Object.keys(output).some((key) => !['outputIndex', 'protocol', 'paymentRemittance', 'insertionRemittance'].includes(key))) {
+      throw invalid('Invalid import output.');
+    }
+    const { outputIndex, protocol, paymentRemittance, insertionRemittance } = output;
+    if (!Number.isInteger(outputIndex) || outputIndex < 0 || outputIndex > 0xffffffff) throw invalid('Invalid output index.');
+    if (protocol === 'wallet payment' && paymentRemittance && insertionRemittance === undefined) {
+      const { derivationPrefix, derivationSuffix, senderIdentityKey } = paymentRemittance;
+      if (Object.keys(paymentRemittance).some((key) => !['derivationPrefix', 'derivationSuffix', 'senderIdentityKey'].includes(key)) ||
+          ![derivationPrefix, derivationSuffix].every((value) => typeof value === 'string' && value.length > 0 &&
+            value.length <= 800 && /^[A-Za-z0-9+/]+={0,2}$/.test(value)) ||
+          typeof senderIdentityKey !== 'string' || !/^0[23][a-f0-9]{64}$/i.test(senderIdentityKey)) {
+        throw invalid('Invalid wallet payment remittance.');
+      }
+      return { outputIndex, protocol: 'wallet-payment', derivationPrefix, derivationSuffix,
+        senderIdentityKey: Uint8Array.from(senderIdentityKey.match(/../g), (byte) => parseInt(byte, 16)) };
+    }
+    if (protocol === 'basket insertion' && insertionRemittance && paymentRemittance === undefined) {
+      const { basket, customInstructions, tags = [] } = insertionRemittance;
+      if (Object.keys(insertionRemittance).some((key) => !['basket', 'customInstructions', 'tags'].includes(key)) ||
+          !validText(basket) || !Array.isArray(tags) || tags.length > limits.buildRecipients || !tags.every(validText) ||
+          (customInstructions !== undefined && (typeof customInstructions !== 'string' || encoder.encode(customInstructions).length > 1000))) {
+        throw invalid('Invalid basket remittance.');
+      }
+      if (reservedBaskets.has(basket) || tags.some((tag) => tag.startsWith('p nosend '))) {
+        throw failure(1, 'This basket or tag is reserved by the wallet.');
+      }
+      return { outputIndex, protocol, basket, tags, customInstructions };
+    }
+    throw invalid('Supply the remittance matching the output protocol.');
+  });
+  return { atomicBeef: Uint8Array.from(tx), outputs: specs, description };
+}
+
 function draftReference(reference) {
   if (typeof reference !== 'string' || !/^[A-Za-z0-9+/]{24}$/.test(reference)) {
     throw invalid('A BendBSV prepared payment reference is required.');
@@ -218,7 +273,7 @@ function signRequest(args) {
   return { reference: draftReference(reference), callerSpends, returnTXIDOnly: options.returnTXIDOnly === true };
 }
 
-export async function handleBrc100(request, origin, { version, getAuthorizedWallet, requestConnection, createPayment, signPayment, abortPayment }) {
+export async function handleBrc100(request, origin, { version, getAuthorizedWallet, requestConnection, createPayment, signPayment, abortPayment, importAction }) {
   const { method, args, originator } = request;
   if (typeof method !== 'string' || !args || typeof args !== 'object' || Array.isArray(args)) {
     throw invalid('Invalid BRC-100 request.');
@@ -233,7 +288,7 @@ export async function handleBrc100(request, origin, { version, getAuthorizedWall
   if (method === 'getVersion') return { version };
   if (!queryMethods.has(method) && method !== 'isAuthenticated' &&
       !(method === 'createAction' && createPayment) && !(method === 'signAction' && signPayment) &&
-      !(method === 'abortAction' && abortPayment)) {
+      !(method === 'abortAction' && abortPayment) && !(method === 'internalizeAction' && importAction)) {
     throw unsupported('This BRC-100 operation is not implemented through this connection.');
   }
   const runtime = await getAuthorizedWallet(origin);
@@ -269,6 +324,8 @@ export async function handleBrc100(request, origin, { version, getAuthorizedWall
       return { publicKey: bytesToHex(runtime.getIdentityKey()) };
     case 'createAction':
       return createPayment(runtime, origin, paymentRequest(args, runtime.network));
+    case 'internalizeAction':
+      return importAction(runtime, origin, importRequest(args));
     case 'signAction':
       return signPayment(runtime, origin, signRequest(args));
     case 'abortAction':

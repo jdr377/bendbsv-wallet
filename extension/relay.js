@@ -41,7 +41,7 @@
 
     let reply;
     try {
-      reply = ['createAction', 'signAction'].includes(request.method) ? await requestPayment(request) :
+      reply = ['createAction', 'signAction', 'internalizeAction'].includes(request.method) ? await requestPayment(request) :
         await chrome.runtime.sendMessage({ channel: 'cwi', method: request.method, args: request.args, originator: request.originator });
     } catch {
       reply = unavailable;

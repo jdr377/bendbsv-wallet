@@ -75,6 +75,7 @@ function walletWithKey(key) {
         if (!await isAuthorized(origin)) return 'denied';
         if (action === 'listOutputs' && basket !== 'internal-vault') return 'authorized';
         if (action === 'abortAction' && reference) return 'authorized';
+        if (action === 'internalize' && payments.hasReference(reference, origin, 'import')) return 'authorized';
         if (action === 'createPayment' && payments.hasReference(reference, origin)) return 'authorized';
         return 'denied';
       },
@@ -108,7 +109,7 @@ async function syncWallet() {
   const current = walletWithKey(key);
   await current.recovered;
   await current.reconciler.reconcileOnce({ discoverInbound: true, maxHeaderBatches: 1 });
-  const balance = await current.runtime.getBalanceBreakdown();
+  const balance = await current.runtime.getBalanceBreakdown(null, popup, { keyControlledOnly: true });
   return { confirmed: balance.confirmed.toString(), pending: balance.pending.toString() };
 }
 
@@ -271,7 +272,7 @@ chrome.runtime.onConnect.addListener((port) => {
     controller.abort();
   });
   port.onMessage.addListener((request) => {
-    if (started || !['createAction', 'signAction'].includes(request?.method)) return;
+    if (started || !['createAction', 'signAction', 'internalizeAction'].includes(request?.method)) return;
     started = true;
     const run = async () => {
       await ready;
@@ -280,13 +281,14 @@ chrome.runtime.onConnect.addListener((port) => {
         version, getAuthorizedWallet: authorizedWallet, requestConnection,
         createPayment: (runtime, site, action) => payments.create(runtime, site, action, controller.signal),
         signPayment: (runtime, site, action) => payments.sign(runtime, site, action, controller.signal),
+        importAction: (runtime, site, action) => payments.importAction(runtime, site, action, controller.signal),
       });
     };
     run().then(
       (value) => ({ ok: true, value }),
       (error) => ({ ok: false, error: error.isError
         ? { code: error.code, kind: error.kind, message: error.message }
-        : { code: 1, message: 'The wallet could not prepare this payment.' } }),
+        : { code: 1, message: 'The wallet could not complete this action.' } }),
     ).then((reply) => {
       clearTimeout(timeout);
       if (!controller.signal.aborted) port.postMessage(reply);

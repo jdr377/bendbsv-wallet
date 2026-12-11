@@ -22,10 +22,11 @@ The popup shows a recovery phrase when creating a wallet. The encrypted backup l
 | `isAuthenticated`, `waitForAuthentication` | Unlocked wallet and explicit site grant |
 | `getNetwork`, `getHeight`, `getHeaderForHeight` | Mainnet and locally Bend-verified headers. Sync from the popup to make heights available. |
 | `getPublicKey` | Identity-key requests |
-| `listOutputs` | Spendable basket outputs, tag filters, optional tags and pagination |
+| `listOutputs` | Spendable basket outputs, tag filters, pagination and optional tags, locking scripts and custom instructions |
 | `createAction` | One or more script outputs, funded by the wallet, caller inputs or both. Sign after approval or reserve a draft with `signAndProcess: false`. |
 | `signAction` | Review and sign a prepared draft. Supply scripts for any deferred caller inputs. |
 | `abortAction` | Release a prepared draft owned by the requesting site. |
+| `internalizeAction` | Review and import verified BRC-29 wallet payments and BRC-46 basket insertions from Atomic BEEF. |
 
 ## Make a payment
 
@@ -41,9 +42,15 @@ Caller signatures must verify against the transaction the wallet builds. Set `ra
 
 This profile supports delayed broadcast and the `returnTXIDOnly` option on the signing call. Immediate broadcast status, `noSend`/`sendWith`, tracked recipient metadata, and remaining BRC-100 calls are tracked in beads `bsv-c8yt.2` and `bsv-c8yt.3`.
 
+## Import an existing transaction
+
+Call `WalletClient.internalizeAction` with Atomic BEEF, a description, and the output index and remittance for each output to import. Open the popup to review the transaction and the verified amounts and destinations. One import can include wallet payments and basket insertions. The wallet stores payment derivations with the imported outputs in IndexedDB. Imported basket outputs appear through `listOutputs` and can return locking scripts, tags and custom instructions.
+
+Each import requires approval. Use `seekPermission: false` to receive an error without prompting. Wallet-owned basket names and protected-payment tags are reserved. The popup balance counts key-controlled outputs.
+
 ## Browser interoperability test
 
     npm run build:extension
     node test/test_extension_browser.mjs
 
-The test loads the unpacked extension in a temporary Chrome profile and bundles the pinned `WalletClient.ts` under the sibling Bend checkout's `ReferenceRepos/ts-stack`. Set `BRC100_SDK_SOURCE` or `CHROME_BIN` to override those paths. It uses fixture headers, funding, and a simulated broadcaster to verify payment approval, denial, cancellation, retry, deferred signing, abort, reopen, site isolation, mixed caller/wallet funding, multiple script outputs, and supplied unlocking scripts.
+The test loads the unpacked extension in a temporary Chrome profile and bundles the pinned `WalletClient.ts` under the sibling Bend checkout's `ReferenceRepos/ts-stack`. Set `BRC100_SDK_SOURCE` or `CHROME_BIN` to override those paths. It uses fixture headers, funding, and a simulated broadcaster to verify payment approval, denial, cancellation, retry, deferred signing, abort, reopen, site isolation, mixed caller/wallet funding, multiple script outputs, supplied unlocking scripts, and reviewed imports that remain visible after reopening.

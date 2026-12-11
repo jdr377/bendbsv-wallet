@@ -1066,6 +1066,19 @@ export declare class WalletRuntime {
     }>;
     origin?: string;
   }): Promise<{ txid: Uint8Array; txidHex: string; events: AdapterEvent[] }>;
+  internalizeAction(options: {
+    atomicBeef: Uint8Array;
+    outputs: Array<
+      { outputIndex: number; protocol: 'wallet-payment'; derivationPrefix: string; derivationSuffix: string; senderIdentityKey: Uint8Array } |
+      { outputIndex: number; protocol: 'basket-insertion'; basket: string; customInstructions?: string | null; tags?: string[] }
+    >;
+    origin?: string;
+    reference?: string;
+    reviewImport?: (draft: { txidHex: string; outputs: Array<{
+      outputIndex: number; protocol: 'wallet-payment' | 'basket-insertion'; satoshis: bigint;
+      destination: string; basket?: string;
+    }> }) => boolean | Promise<boolean>;
+  }): Promise<{ txid: Uint8Array; txidHex: string; events: AdapterEvent[] }>;
   internalizeDeposit(options: {
     atomicBeef: Uint8Array;
     outputIndex?: number;
@@ -1114,10 +1127,11 @@ export declare class WalletRuntime {
     tagMode?: 'any' | 'all';
     limit?: number;
     offset?: number;
+    includeDetails?: boolean;
     origin?: string;
   }): Promise<{ total: number; satoshis: bigint; rows: Array<Record<string, unknown>> }>;
   reconcileChainSpends(indexer?: ChainIndexer): Promise<SpendReconciliationReport>;
-  getBalanceBreakdown(basket?: string | Uint8Array | null, origin?: string): Promise<{ confirmed: bigint; pending: bigint; total: bigint }>;
+  getBalanceBreakdown(basket?: string | Uint8Array | null, origin?: string, options?: { keyControlledOnly?: boolean }): Promise<{ confirmed: bigint; pending: bigint; total: bigint }>;
   getBalance(basket?: string | null, origin?: string): Promise<bigint>;
   signMessage(options: { message: Uint8Array | string; verifierPub?: Uint8Array | null; origin?: string }): Promise<Uint8Array>;
   verifyMessage(options: { envelope: Uint8Array; message: Uint8Array | string }): Uint8Array;

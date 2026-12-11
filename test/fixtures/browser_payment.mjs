@@ -10,11 +10,24 @@ export function paymentFixture(publicKeyHex) {
   const callerPublic = consumer.publicKeyFromPrivate(callerPrivate).publicKey;
   const callerScript = consumer.p2pkhLockScript(consumer.hash160(callerPublic).digest).script;
   const callerOutput = Buffer.concat([Buffer.from('640000000000000019', 'hex'), callerScript]);
+  const derivationPrefix = Buffer.from('browser payment').toString('base64');
+  const derivationSuffix = Buffer.from('output 7').toString('base64');
+  const paymentRemittance = {
+    derivationPrefix, derivationSuffix, senderIdentityKey: Buffer.from(callerPublic).toString('hex'),
+  };
+  const paymentKey = wallet.brc43Derive({
+    privateKey: callerPrivate, securityLevel: 2, protocolName: '3241645161d8',
+    keyId: derivationPrefix + ' ' + derivationSuffix, counterparty: publicKey, forSelf: false,
+  });
+  assert.equal(paymentKey.status, 'ok');
+  const paymentLock = consumer.p2pkhLockScript(consumer.hash160(paymentKey.publicKey).digest).script;
   const funding = Buffer.concat([
-    Buffer.from('0200000001' + '00'.repeat(32) + 'ffffffff03025501ffffffff07', 'hex'),
+    Buffer.from('0200000001' + '00'.repeat(32) + 'ffffffff03025501ffffffff09', 'hex'),
     output, output, callerOutput, output,
     Buffer.concat([Buffer.from('c80000000000000019', 'hex'), callerScript]),
-    callerOutput, callerOutput, Buffer.alloc(4),
+    callerOutput, callerOutput,
+    Buffer.concat([Buffer.from('881300000000000019', 'hex'), paymentLock]),
+    Buffer.from('32000000000000000151', 'hex'), Buffer.alloc(4),
   ]);
   const txid = consumer.hash256(funding).digest;
   const sibling = Buffer.alloc(32, 0x99);
@@ -43,6 +56,6 @@ export function paymentFixture(publicKeyHex) {
   return {
     funding, txid, bump, header, headerId, stateBytes: wallet.encodeWalletState(state),
     secondOutput: { ...outputState, vout: 1 }, thirdOutput: { ...outputState, vout: 3 },
-    callerPrivate, callerPublic, callerScript, outputScript, displayTxid: Buffer.from(txid).reverse().toString('hex'),
+    paymentRemittance, callerPrivate, callerPublic, callerScript, outputScript, displayTxid: Buffer.from(txid).reverse().toString('hex'),
   };
 }

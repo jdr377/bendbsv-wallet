@@ -24,7 +24,7 @@
   function request(method, args, originator) {
     return new Promise((resolve, reject) => {
       const id = crypto.randomUUID();
-      const reviewed = method === 'createAction' || method === 'signAction';
+      const reviewed = ['createAction', 'signAction', 'internalizeAction'].includes(method);
       const timer = setTimeout(() => {
         pending.delete(id);
         if (reviewed) window.postMessage({ protocol, direction: 'cancel', id }, target);

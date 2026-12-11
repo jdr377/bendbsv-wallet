@@ -62,26 +62,43 @@ async function refresh() {
   element('grants').replaceChildren(...grants);
 }
 
-function paymentCard({ origin, address, satoshis, fee, description, outputDescription, callerSatoshis, outputs }, buttons) {
+function paymentCard({ origin, address, satoshis, fee, description, outputDescription, callerSatoshis, outputs, txid }, buttons) {
   const card = document.createElement('article');
   const details = document.createElement('dl');
-  const fields = [
-    ['Site', origin], ['Description', description],
-    ...(outputs ? outputs.flatMap((output) => [
-      ['Output', output.outputDescription],
-      ['Recipient or script', output.destination || '(empty script)'],
-      ['Amount', output.satoshis + ' sats'],
-    ]) : [
-      ...(outputDescription ? [['Output', outputDescription]] : []),
-      ['Recipient', address], ['Amount', satoshis + ' sats'],
-    ]),
-    ...(outputs?.length > 1 ? [['Total requested', satoshis + ' sats']] : []),
-    ['Miner fee', fee + ' sats'],
-    ...(callerSatoshis === undefined ? [['Total debit', (BigInt(satoshis) + BigInt(fee)).toString() + ' sats']] : [
-      ['Caller funding', callerSatoshis + ' sats'],
-      ['Wallet balance change', (BigInt(callerSatoshis) - BigInt(satoshis) - BigInt(fee)).toString() + ' sats'],
-    ]),
-  ];
+  const fields = [['Site', origin], ['Description', description]];
+  if (txid) {
+    fields.push(['Transaction', txid]);
+    for (const output of outputs) {
+      fields.push(
+        ['Output', String(output.outputIndex)],
+        ['Destination', output.destination || '(empty script)'],
+        ['Amount', output.satoshis + ' sats'],
+        ['Track in', output.basket ?? 'Wallet balance'],
+      );
+    }
+  } else {
+    if (outputs) {
+      for (const output of outputs) {
+        fields.push(
+          ['Output', output.outputDescription],
+          ['Recipient or script', output.destination || '(empty script)'],
+          ['Amount', output.satoshis + ' sats'],
+        );
+      }
+      if (outputs.length > 1) fields.push(['Total requested', satoshis + ' sats']);
+    } else {
+      if (outputDescription) fields.push(['Output', outputDescription]);
+      fields.push(['Recipient', address], ['Amount', satoshis + ' sats']);
+    }
+    fields.push(['Miner fee', fee + ' sats']);
+    const debit = BigInt(satoshis) + BigInt(fee);
+    if (callerSatoshis === undefined) {
+      fields.push(['Total debit', debit.toString() + ' sats']);
+    } else {
+      fields.push(['Caller funding', callerSatoshis + ' sats'],
+        ['Wallet balance change', (BigInt(callerSatoshis) - debit).toString() + ' sats']);
+    }
+  }
   for (const [label, value] of fields) {
     const term = document.createElement('dt');
     const text = document.createElement('dd');
@@ -119,7 +136,7 @@ async function refreshPayments() {
     element('prepared-payments').hidden = prepared.length === 0;
     element('payment-list').replaceChildren(...reviews.map((preview) =>
       paymentCard(preview, [
-        { label: preview.phase === 'prepare' ? 'Reserve draft inputs' : 'Approve payment',
+        { label: preview.phase === 'import' ? 'Import transaction' : preview.phase === 'prepare' ? 'Reserve draft inputs' : 'Approve payment',
           approval: true, method: 'reviewPayment', args: { reference: preview.reference, allow: true } },
         { label: 'Decline', approval: false, method: 'reviewPayment', args: { reference: preview.reference, allow: false } },
       ])));

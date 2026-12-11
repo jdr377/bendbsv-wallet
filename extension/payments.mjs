@@ -33,17 +33,17 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
     if (active.size >= 8 || [...active.values()].some((entry) => entry.origin === origin) || active.has(reference)) {
       throw failure(1, 'A payment is already waiting for review.');
     }
-    const entry = { origin, runtime, complete: null, preview: null, cancelled: false };
+    const entry = { origin, runtime, phase, complete: null, preview: null, cancelled: false };
     active.set(reference, entry);
     const cancel = () => cancelEntry(entry);
     signal.addEventListener('abort', cancel, { once: true });
-    async function review({ address, description, outputDescription, outputs, satoshis, fee, callerSatoshis }) {
+    async function review({ address, description, outputDescription, outputs, satoshis, fee, callerSatoshis, txid }) {
       const currentWallet = await getAuthorizedWallet(origin);
       if (entry.cancelled || currentWallet !== runtime) return false;
       return new Promise((resolve) => {
         entry.complete = resolve;
         entry.preview = {
-          reference, origin, address, satoshis: satoshis.toString(), fee: fee.toString(),
+          reference, origin, address, txid, satoshis: satoshis?.toString(), fee: fee?.toString(),
           description, outputDescription, outputs, phase,
           ...(callerSatoshis === undefined ? {} : { callerSatoshis: callerSatoshis.toString() }),
         };
@@ -52,6 +52,13 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
     try {
       return await operation(review);
     } catch (error) {
+      if (phase === 'import') {
+        if (error.status === 'permission-denied') throw failure(1, 'The transaction import was not approved.');
+        if (error.status === 'brc29-mismatch') throw failure(6, 'The wallet payment does not match the supplied remittance.');
+        if (['invalid-receipt', 'script-invalid', 'untrusted-anchor', 'missing-dependency'].includes(error.status)) {
+          throw failure(4, 'The wallet could not verify the transaction proofs.');
+        }
+      }
       if (error.status === 'insufficient-funds') throw failure(7, 'The wallet has insufficient spendable funds.');
       if (error.status === 'permission-denied') throw failure(1, 'The payment was not approved.');
       if (error.status === 'unknown-reference') throw failure(1, 'The prepared payment is unavailable.');
@@ -69,9 +76,9 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
   }
 
   return {
-    hasReference(reference, origin) {
+    hasReference(reference, origin, phase) {
       const entry = active.get(reference);
-      return Boolean(entry && (origin === undefined || entry.origin === origin));
+      return Boolean(entry && !entry.cancelled && (origin === undefined || entry.origin === origin) && (phase === undefined || phase === entry.phase));
     },
 
     list() {
@@ -112,6 +119,20 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
         });
         onQueued(runtime);
         return signedResult(result);
+      });
+    },
+
+    importAction(runtime, origin, action, signal) {
+      const reference = crypto.randomUUID();
+      return run(runtime, origin, reference, 'import', signal, async (review) => {
+        await runtime.internalizeAction({
+          atomicBeef: action.atomicBeef, outputs: action.outputs, origin, reference,
+          reviewImport: ({ txidHex, outputs }) => review({
+            description: action.description, txid: reverseHex(txidHex),
+            outputs: outputs.map((row) => ({ ...row, satoshis: row.satoshis.toString() })),
+          }),
+        });
+        return { accepted: true };
       });
     },
 

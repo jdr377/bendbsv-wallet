@@ -5,6 +5,7 @@ import {
   pubKeyToP2pkhAddress,
   p2pkhAddressToLockingScript,
   lockingScriptHashHex,
+  lockingScriptToP2pkhAddress,
 } from './address.mjs';
 import { buildMinedAtomicBeef, mergeRawTxIntoBeef, readFirstBumpHeightFromBeef } from './atomic_beef.mjs';
 import {
@@ -1321,85 +1322,78 @@ export class WalletRuntime {
     basketInsertions = [],
     origin = this.defaultOrigin,
   }) {
-    await this._requireApproval({ origin, action: 'internalize' });
-    const snap = await this.store.load();
-    const spv = await this.chain.getSpvOptions('atomic', { beefBytes: atomicBeef });
-    const outputs = [
-      {
-        outputIndex,
-        protocol: 'wallet-payment',
-        derivationPrefix,
-        derivationSuffix,
-        senderIdentityKey,
-      },
-      ...basketInsertions.map((b) => ({
-        outputIndex: b.outputIndex,
-        protocol: 'basket-insertion',
-        basket: b.basket,
-        customInstructions: b.customInstructions ?? null,
-        tags: b.tags ?? [],
-      })),
-    ];
-
-    const res = this._callInternalize({
-      state: snap.stateBytes,
-      atomicBeef,
-      outputs,
-      spv,
+    return this.internalizeAction({
+      atomicBeef, origin,
+      outputs: [
+        { outputIndex, protocol: 'wallet-payment', derivationPrefix, derivationSuffix, senderIdentityKey },
+        ...basketInsertions.map((row) => ({ ...row, protocol: 'basket-insertion' })),
+      ],
     });
-    const ok = unwrap(res, 'internalizeAction');
-    const txidHex = toHex(ok.txid);
+  }
 
-    // Atomically persist BRC-29 payment derivation metadata so this output is spendable after restart/restore!
-    const nextState = wallet.decodeWalletState(ok.nextStateBytes);
-    const internalizedOut = nextState.outputs.find(
-      (o) => toHex(o.txid) === txidHex && o.vout === outputIndex,
-    );
+  async internalizeAction({ atomicBeef, outputs, origin = this.defaultOrigin, reference, reviewImport }) {
+    await this._requireApproval({ origin, action: 'internalize', ...(reference ? { reference } : {}) });
+
+    const verify = async () => {
+      const snap = await this.store.load();
+      const spv = await this.chain.getSpvOptions('atomic', { beefBytes: atomicBeef });
+      const verified = unwrap(this._callInternalize({ state: snap.stateBytes, atomicBeef, outputs, spv }), 'internalizeAction');
+      return { snap, spv, verified };
+    };
+    let result = await verify();
+    if (reviewImport) {
+      const { txid, nextState } = result.verified;
+      const rows = new Map(nextState.outputs.filter((row) => bytesEq(row.txid, txid)).map((row) => [row.vout, row]));
+      if (!(await reviewImport({ txidHex: toHex(txid), outputs: outputs.map((spec) => {
+        const row = rows.get(spec.outputIndex);
+        return {
+          outputIndex: spec.outputIndex, protocol: spec.protocol, satoshis: row.satoshis,
+          destination: lockingScriptToP2pkhAddress(row.lockingScript, this.network) ?? toHex(row.lockingScript),
+          basket: spec.basket,
+        };
+      }) }))) {
+        throw new WalletError('permission-denied', 'transaction import review declined');
+      }
+      // Recheck the current canonical headers and storage snapshot after waiting for review.
+      result = await verify();
+    }
+
+    const { snap, spv, verified } = result;
+    const txidHex = toHex(verified.txid);
     const registry = readRegistryFromMetadata(snap.metadata, this._registryDefaults());
-    const deriv = makeBrc29PaymentDerivation({
-      senderIdentityKey,
-      derivationPrefix,
-      derivationSuffix,
-    });
-    const opKey = outpointKey(txidHex, outputIndex);
-    if (internalizedOut) {
+    const payments = outputs.filter(({ protocol }) => protocol === 'wallet-payment');
+    const byIndex = new Map(verified.nextState.outputs
+      .filter((row) => bytesEq(row.txid, verified.txid)).map((row) => [row.vout, row]));
+    for (const spec of payments) {
+      const { outputIndex } = spec;
+      const internalizedOut = byIndex.get(outputIndex);
+      const deriv = makeBrc29PaymentDerivation(spec);
+      const opKey = outpointKey(txidHex, outputIndex);
       const regEntry = registerDerivationRecord(registry, {
         lockingScript: internalizedOut.lockingScript,
         outpoint: opKey,
         derivation: deriv,
       });
-      const already = registry.brc29Payments.some((p) => p.outpoint === opKey);
-      if (!already) {
+      if (!registry.brc29Payments.some((row) => row.outpoint === opKey)) {
         registry.brc29Payments.push({
-          outpoint: opKey,
-          txidHex,
-          vout: outputIndex,
-          satoshis: internalizedOut.satoshis.toString(),
-          senderIdentityKeyHex: deriv.counterpartyHex,
-          derivationPrefix: deriv.derivationPrefix,
-          derivationSuffix: deriv.derivationSuffix,
-          lockingScriptHex: regEntry.lockingScriptHex,
+          outpoint: opKey, txidHex, vout: outputIndex, satoshis: internalizedOut.satoshis.toString(),
+          senderIdentityKeyHex: deriv.counterpartyHex, derivationPrefix: deriv.derivationPrefix,
+          derivationSuffix: deriv.derivationSuffix, lockingScriptHex: regEntry.lockingScriptHex,
           scriptHashHex: regEntry.scriptHashHex,
-          address: pubKeyToP2pkhAddress(
-            this.keys.derivePublicKey({
-              securityLevel: deriv.securityLevel,
-              protocolName: deriv.protocolName,
-              keyId: deriv.keyId,
-              counterparty: hexToBytes(deriv.counterpartyHex),
-              forSelf: true,
-            }),
-            this.network,
-          ),
+          address: pubKeyToP2pkhAddress(this.keys.derivePublicKey({
+            securityLevel: deriv.securityLevel, protocolName: deriv.protocolName,
+            keyId: deriv.keyId, counterparty: hexToBytes(deriv.counterpartyHex), forSelf: true,
+          }), this.network),
         });
       }
     }
-    const nextMeta = writeRegistryToMetadata(snap.metadata, registry);
-    const stateBytes = this._observeInternalized(ok.nextStateBytes, atomicBeef, spv);
+
+    const nextMeta = payments.length ? writeRegistryToMetadata(snap.metadata, registry) : snap.metadata;
+    const stateBytes = this._observeInternalized(verified.nextStateBytes, atomicBeef, spv);
+    if (reviewImport) await this._requireApproval({ origin, action: 'internalize', reference });
     await this.store.commitCas(snap.version, stateBytes, [], nextMeta);
-    if (typeof this.chain.rememberAtomicBeef === 'function') {
-      this.chain.rememberAtomicBeef(txidHex, atomicBeef);
-    }
-    return { txid: ok.txid, txidHex, events: ok.events };
+    this.chain.rememberAtomicBeef?.(txidHex, atomicBeef);
+    return { txid: verified.txid, txidHex, events: verified.events };
   }
 
   /**
@@ -1899,6 +1893,7 @@ export class WalletRuntime {
     tagMode = 'any',
     limit = 100,
     offset = 0,
+    includeDetails = false,
     origin = this.defaultOrigin,
   } = {}) {
     const permission = await this.approval.authorize({ origin, action: 'listOutputs', basket });
@@ -1917,13 +1912,28 @@ export class WalletRuntime {
     const listed = unwrap(wallet.listOutputs({
       permission, tagMode, limit, offset, basket, tags, rows,
     }), 'listOutputs');
-    return { total: listed.total, satoshis: listed.satoshis, rows: listed.rows };
+    if (!includeDetails) return { total: listed.total, satoshis: listed.satoshis, rows: listed.rows };
+    const byPoint = new Map(st.outputs.map((row) => [outpointKey(row.txid, row.vout), row]));
+    const detailed = listed.rows.map((row) => {
+      const { lockingScript, customInstructions } = byPoint.get(outpointKey(row.txid, row.vout));
+      return { ...row, lockingScript, customInstructions };
+    });
+    return { total: listed.total, satoshis: listed.satoshis, rows: detailed };
   }
 
-  async getBalanceBreakdown(basket = null, origin = this.defaultOrigin) {
+  async getBalanceBreakdown(basket = null, origin = this.defaultOrigin, { keyControlledOnly = false } = {}) {
     await this._requireApproval({ origin, action: 'listOutputs', basket });
     const snap = await this.refreshChainEvidence();
-    const { confirmed, pending } = unwrap(wallet.balanceBreakdown(snap.stateBytes, basket), 'wallet balance');
+    let stateBytes = snap.stateBytes;
+    if (keyControlledOnly) {
+      const state = wallet.decodeWalletState(stateBytes);
+      const registry = readRegistryFromMetadata(snap.metadata, this._registryDefaults());
+      const funding = this._getFundingLockScript();
+      state.outputs = state.outputs.filter((output) =>
+        bytesEq(output.lockingScript, funding) || lookupDerivationForOutput(registry, output));
+      stateBytes = wallet.encodeWalletState(state);
+    }
+    const { confirmed, pending } = unwrap(wallet.balanceBreakdown(stateBytes, basket), 'wallet balance');
     return { confirmed, pending, total: confirmed + pending };
   }
 
