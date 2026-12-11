@@ -240,3 +240,50 @@ the endpoint stderr tail and exits nonzero — it never fakes a pass.
   child is exercised here only via the ctest batch test on the native
   Windows fake binary; the WSL-wrapped real endpoint path awaits lane 2
   + lane 3/4 integration and is covered by the mjs probe above.
+
+## Final integration matrix (lead, integration tip `f8b493e` + this section)
+
+All lane commits integrated onto `codex/native-wallet-ui-alpha`. Results:
+
+- Linux (Docker `bw-dev`, Ubuntu 24.04, GTK 4.14.5): `scripts/check.sh`
+  exit 0 — clang-format PASS (18 files), `git diff --check` PASS,
+  build+ctest PASS (4/4: smoke, test_client, test_history,
+  test_fake_wallet), clang-tidy PASS (14 files; two documented narrow
+  exclusions, see check.sh). ASan/UBSan/LSan build (`-DBW_SANITIZERS=ON`)
+  ctest 4/4 PASS.
+- Windows (MSYS2 UCRT64, GTK 4.24.2): `scripts/check.ps1` failures=0
+  (build+ctest 4/4, format PASS, tidy SKIP Linux-side).
+- WSL2 launch: Windows `test_client.exe` WSL scenario PASS against the
+  Linux fake in distro `Ubuntu-E` (`BW_FAKE_WALLET_LINUX` set; hello +
+  shutdown + exited(0) asserted). Real endpoint in Ubuntu-E driven from
+  WSL python: hello/snapshot/grant/history/send_draft(insufficient)/
+  shutdown all correct (`WSL_REAL_ENDPOINT_OK`). Windows GUI fixture mode
+  via WSL fake: stable ≥9s and screenshot mode exit 0 at 1280×800 and
+  720×540 (visually verified).
+- WalletClient companion (`test/test_operator_wallet_client.mjs`): PASS
+  in the Linux container (Chrome 159 + bun; Windows Chrome
+  `--remote-debugging-pipe` exits immediately in this environment, hence
+  the container run): `OPERATOR_WALLET_CLIENT_OK` — exact-origin grant,
+  similar-origin denial, import approval, draft reject, draft approve,
+  signing approve, outbox history, revoke. Lead fixes applied: exact
+  change/fee assertions in the draft-review check, `--disable-gpu`.
+- GUI screenshots at the tip: Linux fixture (xvfb) and Windows fixture
+  (direct + WSL) at 1280×800 and 720×540, visually verified (fixture
+  badge, connected status, pending banner, balances, all tabs reachable).
+- Standalone Windows launch: the 62-DLL UCRT64 closure copied beside
+  `bendbsv_wallet_ui.exe` launches and renders with UCRT64 removed from
+  PATH (one benign `win32 session dbus binary not found` GLib-GIO
+  warning). Wallet function on Windows still requires a provisioned
+  WSL2 distro (see README); a clean-machine test without any MSYS2
+  installation was not possible here.
+- Bugs found by the lead's cross-lane runs and fixed at integration:
+  payload double-ownership between client and views (heap-use-after-free
+  under split-chunk responses; ASan reproducer now clean), connections
+  array double-free with element destructors, shell/diagnostics payload
+  leaks, endpoint wire timestamps now epoch ms.
+- Remaining gaps (recorded on the beads): 150%-scaling screenshots not
+  captured; dApp publication-batch review not live-exercised (held
+  create and signing are); response-size hard cap in the endpoint is
+  by-construction bounded (page limit + script sizes), not a builder
+  cap; Windows installer/DLL bundling and WSL provisioning for normal
+  users are follow-up packaging work.
