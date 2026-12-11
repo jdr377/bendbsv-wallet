@@ -26,22 +26,19 @@ gchar *bw_sats_format(guint64 sats); /* decimal string, no separators */
 
 /* ---- launch configuration (pure validation lives in bw_operator.c) ---- */
 
-typedef enum {
-    BW_PLATFORM_LINUX = 0,
-    BW_PLATFORM_WINDOWS_WSL = 1
-} bw_platform;
+typedef enum { BW_PLATFORM_LINUX = 0, BW_PLATFORM_WINDOWS_WSL = 1 } bw_platform;
 
 typedef struct {
     bw_platform platform;
-    gchar *wallet_exe;    /* Linux: absolute host path. Windows: absolute Linux path in distro */
-    gchar *wsl_distro;    /* Windows only, required there */
-    gchar *profile_dir;   /* Linux: absolute host path. Windows: absolute Linux path */
+    gchar *wallet_exe;  /* Linux: absolute host path. Windows: absolute Linux path in distro */
+    gchar *wsl_distro;  /* Windows only, required there */
+    gchar *profile_dir; /* Linux: absolute host path. Windows: absolute Linux path */
     gchar *worker;
     gchar *archive_tool;
     gchar *archive_dir;
-    guint port;           /* 0 = endpoint default (3301) */
-    gchar *broadcaster;   /* nullable */
-    gchar *spend_source;  /* nullable */
+    guint port;          /* 0 = endpoint default (3301) */
+    gchar *broadcaster;  /* nullable */
+    gchar *spend_source; /* nullable */
 } bw_launch_config;
 
 void bw_launch_config_init(bw_launch_config *config);
@@ -72,20 +69,20 @@ void bw_pending_origin_free(bw_pending_origin *pending);
 typedef struct {
     gboolean satoshis_available;
     guint64 satoshis;
-    gchar *script_hex;  /* nullable when the wallet supplied none */
-    gint64 index;       /* vout or import output index; -1 unknown */
+    gchar *script_hex; /* nullable when the wallet supplied none */
+    gint64 index;      /* vout or import output index; -1 unknown */
 } bw_review_output;
 void bw_review_output_free(bw_review_output *output);
 
 typedef struct {
     gchar *ticket;
-    gchar *kind;    /* draft|signing|import|publication|send */
-    gchar *origin;  /* exact origin, or "operator:local" for local sends */
-    gchar *source;  /* "dapp"|"operator" */
+    gchar *kind;   /* draft|signing|import|publication|send */
+    gchar *origin; /* exact origin, or "operator:local" for local sends */
+    gchar *source; /* "dapp"|"operator" */
     gboolean fee_available;
     guint64 fee;
     gboolean no_send;
-    gint64 expires_at_ms; /* -1 unknown */
+    gint64 expires_at_ms;    /* -1 unknown */
     GPtrArray *outputs;      /* bw_review_output* */
     GPtrArray *publications; /* gchar* display txids */
     gchar *import_txid;      /* nullable */
@@ -109,8 +106,8 @@ typedef struct {
     guint output_count;
     gboolean tip_available;
     guint64 tip_height;
-    gchar *tip_id;      /* nullable */
-    gchar *sync_state;  /* synced|unknown|unavailable */
+    gchar *tip_id;          /* nullable */
+    gchar *sync_state;      /* synced|unknown|unavailable */
     gint64 last_refresh_ms; /* -1 none */
     gboolean discovery_configured;
     gboolean delivery_configured;
@@ -153,11 +150,11 @@ typedef struct {
 void bw_history_page_free(bw_history_page *page);
 
 typedef struct {
-    gchar *origin;  /* nullable */
-    gchar *ticket;  /* nullable */
-    gchar *target;  /* nullable: "dapp"|"operator" */
-    gchar *txid;    /* nullable */
-    gboolean flag;  /* granted/revoked/denied/decision_recorded/shutdown by op */
+    gchar *origin; /* nullable */
+    gchar *ticket; /* nullable */
+    gchar *target; /* nullable: "dapp"|"operator" */
+    gchar *txid;   /* nullable */
+    gboolean flag; /* granted/revoked/denied/decision_recorded/shutdown by op */
 } bw_op_result;
 void bw_op_result_free(bw_op_result *result);
 
@@ -173,8 +170,8 @@ typedef struct {
     gpointer user;
 } bw_client_events;
 
-typedef void (*bw_hello_cb)(bw_client *client, gboolean ok, const gchar *code,
-                            const gchar *message, const bw_hello *hello, gpointer user);
+typedef void (*bw_hello_cb)(bw_client *client, gboolean ok, const gchar *code, const gchar *message,
+                            const bw_hello *hello, gpointer user);
 typedef void (*bw_snapshot_cb)(bw_client *client, gboolean ok, const gchar *code,
                                const gchar *message, const bw_snapshot *snapshot, gpointer user);
 typedef void (*bw_history_cb)(bw_client *client, gboolean ok, const gchar *code,
@@ -183,8 +180,8 @@ typedef void (*bw_op_result_cb)(bw_client *client, gboolean ok, const gchar *cod
                                 const gchar *message, const bw_op_result *result, gpointer user);
 typedef void (*bw_review_cb)(bw_client *client, gboolean ok, const gchar *code,
                              const gchar *message, const bw_review *review, gpointer user);
-typedef void (*bw_init_cb)(gboolean ok, const gchar *code, const gchar *message,
-                           gint exit_code, const gchar *stderr_tail, gpointer user);
+typedef void (*bw_init_cb)(gboolean ok, const gchar *code, const gchar *message, gint exit_code,
+                           const gchar *stderr_tail, gpointer user);
 
 bw_client *bw_client_new(const bw_launch_config *config);
 void bw_client_free(bw_client *client);
@@ -198,12 +195,14 @@ gboolean bw_client_running(const bw_client *client);
 const bw_launch_config *bw_client_config(const bw_client *client);
 
 void bw_client_hello(bw_client *client, GCancellable *cancellable, bw_hello_cb cb, gpointer user);
-void bw_client_snapshot(bw_client *client, GCancellable *cancellable, bw_snapshot_cb cb, gpointer user);
+void bw_client_snapshot(bw_client *client, GCancellable *cancellable, bw_snapshot_cb cb,
+                        gpointer user);
 /* Coalesced by the client: concurrent refreshes attach to one request. */
-void bw_client_refresh(bw_client *client, GCancellable *cancellable, bw_snapshot_cb cb, gpointer user);
+void bw_client_refresh(bw_client *client, GCancellable *cancellable, bw_snapshot_cb cb,
+                       gpointer user);
 void bw_client_history(bw_client *client, GCancellable *cancellable, guint offset, guint limit,
-                       const gchar *status, const gchar *txid_substring,
-                       bw_history_cb cb, gpointer user);
+                       const gchar *status, const gchar *txid_substring, bw_history_cb cb,
+                       gpointer user);
 void bw_client_grant(bw_client *client, GCancellable *cancellable, const gchar *origin,
                      bw_op_result_cb cb, gpointer user);
 void bw_client_revoke(bw_client *client, GCancellable *cancellable, const gchar *origin,
@@ -217,7 +216,8 @@ void bw_client_reject_review(bw_client *client, GCancellable *cancellable, const
 /* amount_sats is a strict decimal string (see bw_sats_parse). */
 void bw_client_send_draft(bw_client *client, GCancellable *cancellable, const gchar *script_hex,
                           const gchar *amount_sats, bw_review_cb cb, gpointer user);
-void bw_client_shutdown(bw_client *client, GCancellable *cancellable, bw_op_result_cb cb, gpointer user);
+void bw_client_shutdown(bw_client *client, GCancellable *cancellable, bw_op_result_cb cb,
+                        gpointer user);
 /* One-shot structured `init` run (no persistent client). */
 void bw_client_init_profile(const bw_launch_config *config, GCancellable *cancellable,
                             bw_init_cb cb, gpointer user);

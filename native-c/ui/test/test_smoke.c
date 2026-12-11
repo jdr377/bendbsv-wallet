@@ -6,16 +6,15 @@
 
 static int failures = 0;
 
-#define CHECK(cond)                                                                 \
-    do {                                                                          \
-        if (!(cond)) {                                                            \
-            g_printerr("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);            \
-            failures++;                                                           \
-        }                                                                         \
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            g_printerr("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                             \
+            failures++;                                                                            \
+        }                                                                                          \
     } while (0)
 
-int main(void)
-{
+int main(void) {
     guint64 value = 0;
     CHECK(bw_sats_parse("0", &value) && value == 0);
     CHECK(bw_sats_parse("123456", &value) && value == 123456);

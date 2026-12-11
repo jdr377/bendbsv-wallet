@@ -39,6 +39,10 @@ remains the sole authority for keys, state, grants, reviews, and delivery.
 - Satoshi amounts are decimal strings on the wire. Receivers parse them
   strictly (digits only, no sign/spacing, <= 2100000000000000) into integers;
   floating point is never used for amounts.
+- All `*_at_ms` / `*_ms` timestamp fields are wall-clock epoch milliseconds.
+  The endpoint's internal monotonic deadlines never leave the process;
+  expiry fields are converted at emission. `retry_at_unix` is epoch seconds
+  from the outbox record.
 - Untrusted strings (origins, scripts as text, errors) are data, never markup:
   views use plain-text widgets and `json-glib` for parsing.
 
@@ -117,6 +121,12 @@ the wallet supplies them. `total` counts all entries before pagination;
 `truncated:true` when the endpoint's 2048-entry projection cap was hit.
 Deduplication across kinds is the GUI's display concern; the projection does
 not invent cross-kind identity beyond `id`.
+
+### grants
+Params: none. Result `{grants:[origin, ...]}` — the same sorted saved-grant
+list embedded in `snapshot`, for callers that need only the grants. (Frozen
+by the lead at integration: lane 2 shipped this op and the fake implements
+it; it is read-only and adds no authority.)
 
 ### grant / revoke / deny_origin
 - `grant {origin}`: validates the exact origin with the endpoint's existing

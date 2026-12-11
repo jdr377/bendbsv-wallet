@@ -4,8 +4,7 @@
 
 #include <string.h>
 
-gboolean bw_sats_parse(const gchar *text, guint64 *out_sats)
-{
+gboolean bw_sats_parse(const gchar *text, guint64 *out_sats) {
     if (text == NULL || out_sats == NULL || text[0] == '\0')
         return FALSE;
     guint64 value = 0;
@@ -21,25 +20,21 @@ gboolean bw_sats_parse(const gchar *text, guint64 *out_sats)
     return TRUE;
 }
 
-gchar *bw_sats_format(guint64 sats)
-{
+gchar *bw_sats_format(guint64 sats) {
     return g_strdup_printf("%" G_GUINT64_FORMAT, sats);
 }
 
-void bw_launch_config_init(bw_launch_config *config)
-{
+void bw_launch_config_init(bw_launch_config *config) {
     memset(config, 0, sizeof *config);
     config->platform = BW_PLATFORM_LINUX;
     config->port = 0;
 }
 
-static gchar *dup_or_null(const gchar *s)
-{
+static gchar *dup_or_null(const gchar *s) {
     return s != NULL ? g_strdup(s) : NULL;
 }
 
-void bw_launch_config_clear(bw_launch_config *config)
-{
+void bw_launch_config_clear(bw_launch_config *config) {
     if (config == NULL)
         return;
     g_free(config->wallet_exe);
@@ -53,8 +48,7 @@ void bw_launch_config_clear(bw_launch_config *config)
     bw_launch_config_init(config);
 }
 
-void bw_launch_config_copy(bw_launch_config *dst, const bw_launch_config *src)
-{
+void bw_launch_config_copy(bw_launch_config *dst, const bw_launch_config *src) {
     bw_launch_config_init(dst);
     if (src == NULL)
         return;
@@ -70,15 +64,13 @@ void bw_launch_config_copy(bw_launch_config *dst, const bw_launch_config *src)
     dst->spend_source = dup_or_null(src->spend_source);
 }
 
-static gboolean fail_with(gchar **error, const gchar *message)
-{
+static gboolean fail_with(gchar **error, const gchar *message) {
     if (error != NULL)
         *error = g_strdup(message);
     return FALSE;
 }
 
-static gboolean require_absolute(const gchar *path, const gchar *what, gchar **error)
-{
+static gboolean require_absolute(const gchar *path, const gchar *what, gchar **error) {
     if (path == NULL || path[0] == '\0')
         return fail_with(error, what);
     if (path[0] != '/')
@@ -86,14 +78,12 @@ static gboolean require_absolute(const gchar *path, const gchar *what, gchar **e
     return TRUE;
 }
 
-gboolean bw_launch_config_validate(const bw_launch_config *config, gchar **error)
-{
+gboolean bw_launch_config_validate(const bw_launch_config *config, gchar **error) {
     if (config == NULL)
         return fail_with(error, "Missing launch configuration.");
     if (config->platform == BW_PLATFORM_WINDOWS_WSL) {
         if (config->wsl_distro == NULL || config->wsl_distro[0] == '\0')
-            return fail_with(error,
-                             "Configure the WSL2 distribution name; it is never guessed.");
+            return fail_with(error, "Configure the WSL2 distribution name; it is never guessed.");
     } else if (config->platform != BW_PLATFORM_LINUX) {
         return fail_with(error, "Unknown launch platform.");
     }
@@ -101,17 +91,16 @@ gboolean bw_launch_config_validate(const bw_launch_config *config, gchar **error
                           "Configure the absolute wallet executable path; it is never guessed.",
                           error))
         return FALSE;
-    if (!require_absolute(config->profile_dir,
-                          "Configure the absolute wallet profile directory.", error))
+    if (!require_absolute(config->profile_dir, "Configure the absolute wallet profile directory.",
+                          error))
         return FALSE;
-    if (!require_absolute(config->worker,
-                          "Configure the absolute Bend worker path.", error))
+    if (!require_absolute(config->worker, "Configure the absolute Bend worker path.", error))
         return FALSE;
-    if (!require_absolute(config->archive_tool,
-                          "Configure the absolute header-archive tool path.", error))
+    if (!require_absolute(config->archive_tool, "Configure the absolute header-archive tool path.",
+                          error))
         return FALSE;
-    if (!require_absolute(config->archive_dir,
-                          "Configure the absolute header archive directory.", error))
+    if (!require_absolute(config->archive_dir, "Configure the absolute header archive directory.",
+                          error))
         return FALSE;
     if (config->port > 65535)
         return fail_with(error, "Port out of range.");
@@ -124,8 +113,7 @@ gboolean bw_launch_config_validate(const bw_launch_config *config, gchar **error
     return TRUE;
 }
 
-static void ptr_array_free_full(GPtrArray *array, GDestroyNotify free_fn)
-{
+static void ptr_array_free_full(GPtrArray *array, GDestroyNotify free_fn) {
     if (array == NULL)
         return;
     if (free_fn != NULL) {
@@ -135,8 +123,7 @@ static void ptr_array_free_full(GPtrArray *array, GDestroyNotify free_fn)
     g_ptr_array_free(array, TRUE);
 }
 
-void bw_hello_free(bw_hello *hello)
-{
+void bw_hello_free(bw_hello *hello) {
     if (hello == NULL)
         return;
     g_free(hello->instance_id);
@@ -148,24 +135,21 @@ void bw_hello_free(bw_hello *hello)
     g_free(hello);
 }
 
-void bw_pending_origin_free(bw_pending_origin *pending)
-{
+void bw_pending_origin_free(bw_pending_origin *pending) {
     if (pending == NULL)
         return;
     g_free(pending->origin);
     g_free(pending);
 }
 
-void bw_review_output_free(bw_review_output *output)
-{
+void bw_review_output_free(bw_review_output *output) {
     if (output == NULL)
         return;
     g_free(output->script_hex);
     g_free(output);
 }
 
-void bw_review_free(bw_review *review)
-{
+void bw_review_free(bw_review *review) {
     if (review == NULL)
         return;
     g_free(review->ticket);
@@ -180,8 +164,7 @@ void bw_review_free(bw_review *review)
     g_free(review);
 }
 
-void bw_snapshot_free(bw_snapshot *snapshot)
-{
+void bw_snapshot_free(bw_snapshot *snapshot) {
     if (snapshot == NULL)
         return;
     g_free(snapshot->instance_id);
@@ -200,8 +183,7 @@ void bw_snapshot_free(bw_snapshot *snapshot)
     g_free(snapshot);
 }
 
-void bw_history_entry_free(bw_history_entry *entry)
-{
+void bw_history_entry_free(bw_history_entry *entry) {
     if (entry == NULL)
         return;
     g_free(entry->id);
@@ -214,8 +196,7 @@ void bw_history_entry_free(bw_history_entry *entry)
     g_free(entry);
 }
 
-void bw_history_page_free(bw_history_page *page)
-{
+void bw_history_page_free(bw_history_page *page) {
     if (page == NULL)
         return;
     if (page->entries != NULL)
@@ -223,8 +204,7 @@ void bw_history_page_free(bw_history_page *page)
     g_free(page);
 }
 
-void bw_op_result_free(bw_op_result *result)
-{
+void bw_op_result_free(bw_op_result *result) {
     if (result == NULL)
         return;
     g_free(result->origin);
