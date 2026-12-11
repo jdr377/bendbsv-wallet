@@ -11,8 +11,10 @@ export function paymentFixture(publicKeyHex) {
   const callerScript = consumer.p2pkhLockScript(consumer.hash160(callerPublic).digest).script;
   const callerOutput = Buffer.concat([Buffer.from('640000000000000019', 'hex'), callerScript]);
   const funding = Buffer.concat([
-    Buffer.from('0200000001' + '00'.repeat(32) + 'ffffffff03025501ffffffff04', 'hex'),
-    output, output, callerOutput, output, Buffer.alloc(4),
+    Buffer.from('0200000001' + '00'.repeat(32) + 'ffffffff03025501ffffffff07', 'hex'),
+    output, output, callerOutput, output,
+    Buffer.concat([Buffer.from('c80000000000000019', 'hex'), callerScript]),
+    callerOutput, callerOutput, Buffer.alloc(4),
   ]);
   const txid = consumer.hash256(funding).digest;
   const sibling = Buffer.alloc(32, 0x99);

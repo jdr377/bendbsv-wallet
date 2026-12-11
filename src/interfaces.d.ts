@@ -847,6 +847,17 @@ export interface ProtectedGraphDelivery {
 
 export type ProtectedPaymentReport = ProtectedPaymentTransition | { reference: string; error: string };
 
+export interface CallerPaymentFunding {
+  inputs: Array<{ txid: Uint8Array; vout: number; unlockingSize: number; sequence: number; unlockingScript?: Uint8Array }>;
+  beef: Uint8Array;
+}
+
+export interface PaymentOutputPreview {
+  destination: string;
+  satoshis: string;
+  outputDescription: string;
+}
+
 export declare class WalletRuntime {
   constructor(options: {
     store: WalletStore;
@@ -928,18 +939,26 @@ export declare class WalletRuntime {
   prepareSendToAddress(options: {
     reference: string; address: string; amountSatoshis: bigint; origin: string;
     peer?: WalletNetworkPeer | null; version?: number; description: string; outputDescription: string;
-    callerFunding?: { inputs: Array<{ txid: Uint8Array; vout: number; unlockingSize: number; sequence: number }>; beef: Uint8Array };
+    callerFunding?: CallerPaymentFunding;
     reviewPayment: (draft: { fee: bigint; change: bigint; callerSatoshis?: bigint }) => boolean | Promise<boolean>;
   }): Promise<{ reference: string; atomicBeef: Uint8Array }>;
+  createPayment(options: {
+    reference: string; origin: string; description: string;
+    recipients: Array<{ lockingScript: Uint8Array; satoshis: bigint; outputDescription: string; address?: string | null }>;
+    callerFunding?: CallerPaymentFunding;
+    peer?: WalletNetworkPeer | null; version?: number; randomizeOutputs?: boolean; includeAtomicBeef?: boolean; defer?: boolean;
+    reviewPayment: (draft: { description: string; outputs: PaymentOutputPreview[]; satoshis: bigint;
+      fee: bigint; change: bigint; callerSatoshis?: bigint }) => boolean | Promise<boolean>;
+  }): Promise<{ reference: string; atomicBeef: Uint8Array } | { txidHex: string; signedTx: Uint8Array; atomicBeef?: Uint8Array }>;
   signPreparedSend(options: {
     reference: string; origin: string; includeAtomicBeef?: boolean;
     callerSpends?: Array<{ inputIndex: number; unlockingScript: Uint8Array; sequenceNumber?: number }>;
-    reviewPayment: (draft: { address: string; description: string; outputDescription: string; satoshis: bigint; fee: bigint; callerSatoshis?: string }) =>
+    reviewPayment: (draft: { address?: string; description: string; outputDescription?: string; outputs?: PaymentOutputPreview[]; satoshis: bigint; fee: bigint; callerSatoshis?: string }) =>
       boolean | Promise<boolean>;
   }): Promise<{ txidHex: string; signedTx: Uint8Array; atomicBeef?: Uint8Array }>;
   abortPreparedSend(options: { reference: string; origin: string }): Promise<void>;
   listPreparedSends(origin?: string): Promise<Array<{
-    reference: string; origin: string; address: string; description: string; outputDescription: string; fee: string; satoshis: string; callerSatoshis?: string;
+    reference: string; origin: string; address?: string; description: string; outputDescription?: string; outputs?: PaymentOutputPreview[]; fee: string; satoshis: string; callerSatoshis?: string;
   }>>;
   startProtectedPaymentMonitor(options?: { intervalMs?: number; onError?: (error: unknown) => void }): () => void;
   createProtectedPayment(options: { address: string; amountSatoshis: bigint; label: string; reference: string; batch?: boolean; peer?: WalletNetworkPeer | null; origin?: string }):

@@ -81,7 +81,7 @@ async function listOutputs(runtime, args, origin) {
 
 function paymentDescription(value) {
   const length = typeof value === 'string' ? encoder.encode(value).length : 0;
-  return length >= 5 && length <= 50;
+  return length >= 5 && length <= 2000;
 }
 
 function callerFunding(inputs, inputBEEF) {
@@ -95,14 +95,21 @@ function callerFunding(inputs, inputBEEF) {
   }
   const points = new Set();
   const rows = inputs.map((input) => {
-    if (!input || Object.keys(input).some((key) => !['outpoint', 'inputDescription', 'unlockingScriptLength', 'sequenceNumber'].includes(key))) {
-      throw unsupported('Caller inputs must declare their unsigned script size.');
+    if (!input || Object.keys(input).some((key) => !['outpoint', 'inputDescription', 'unlockingScriptLength', 'unlockingScript', 'sequenceNumber'].includes(key))) {
+      throw invalid('Invalid caller input fields.');
     }
-    const { outpoint, inputDescription, unlockingScriptLength, sequenceNumber = 0xffffffff } = input;
+    const { outpoint, inputDescription, unlockingScriptLength, unlockingScript, sequenceNumber = 0xffffffff } = input;
     const match = typeof outpoint === 'string' && /^([a-f0-9]{64})\.([0-9]{1,10})$/i.exec(outpoint);
     const vout = match ? Number(match[2]) : -1;
-    if (!match || vout > 0xffffffff || !paymentDescription(inputDescription) ||
-        !Number.isInteger(unlockingScriptLength) || unlockingScriptLength < 0 || unlockingScriptLength > limits.dataBytes ||
+    const supplied = unlockingScript !== undefined;
+    const validScript = typeof unlockingScript === 'string' && unlockingScript.length <= limits.dataBytes * 2 &&
+      /^(?:[a-f0-9]{2})*$/i.test(unlockingScript);
+    const validLength = Number.isInteger(unlockingScriptLength) && unlockingScriptLength >= 0 &&
+      unlockingScriptLength <= limits.dataBytes;
+    const validUnlocking = supplied
+      ? validScript && (unlockingScriptLength === undefined || unlockingScriptLength === unlockingScript.length / 2)
+      : validLength;
+    if (!match || vout > 0xffffffff || !paymentDescription(inputDescription) || !validUnlocking ||
         !Number.isInteger(sequenceNumber) || sequenceNumber < 0 || sequenceNumber > 0xffffffff) {
       throw invalid('Invalid caller input.');
     }
@@ -112,7 +119,9 @@ function callerFunding(inputs, inputBEEF) {
     points.add(point);
     return {
       txid: Uint8Array.from(reverseHex(txid).match(/../g), (byte) => parseInt(byte, 16)),
-      vout, unlockingSize: unlockingScriptLength, sequence: sequenceNumber,
+      vout, sequence: sequenceNumber,
+      unlockingSize: supplied ? unlockingScript.length / 2 : unlockingScriptLength,
+      ...(supplied ? { unlockingScript: Uint8Array.from(unlockingScript.match(/../g) ?? [], (byte) => parseInt(byte, 16)) } : {}),
     };
   });
   return { inputs: rows, beef: Uint8Array.from(inputBEEF) };
@@ -126,12 +135,15 @@ function paymentRequest(args, network) {
     throw invalid('Invalid BRC-100 createAction arguments.');
   }
   if (Object.keys(args).some((key) => !fields.includes(key)) ||
-      outputs.length !== 1 || labels.length || lockTime !== 0) {
-    throw unsupported('This extension supports a single P2PKH payment.');
+      labels.length || lockTime !== 0) {
+    throw unsupported('Labels, nonzero lock time and additional createAction fields are unavailable.');
+  }
+  if (outputs.length < 1 || outputs.length > limits.buildRecipients) {
+    throw invalid('Provide a supported number of payment outputs.');
   }
   if (!Number.isSafeInteger(version) || version < 0 || version > 0xffffffff) throw invalid('Invalid transaction version.');
   const flags = new Map([
-    ['signAndProcess', undefined], ['acceptDelayedBroadcast', true], ['noSend', false], ['randomizeOutputs', true],
+    ['signAndProcess', undefined], ['acceptDelayedBroadcast', true], ['noSend', false], ['randomizeOutputs', undefined],
     ['returnTXIDOnly', undefined],
   ]);
   for (const [key, value] of Object.entries(options)) {
@@ -140,24 +152,29 @@ function paymentRequest(args, network) {
     const required = flags.get(key);
     if (required !== undefined && value !== required) throw unsupported('This createAction option is not implemented.');
   }
-  const output = outputs[0];
-  if (!output || typeof output !== 'object' || Array.isArray(output)) throw invalid('A payment output is required.');
-  const { lockingScript, satoshis, outputDescription } = output;
-  if (Object.keys(output).some((key) => !['lockingScript', 'satoshis', 'outputDescription'].includes(key))) {
-    throw unsupported('Tracked recipient baskets, instructions and tags are not implemented for this payment.');
-  }
-  if (!Number.isSafeInteger(satoshis) || satoshis < 1 || satoshis > 2100000000000000 ||
-      !paymentDescription(outputDescription) || typeof lockingScript !== 'string' || !/^(?:[a-f0-9]{2})+$/i.test(lockingScript)) {
-    throw invalid('Invalid payment output.');
-  }
-  if (lockingScript.length !== 50) throw unsupported('The payment output must be a standard P2PKH script.');
-  const script = Uint8Array.from(lockingScript.match(/../g), (byte) => parseInt(byte, 16));
-  const address = lockingScriptToP2pkhAddress(script, network);
-  if (!address) throw unsupported('The payment output must be a standard P2PKH script.');
+  const recipients = outputs.map((output) => {
+    if (!output || typeof output !== 'object' || Array.isArray(output)) throw invalid('Invalid payment output.');
+    const { lockingScript, satoshis, outputDescription } = output;
+    if (Object.keys(output).some((key) => !['lockingScript', 'satoshis', 'outputDescription'].includes(key))) {
+      throw unsupported('Tracked recipient baskets, instructions and tags are unavailable.');
+    }
+    if (!Number.isSafeInteger(satoshis) || satoshis < 0 || satoshis > 2100000000000000 ||
+        !paymentDescription(outputDescription) || typeof lockingScript !== 'string' ||
+        lockingScript.length > limits.dataBytes * 2 || !/^(?:[a-f0-9]{2})*$/i.test(lockingScript)) {
+      throw invalid('Invalid payment output.');
+    }
+    const script = Uint8Array.from(lockingScript.match(/../g) ?? [], (byte) => parseInt(byte, 16));
+    return {
+      lockingScript: script, satoshis: BigInt(satoshis), outputDescription,
+      address: lockingScriptToP2pkhAddress(script, network),
+    };
+  });
   const funding = callerFunding(inputs, inputBEEF);
   return {
-    description, outputDescription, satoshis, address, version, callerFunding: funding,
-    defer: Boolean(funding) || options.signAndProcess === false, returnTXIDOnly: options.returnTXIDOnly === true,
+    description, recipients, version, callerFunding: funding,
+    randomizeOutputs: options.randomizeOutputs ?? true,
+    defer: options.signAndProcess === false || Boolean(funding?.inputs.some((input) => input.unlockingScript === undefined)),
+    returnTXIDOnly: options.returnTXIDOnly === true,
   };
 }
 

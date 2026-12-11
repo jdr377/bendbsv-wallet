@@ -23,25 +23,27 @@ The popup shows a recovery phrase when creating a wallet. The encrypted backup l
 | `getNetwork`, `getHeight`, `getHeaderForHeight` | Mainnet and locally Bend-verified headers. Sync from the popup to make heights available. |
 | `getPublicKey` | Identity-key requests |
 | `listOutputs` | Spendable basket outputs, tag filters, optional tags and pagination |
-| `createAction` | One wallet-funded P2PKH output. Sign after approval or reserve an unsigned draft with `signAndProcess: false`. |
-| `signAction` | Review and sign a previously prepared wallet-funded draft. Supply `spends: {}` for this profile. |
+| `createAction` | One or more script outputs, funded by the wallet, caller inputs or both. Sign after approval or reserve a draft with `signAndProcess: false`. |
+| `signAction` | Review and sign a prepared draft. Supply scripts for any deferred caller inputs. |
 | `abortAction` | Release a prepared draft owned by the requesting site. |
 
 ## Make a payment
 
 Use **Show receive address** and **Sync wallet** in the popup to fund the extension's wallet. Sync the verified header store through the required funding proof heights. With the wallet unlocked, polling continues about once per minute and resumes after unlocking following a browser restart.
 
-A connected dApp can call `createAction` with a description and one P2PKH output with its locking script, satoshi amount, and output description. Open the popup to approve the exact payment. The dApp receives the display-order TXID and Atomic BEEF after the wallet signs and durably queues it. The result represents a queued transaction. The wallet submits the signed bytes through the hosted peer and retries transient failures. Closing or navigating the dApp before approval cancels the request.
+A connected dApp can call `createAction` with a description and outputs with their locking scripts, amounts and descriptions. The review shows each recipient address or script, including zero-satoshi data outputs. Open the popup to approve the exact payment. The dApp receives the display-order TXID and Atomic BEEF after the wallet signs and durably queues it. The result represents a queued transaction. The wallet submits the signed bytes through the hosted peer and retries transient failures. Closing or navigating the dApp before approval cancels the request.
 
-For deferred signing, pass `options: { signAndProcess: false }`. The popup shows **Reserve draft inputs**. Approval stores the exact unsigned transaction and its reservations in IndexedDB, and the dApp receives a base64 reference and unsigned Atomic BEEF. The site can later call `signAction({ reference, spends: {} })` for a separate payment approval. It can also call `abortAction({ reference })` to release the inputs. The wallet owner can discard a draft from the popup. A prepared draft belongs to its original site and survives locking and reopening the wallet.
+For deferred signing, pass `options: { signAndProcess: false }`. The popup shows **Reserve draft inputs**. Approval stores the exact draft and its reservations in IndexedDB, and the dApp receives a base64 reference and draft Atomic BEEF. The site can later call `signAction({ reference, spends: {} })` for a separate payment approval. It can also call `abortAction({ reference })` to release the inputs. The wallet owner can discard a draft from the popup. A prepared draft belongs to its original site and survives locking and reopening the wallet.
 
-Wallet-owned inputs and caller inputs with verified BEEF can fund the same P2PKH payment. Supply each caller outpoint, input description, and unlocking-script length in `createAction`. The draft preserves caller input order and sequence. In `signAction`, supply the unlocking script at each caller input index. The extension signs its own inputs after approval. Any excess funding becomes wallet change.
+Wallet-owned inputs and caller inputs with verified BEEF can fund the same transaction. Supply each caller outpoint and input description with either the unlocking script or the length of the script you will provide in `signAction`. The draft preserves caller input order and sequence. In `signAction`, supply unlocking scripts only for the caller inputs whose scripts were deferred. The extension signs its own inputs after approval. Excess funding becomes wallet change when it meets the fee policy.
 
-This profile supports delayed broadcast and the `returnTXIDOnly` option on the signing call. Already-signed inputs in createAction, immediate broadcast status, `noSend`/`sendWith`, tracked recipient metadata, and remaining BRC-100 calls are tracked in beads `bsv-c8yt.2` and `bsv-c8yt.3`.
+Caller signatures must verify against the transaction the wallet builds. Set `randomizeOutputs: false` to preserve the requested output order. By default, the wallet shuffles requested outputs before adding any wallet change. A signature that commits to all inputs and outputs needs the exact final transaction shape, including any wallet funding or change.
+
+This profile supports delayed broadcast and the `returnTXIDOnly` option on the signing call. Immediate broadcast status, `noSend`/`sendWith`, tracked recipient metadata, and remaining BRC-100 calls are tracked in beads `bsv-c8yt.2` and `bsv-c8yt.3`.
 
 ## Browser interoperability test
 
     npm run build:extension
     node test/test_extension_browser.mjs
 
-The test loads the unpacked extension in a temporary Chrome profile and bundles the pinned `WalletClient.ts` under the sibling Bend checkout's `ReferenceRepos/ts-stack`. Set `BRC100_SDK_SOURCE` or `CHROME_BIN` to override those paths. It uses fixture headers, funding, and a simulated broadcaster to verify payment approval, denial, cancellation, retry, deferred signing, abort, reopen, site isolation, and mixed caller/wallet funding.
+The test loads the unpacked extension in a temporary Chrome profile and bundles the pinned `WalletClient.ts` under the sibling Bend checkout's `ReferenceRepos/ts-stack`. Set `BRC100_SDK_SOURCE` or `CHROME_BIN` to override those paths. It uses fixture headers, funding, and a simulated broadcaster to verify payment approval, denial, cancellation, retry, deferred signing, abort, reopen, site isolation, mixed caller/wallet funding, multiple script outputs, and supplied unlocking scripts.

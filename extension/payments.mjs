@@ -37,14 +37,14 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
     active.set(reference, entry);
     const cancel = () => cancelEntry(entry);
     signal.addEventListener('abort', cancel, { once: true });
-    async function review({ address, description, outputDescription, satoshis, fee, callerSatoshis }) {
+    async function review({ address, description, outputDescription, outputs, satoshis, fee, callerSatoshis }) {
       const currentWallet = await getAuthorizedWallet(origin);
       if (entry.cancelled || currentWallet !== runtime) return false;
       return new Promise((resolve) => {
         entry.complete = resolve;
         entry.preview = {
           reference, origin, address, satoshis: satoshis.toString(), fee: fee.toString(),
-          description, outputDescription, phase,
+          description, outputDescription, outputs, phase,
           ...(callerSatoshis === undefined ? {} : { callerSatoshis: callerSatoshis.toString() }),
         };
       });
@@ -94,20 +94,12 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
     create(runtime, origin, action, signal) {
       const reference = action.defer ? newDraftReference() : paymentReferencePrefix + crypto.randomUUID();
       return run(runtime, origin, reference, action.defer ? 'prepare' : 'sign', signal, async (review) => {
-        const options = {
-          address: action.address, amountSatoshis: BigInt(action.satoshis), origin, reference,
-          peer, version: action.version,
-          reviewPayment: ({ fee, callerSatoshis }) => review({ ...action, fee, callerSatoshis }),
-        };
-        if (action.defer) {
-          const draft = await runtime.prepareSendToAddress({
-            ...options, description: action.description, outputDescription: action.outputDescription, callerFunding: action.callerFunding,
-          });
-          return { signableTransaction: { reference: draft.reference, tx: Array.from(draft.atomicBeef) } };
-        }
-        const result = await runtime.sendToAddress({
-          ...options, autoBroadcast: false, includeAtomicBeef: !action.returnTXIDOnly,
+        const result = await runtime.createPayment({
+          ...action, origin, reference, peer, reviewPayment: review, includeAtomicBeef: !action.returnTXIDOnly,
         });
+        if (action.defer) {
+          return { signableTransaction: { reference: result.reference, tx: Array.from(result.atomicBeef) } };
+        }
         onQueued(runtime);
         return signedResult(result);
       });

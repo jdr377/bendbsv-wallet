@@ -440,6 +440,96 @@ try {
     for (let i = 0; i < 50 && broadcasts.length === 3; i++) await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(broadcasts.length, 4);
 
+    const generalizedOutputs = [
+      { ...args.outputs[0], satoshis: 115, outputDescription: 'Receiver payment' },
+      { lockingScript: '51', satoshis: 10, outputDescription: 'Custom script for the offline WalletClient transaction fixture' },
+      { lockingScript: '006a0142', satoshis: 0, outputDescription: 'Data attachment' },
+    ];
+    const generalized = { ...args, outputs: generalizedOutputs, inputBEEF: caller.inputBEEF,
+      options: { randomizeOutputs: false } };
+    const makeCallerUnlock = (raw, inputIndex, sourceSatoshis, sighashScope) => {
+      const digest = consumer.sighashDigest(raw, { inputIndex, sourceSatoshis, subscript: funding.callerScript, sighashScope });
+      assert.equal(digest.status, 'ok');
+      const signature = consumer.ecdsaSign(digest.digest, funding.callerPrivate, { lowS: true });
+      assert.equal(signature.status, 'ok');
+      const unlocking = consumer.p2pkhUnlockScript(signature.signature, sighashScope, funding.callerPublic);
+      assert.equal(unlocking.status, 'ok');
+      return Buffer.from(unlocking.script).toString('hex');
+    };
+    const preSign = (vout, satoshis) => {
+      const quote = consumer.buildTxWithRequired({
+        version: 1, satPerKb: 100, dustFloor: 1n, secret: new Uint8Array(32), requiredInputCount: 1,
+        sources: [{ txid: funding.txid, vout, satoshis, lockingScript: funding.callerScript, unlockingSize: 107 }],
+        recipients: [{ satoshis: 115n, lockingScript: funding.outputScript }],
+      });
+      // SIGHASH_SINGLE | ANYONECANPAY | FORKID commits to the caller input and its first output.
+      assert.equal(quote.status, 'ok');
+      return makeCallerUnlock(quote.rawTx, 0, satoshis, 0xc3);
+    };
+    const explicit = (vout) => ({ outpoint: funding.displayTxid + '.' + vout, inputDescription: 'Caller coin' });
+    const expectedGeneralized = generalizedOutputs.map(({ satoshis, lockingScript }) => ({ satoshis, script: lockingScript }));
+    const suppliedScript = preSign(4, 200n);
+    const supplied = { ...generalized, inputs: [
+      { ...explicit(4), unlockingScript: suppliedScript, unlockingScriptLength: suppliedScript.length / 2 },
+    ] };
+    assert.ok((await evaluate(dapp, call('createAction', { ...supplied, inputs: [
+      { ...supplied.inputs[0], unlockingScriptLength: 1 },
+    ] }))).error);
+    const mismatched = { ...supplied, outputs: [
+      { ...generalizedOutputs[0], satoshis: 114 }, { ...generalizedOutputs[1], satoshis: 11 }, generalizedOutputs[2],
+    ] };
+    await startPayment('createAction', mismatched);
+    await evaluate(popup, 'document.querySelector("[data-approval=true]").click(); true');
+    assert.match((await evaluate(dapp, 'window.payment')).error.message, /failed verification/);
+    assert.equal(broadcasts.length, 4);
+    await waitPage(popup, 'document.querySelector("[data-approval]") === null');
+
+    await startPayment('createAction', supplied);
+    const generalizedPreview = await evaluate(popup, 'document.querySelector("#payment-list").textContent');
+    assert.match(generalizedPreview, /Receiver payment.*Custom script.*Data attachment.*006a0142.*0 sats/);
+    await evaluate(popup, 'document.querySelector("[data-approval=true]").click(); true');
+    const alreadySigned = await evaluate(dapp, 'window.payment');
+    assert.ok(alreadySigned.value?.tx, JSON.stringify(alreadySigned));
+    assert.equal(verify(alreadySigned.value.tx).status, 'ok');
+    const alreadySignedShape = await evaluate(dapp, '(' + readTransactionShape + ')(' + JSON.stringify(alreadySigned.value.tx) + ')');
+    assert.deepEqual(alreadySignedShape.outputs.slice(0, 3), expectedGeneralized);
+    assert.deepEqual(alreadySignedShape.unlocks, [suppliedScript]);
+    for (let i = 0; i < 50 && broadcasts.length === 4; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(broadcasts.length, 5);
+
+    // Supply the first script up front and preserve it in the draft while the second is deferred.
+    const partialScript = makeCallerUnlock(consumer.buildTxWithRequired({
+      version: 1, satPerKb: 100, dustFloor: 1n, secret: new Uint8Array(32), requiredInputCount: 2,
+      sources: [5, 6].map((vout) => ({ txid: funding.txid, vout, satoshis: 100n,
+        lockingScript: funding.callerScript, unlockingSize: 107 })),
+      recipients: [{ satoshis: 115n, lockingScript: funding.outputScript }],
+    }).rawTx, 0, 100n, 0xc3);
+    await startPayment('createAction', { ...generalized, inputs: [
+      { ...explicit(5), unlockingScript: partialScript }, { ...explicit(6), unlockingScriptLength: 107 },
+    ] });
+    await evaluate(popup, 'document.querySelector("[data-approval=true]").click(); true');
+    const partial = await evaluate(dapp, 'window.payment');
+    assert.ok(partial.value?.signableTransaction, JSON.stringify(partial));
+    const { reference: partialRef, tx: partialBeef } = partial.value.signableTransaction;
+    const partialShape = await evaluate(dapp, '(' + readTransactionShape + ')(' + JSON.stringify(partialBeef) + ')');
+    assert.deepEqual(partialShape.outputs.slice(0, 3), expectedGeneralized);
+    assert.deepEqual(partialShape.unlocks, [partialScript, '']);
+    const rawPartial = Uint8Array.from(await evaluate(dapp, '(' + unpack + ')(' + JSON.stringify(partialBeef) + ')'));
+    const deferredScript = makeCallerUnlock(rawPartial, 1, 100n, 0x41);
+    assert.ok((await evaluate(dapp, call('signAction', { reference: partialRef,
+      spends: { 0: { unlockingScript: partialScript }, 1: { unlockingScript: deferredScript } },
+    }))).error);
+    await startPayment('signAction', { reference: partialRef, spends: { 1: { unlockingScript: deferredScript } } });
+    await evaluate(popup, 'document.querySelector("[data-approval=true]").click(); true');
+    const finalized = await evaluate(dapp, 'window.payment');
+    assert.ok(finalized.value?.tx, JSON.stringify(finalized));
+    assert.equal(verify(finalized.value.tx).status, 'ok');
+    const finalizedShape = await evaluate(dapp, '(' + readTransactionShape + ')(' + JSON.stringify(finalized.value.tx) + ')');
+    assert.deepEqual(finalizedShape.outputs, partialShape.outputs);
+    assert.deepEqual(finalizedShape.unlocks, [partialScript, deferredScript]);
+    for (let i = 0; i < 50 && broadcasts.length === 5; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(broadcasts.length, 6);
+
     const records = await evaluate(popup, 'chrome.storage.local.get(null).then(data => ({keys:Object.keys(data).sort(), encrypted:Boolean(data["vault-v1"]?.sealed?.length)}))');
     assert.equal(records.encrypted, true);
     assert.deepEqual(records.keys, ['read-origins-v1', 'vault-v1']);
@@ -450,7 +540,7 @@ try {
     assert.equal((await evaluate(dapp, call('getPublicKey', { identityKey: true }))).value.publicKey, key);
     assert.equal((await evaluate(popup, management('revoke', { origin }))).ok, true);
     assert.match((await evaluate(dapp, call('getPublicKey', { identityKey: true }))).error.message, /connect/i);
-    console.log('BRC100_CHROME_OK discovery=auto identity=ok header=ok outputs=ok origin_grants=ok custody=ok payment=ok decline=ok navigation_cancel=ok outbox_retry=ok deferred_sign=ok deferred_abort=ok durable_reference=ok foreign_reference_denied=ok mixed_funding=ok caller_script_gates=ok caller_spend_race=ok');
+    console.log('BRC100_CHROME_OK discovery=auto identity=ok header=ok outputs=ok origin_grants=ok custody=ok payment=ok decline=ok navigation_cancel=ok outbox_retry=ok deferred_sign=ok deferred_abort=ok durable_reference=ok foreign_reference_denied=ok mixed_funding=ok caller_script_gates=ok caller_spend_race=ok generalized_outputs=ok presigned=ok mixed_scripts=ok');
   } finally {
     await cdp('Browser.close').catch(() => {});
     await exited;
