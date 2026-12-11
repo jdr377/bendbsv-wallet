@@ -14,6 +14,6 @@ add_executable(header_archive header_archive.c)
 target_link_libraries(header_archive PRIVATE BendBSV::bendbsv)
 target_compile_options(header_archive PRIVATE -Wall -Wextra -Werror)
 
-add_executable(wallet_endpoint wallet_endpoint.c wallet_http.c wallet_actions.c wallet_spend.c wallet_state.c)
+add_executable(wallet_endpoint wallet_endpoint.c wallet_http.c wallet_actions.c wallet_spend.c wallet_state.c wallet_outbox.c)
 target_link_libraries(wallet_endpoint PRIVATE BendBSV::bendbsv)
 target_compile_options(wallet_endpoint PRIVATE -Wall -Wextra -Werror)

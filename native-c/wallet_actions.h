@@ -37,7 +37,6 @@ typedef struct {
 bool native_wallet_method(const char *method);
 int native_wallet_call(wallet_actions *wallet, const wallet_request *request, bool approved,
                        writer *reply, wallet_review *review, const char **error);
-int native_wallet_queue(int directory);
 bool wallet_random(uint8_t *bytes, size_t n);
 void wallet_wipe(uint8_t *bytes, size_t n);
 

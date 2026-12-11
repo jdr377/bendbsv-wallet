@@ -174,6 +174,7 @@ try {
   // Feed the same synthetic canonical header used by both installed consumer fixtures.
   const fixtureArchive = directory + '/fixture-header-archive';
   const importHeader = fixture.mixedImport.header;
+  const detachedHeader = directory + '/detached-header';
   native('python3', ['-c', [
     'import os, sys, pathlib',
     'p = pathlib.Path(sys.argv[1])',
@@ -181,9 +182,11 @@ try {
     'p.chmod(0o700)',
   ].join('\n'), fixtureArchive], [
     '#!/usr/bin/env python3',
-    'import os, sys',
+    'import os, pathlib, sys',
     'if sys.argv[3:] == ["read", ' + JSON.stringify(String(importHeader.height)) + ']:',
-    '  sys.stdout.buffer.write(bytes.fromhex(' + JSON.stringify(importHeader.header) + '))',
+    '  replacement = pathlib.Path(' + JSON.stringify(detachedHeader) + ')',
+    '  current = replacement.read_text() if replacement.exists() else ' + JSON.stringify(importHeader.header),
+    '  sys.stdout.buffer.write(bytes.fromhex(current))',
     'else:',
     '  os.execv(' + JSON.stringify(archive) + ', [' + JSON.stringify(archive) + ', *sys.argv[1:]])',
   ].join('\n'));
@@ -191,8 +194,8 @@ try {
   native('python3', ['-c', 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes(31) + bytes([1]))',
     walletDir + '/identity.key']);
   let stderr = '';
-  async function startNativeService() {
-    const [program, args] = nativeArgs(endpoint, ['serve', walletDir, worker, fixtureArchive, archiveDir, '0']);
+  async function startNativeService(broadcaster) {
+    const [program, args] = nativeArgs(endpoint, ['serve', walletDir, worker, fixtureArchive, archiveDir, '0', ...(broadcaster ? [broadcaster] : [])]);
     service = spawn(program, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let stdout = '', serviceError;
     service.on('error', (error) => { serviceError = error; });
@@ -350,10 +353,55 @@ try {
   assert.equal(queued.length, 2);
   assert.ok(queued[1].startsWith(immediate.value.txid + ' '));
 
+  const broadcaster = directory + '/broadcast-fixture';
+  const attempts = directory + '/attempts';
+  native('python3', ['-c', [
+    'import sys, pathlib',
+    'p = pathlib.Path(sys.argv[1])',
+    'p.write_text(sys.stdin.read())',
+    'p.chmod(0o700)',
+  ].join('\n'), broadcaster], [
+    '#!/usr/bin/env python3',
+    'import sys, pathlib',
+    'p = pathlib.Path(' + JSON.stringify(attempts) + ')',
+    'first = not p.exists()',
+    'with p.open("a") as f:',
+    '  print(sys.argv[1], sys.stdin.buffer.read().hex(), file=f)',
+    'sys.exit(75 if first else 0)',
+  ].join('\n'));
+  const deliveries = () => native(endpoint, ['delivery', walletDir]).split(/\r?\n/);
+  assert.match(deliveries()[0], new RegExp('^' + signedId + ' queued 0 0$'));
+  await stopNativeService(service, walletDir);
+  ({ base: baseUrl } = await startNativeService(broadcaster));
+  await waitUntil(() => {
+    try { return native('cat', [attempts]) === queued[0]; } catch { return false; }
+  }, 'first failed broadcast');
+  const retrying = deliveries();
+  assert.match(retrying[0], new RegExp('^' + signedId + ' retrying 1 [1-9][0-9]*$'));
+  assert.match(retrying[1], new RegExp('^' + immediate.value.txid + ' queued 0 0$'));
+  await stopNativeService(service, walletDir);
+  native('python3', ['-c', 'import sys, pathlib; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])',
+    detachedHeader, fixture.replacement.header]);
+  ({ base: baseUrl } = await startNativeService(broadcaster));
+  await waitUntil(() => deliveries()[0]?.includes(' retrying 2 '), 'detached proof to defer submission');
+  assert.equal(native('cat', [attempts]), queued[0]);
+  native('rm', ['--', detachedHeader]);
+  await waitUntil(() => deliveries().every((row) => row.includes(' delivered ')), 'both outbox acknowledgements');
+  assert.deepEqual(native('cat', [attempts]).split(/\r?\n/), [queued[0], queued[0], queued[1]]);
+  assert.equal(native(endpoint, ['queued', walletDir]), '');
+  const delivered = deliveries();
+  assert.match(delivered[0], new RegExp('^' + signedId + ' delivered 3 0$'));
+  assert.match(delivered[1], new RegExp('^' + immediate.value.txid + ' delivered 1 0$'));
+  await stopNativeService(service, walletDir);
+  ({ base: baseUrl } = await startNativeService(broadcaster));
+  assert.deepEqual(deliveries(), delivered);
+  assert.deepEqual(native('cat', [attempts]).split(/\r?\n/), [queued[0], queued[0], queued[1]]);
+  await firstPage(connect());
+
   native(endpoint, ['revoke', walletDir, first]);
   assert.deepEqual([...(await rawRequest(baseUrl, 'isAuthenticated', first)).body], [0, 0]);
   assert.equal((await firstPage('call("getHeight")')).error.code, 1);
-  console.log('NATIVE_WALLET_CLIENT_OK transport=brc5 origin_approval=ok exact_origin=ok host_guard=ok revoke=ok bend_identity=ok native_headers=ok shared_import=ok output_query=ok abort=ok desktop_review=ok shared_wallet_spend=ok durable_queue=ok restart=ok immediate_signing=ok');
+  console.log('NATIVE_WALLET_CLIENT_OK transport=brc5 origin_approval=ok exact_origin=ok host_guard=ok revoke=ok bend_identity=ok native_headers=ok shared_import=ok output_query=ok abort=ok desktop_review=ok shared_wallet_spend=ok durable_queue=ok restart=ok immediate_signing=ok broadcast_retry=ok detached_proof=ok ordered_ancestors=ok delivered_restart=ok');
 } finally {
   if (browser) {
     const exited = once(browser.chrome, 'exit');

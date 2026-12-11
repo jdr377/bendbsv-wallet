@@ -1,0 +1,18 @@
+#ifndef NATIVE_WALLET_OUTBOX_H
+#define NATIVE_WALLET_OUTBOX_H
+
+#include "wallet_actions.h"
+#include <sys/types.h>
+
+typedef struct {
+    const char *program;
+    uint64_t poll_after;
+    uint64_t deadline;
+    pid_t child;
+    uint8_t txid[32];
+} wallet_delivery;
+
+void wallet_deliver(wallet_actions *wallet, wallet_delivery *delivery);
+int native_wallet_queue(int directory, bool status);
+
+#endif

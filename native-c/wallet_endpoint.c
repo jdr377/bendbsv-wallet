@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "wallet_actions.h"
+#include "wallet_outbox.h"
 #include <sys/file.h>
 
 #include <bendbsv.h>
@@ -44,6 +45,7 @@ typedef struct {
     pending_approval pending[MAX_PENDING];
     pending_action action;
     wallet_actions commands;
+    wallet_delivery delivery;
 } desktop_wallet;
 
 static bool read_exact(int fd, uint8_t *bytes, size_t len) {
@@ -550,7 +552,8 @@ static int run_listener(desktop_wallet *wallet, uint16_t port) {
     for (;;) {
         bool pending = check_approvals(wallet);
         pending = check_action(wallet) || pending;
-        int ready = poll(fds, 2, pending ? 100 : -1);
+        wallet_deliver(&wallet->commands, &wallet->delivery);
+        int ready = poll(fds, 2, pending ? 100 : wallet->delivery.program ? 1000 : -1);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) break;
         for (size_t i = 0; i < 2; ++i) {
@@ -581,7 +584,7 @@ static int run_listener(desktop_wallet *wallet, uint16_t port) {
 
 static int serve(int argc, char **argv) {
     uint16_t port = DEFAULT_PORT;
-    if (argc == 7) {
+    if (argc >= 7) {
         char *end;
         errno = 0;
         unsigned long n = strtoul(argv[6], &end, 10);
@@ -591,6 +594,14 @@ static int serve(int argc, char **argv) {
     desktop_wallet wallet = {
         .directory = open_directory(argv[2]), .worker = argv[3], .archive_tool = argv[4], .archive_dir = argv[5],
     };
+    if (argc == 8) {
+        if (argv[7][0] != '/' || access(argv[7], X_OK)) {
+            if (wallet.directory >= 0) close(wallet.directory);
+            errno = EINVAL;
+            return -1;
+        }
+        wallet.delivery.program = argv[7];
+    }
     if (wallet.directory < 0) return -1;
     if (flock(wallet.directory, LOCK_EX | LOCK_NB)) { close(wallet.directory); return -1; }
     for (size_t i = 0; i < MAX_PENDING; ++i) wallet.pending[i].fd = -1;
@@ -623,18 +634,18 @@ int main(int argc, char **argv) {
         result = change_approval(argv[2], argv[3], !strcmp(argv[1], "approve"));
     } else if (argc == 4 && (!strcmp(argv[1], "approve-action") || !strcmp(argv[1], "reject-action"))) {
         result = set_action_decision(argv[2], argv[3], !strcmp(argv[1], "approve-action"));
-    } else if (argc == 3 && !strcmp(argv[1], "queued")) {
+    } else if (argc == 3 && (!strcmp(argv[1], "queued") || !strcmp(argv[1], "delivery"))) {
         int dir = open_directory(argv[2]);
         if (dir < 0) result = -1;
-        else { result = native_wallet_queue(dir); close(dir); }
-    } else if ((argc == 6 || argc == 7) && !strcmp(argv[1], "serve")) result = serve(argc, argv);
+        else { result = native_wallet_queue(dir, !strcmp(argv[1], "delivery")); close(dir); }
+    } else if ((argc >= 6 && argc <= 8) && !strcmp(argv[1], "serve")) result = serve(argc, argv);
     else {
         fprintf(stderr, "Usage:\n"
             "  %s init <wallet-dir>\n"
             "  %s approve|revoke <wallet-dir> <origin>\n"
             "  %s approve-action|reject-action <wallet-dir> <review-ticket>\n"
-            "  %s queued <wallet-dir>\n"
-            "  %s serve <wallet-dir> <worker> <header-archive> <archive-dir> [port]\n",
+            "  %s queued|delivery <wallet-dir>\n"
+            "  %s serve <wallet-dir> <worker> <header-archive> <archive-dir> [port [absolute-broadcaster]]\n",
             argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }

@@ -58,7 +58,21 @@ Use `WalletClient.internalizeAction` to import Atomic BEEF with BRC-29 payment r
 ./wallet_endpoint queued "$HOME/.bendbsv-native"
 ```
 
-Approved signed transactions enter a durable local outbox. `queued` prints each display-order TXID and exact raw transaction. Publication requires an external broadcaster. The native profile uses 100 sats/kB and sends change to its desktop identity script. Immediate broadcast status, `noSend`/`sendWith`, tracked recipient metadata, and network spend discovery remain separate follow-up work.
+Approved signed transactions enter a durable local outbox. `queued` prints each display-order TXID and exact raw transaction. The native profile uses 100 sats/kB and sends change to its desktop identity script.
+
+### Deliver signed transactions
+
+To enable automatic publication, pass the absolute path to a trusted broadcaster executable after the port.
+
+```sh
+./wallet_endpoint serve "$HOME/.bendbsv-native" "$BENDBSV_PREFIX/libexec/bendbsv-worker" \
+  "$(realpath ./header_archive)" "/path/to/mainnet-header-archive" 3301 /path/to/broadcaster
+./wallet_endpoint delivery "$HOME/.bendbsv-native"
+```
+
+The executable receives the expected display-order TXID as its first argument and the exact signed transaction as binary stdin. Configure it to exit zero only after the configured peer accepts that TXID or confirms that it already knows the transaction. Nonzero exits and timeouts retry with a persisted backoff. The executable should tolerate resubmission of identical bytes after an interrupted attempt. The wallet checks the retained Atomic BEEF against the current canonical archive before each attempt and publishes queued parents before their children. `delivery` reports the TXID, delivery status, attempt count and next retry as Unix seconds. `queued` lists transactions still awaiting delivery.
+
+BRC-100 responses still represent a signed and durably queued transaction. Immediate broadcast status, `noSend`/`sendWith`, tracked recipient metadata, and network spend discovery remain follow-up work.
 
 The compatibility test launches an isolated endpoint and drives two sites in Chrome using the pinned `ts-stack` `WalletClient`. It also imports and spends the same funding fixture exercised by the C and JS consumer gate. On Windows pass Linux executable paths for the WSL distribution that contains the build.
 

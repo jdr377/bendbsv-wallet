@@ -332,22 +332,3 @@ int native_wallet_call(wallet_actions *wallet, const wallet_request *request, bo
     wallet_snapshot_free(&s);
     return result;
 }
-
-int native_wallet_queue(int dir) {
-    wallet_snapshot s = {0};
-    if (!wallet_snapshot_load(dir, &s)) return 1;
-    reader r = {.rest = slice(s.records, s.records_len)};
-    while (r.rest.n && !r.bad) {
-        bytes txid;
-        uint8_t type;
-        bytes raw = wallet_record_next(&r, &type, &txid);
-        if (r.bad || type != RECORD_OUTBOX || txid.n != 32) continue;
-        for (size_t i = 32; i; --i) printf("%02x", txid.p[i - 1]);
-        putchar(' ');
-        for (size_t i = 0; i < raw.n; ++i) printf("%02x", raw.p[i]);
-        putchar('\n');
-    }
-    int rc = r.bad || ferror(stdout);
-    wallet_snapshot_free(&s);
-    return rc;
-}
