@@ -1,3 +1,4 @@
+import { mountReceiveWorkbench } from './receive.mjs';
 import * as consumer from '@bendbsv/core/consumer';
 import * as walletCore from '@bendbsv/core/wallet';
 import caps from '@bendbsv/core/capabilities.json' with { type: 'json' };
@@ -128,7 +129,7 @@ function getActivePeer() {
 }
 
 function buildNetworkEngines() {
-  if (reconciler) reconciler.close();
+  if (reconciler) void reconciler.close();
   headerStore = new IndexedDbHeaderStore({
     dbName: HDR_DB_NAME,
     key: 'mainnet-genesis',
@@ -176,11 +177,13 @@ async function refreshNetworkUI() {
     const detail = act.status === 'completed'
       ? `Bend SPV OK · Atomic BEEF ${act.atomicBeef?.length ?? 0} B`
       : (act.lastProofError ?? act.failureReason ?? act.lastBroadcastStatus ?? 'awaiting BUMP');
-    tr.innerHTML =
-      `<td><span class="badge ${badgeCls}">${act.status}</span></td>` +
-      `<td>${act.blockHeight !== null ? act.blockHeight.toString() : '—'}</td>` +
-      `<td>${reverseHex(act.txidHex).slice(0, 20)}…</td>` +
-      `<td>${detail}</td>`;
+    const badge = document.createElement('span');
+    badge.className = 'badge ' + badgeCls;
+    badge.textContent = act.status;
+    tr.insertCell().append(badge);
+    tr.insertCell().textContent = act.blockHeight?.toString() ?? '—';
+    tr.insertCell().textContent = reverseHex(act.txidHex).slice(0, 20) + '…';
+    tr.insertCell().textContent = detail;
     tbody.appendChild(tr);
   }
 }
@@ -568,6 +571,7 @@ function onVerifyOrDecrypt() {
 }
 
 async function onReset() {
+  await receiveWorkbench.stop();
   for (const db of [DB_NAME, HDR_DB_NAME, REC_DB_NAME]) {
     await new Promise((resolve) => {
       const req = window.indexedDB.deleteDatabase(db);
@@ -581,6 +585,15 @@ async function onReset() {
   await refreshNetworkUI();
   log('IndexedDB wiped (wallets + headers + reconciler) & Alice re-funded with 5,000-sat mined UTXO.', 'log-warn');
 }
+
+const receiveWorkbench = mountReceiveWorkbench({
+  getNetwork: () => ({ peer: getActivePeer(), mode: $('peer-mode').value, headerStore, archiveBusy: Boolean(archiveSync) }),
+  lockNetwork(locked) {
+    for (const id of ['peer-mode', 'btn-sync-tip', 'btn-sync-170', 'btn-reset']) {
+      if (!archiveSync) $(id).disabled = Boolean(locked);
+    }
+  },
+});
 
 /* Boot */
 $('core-badge').textContent = `@bendbsv/core ABI v${caps.abi_version} · ${caps.exports.c_symbol_count} C ops · 0 npm deps`;

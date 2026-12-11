@@ -699,7 +699,7 @@ export declare class WalletReconciler {
     action: TrackedAction;
   }>;
   handleReorg(event: ReorgEvent): Promise<string[]>;
-  reconcileOnce(options?: { syncHeaders?: boolean; broadcast?: boolean; pollProofs?: boolean; discoverInbound?: boolean }): Promise<ReconcileReport>;
+  reconcileOnce(options?: { syncHeaders?: boolean; broadcast?: boolean; pollProofs?: boolean; discoverInbound?: boolean; maxHeaderBatches?: number }): Promise<ReconcileReport>;
 }
 
 /* ============================================================================

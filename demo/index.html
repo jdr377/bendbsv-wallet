@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="data:," />
   <title>BendBSV — Live Browser Wallet Workbench</title>
   <script type="importmap">
     {
@@ -138,6 +139,40 @@
           <tbody id="tx-lifecycle"><tr><td colspan="4" class="sub">No tracked network transactions yet.</td></tr></tbody>
         </table>
       </div>
+    </section>
+
+    <section class="card" aria-labelledby="receive-title">
+      <h2><span id="receive-title">Receive wallet</span><span id="receive-health" class="badge">Wallet closed</span></h2>
+      <div class="row">
+        <label>Recovery phrase <input id="receive-mnemonic" type="password" autocomplete="off" spellcheck="false" /></label>
+        <button id="receive-open">Open wallet</button>
+        <button id="receive-create">Create wallet</button>
+        <button id="receive-lock" disabled>Lock wallet</button>
+      </div>
+      <div id="receive-phrase-box" hidden>
+        <div class="sub">Save this recovery phrase before receiving funds. The metadata backup excludes your phrase.</div>
+        <div id="receive-new-phrase" class="mono"></div>
+        <button id="receive-hide-phrase">Hide phrase</button>
+      </div>
+      <div class="row">
+        <button id="receive-start" class="primary" disabled>Start receive sync</button>
+        <button id="receive-stop" disabled>Stop sync</button>
+        <button id="receive-address" disabled>New receive address</button>
+        <button id="receive-prune" disabled>Prune stale addresses</button>
+        <button id="receive-deep-scan" disabled>Scan retired addresses</button>
+      </div>
+      <div class="kv">
+        <div class="k">Receive address</div><output id="receive-address-value" class="mono">—</output>
+        <div class="k">Balance</div><output id="receive-balance" class="mono">—</output>
+        <div class="k">Watched addresses</div><output id="receive-count" class="mono">—</output>
+        <div class="k">Verified headers</div><output id="receive-height" class="mono">—</output>
+      </div>
+      <div class="row">
+        <button id="receive-backup" disabled>Download metadata backup</button>
+        <label>Metadata backup (optional) <input id="receive-backup-file" type="file" accept=".json,application/json" disabled /></label>
+        <button id="receive-recover" disabled>Recover from chain</button>
+      </div>
+      <output id="receive-result" class="sub" aria-live="polite"></output>
     </section>
 
     <!-- 1. Fresh BIP-39 / BRC-75 Keygen Playground -->

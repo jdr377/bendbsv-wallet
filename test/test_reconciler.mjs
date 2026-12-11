@@ -771,6 +771,7 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
 {
   let reads = 0;
   let activeReads = 0;
+  const headerLimits = [];
   let subscribedTips = 0;
   let closedTips = 0;
   let closedStatuses = 0;
@@ -795,8 +796,9 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
   }] });
   const headerStore = {
     onReorg() { return () => {}; },
-    async syncFrom() {
+    async syncFrom(_peer, { maxBatches }) {
       reads++;
+      headerLimits.push(maxBatches);
       assert.equal(++activeReads, 1, 'manual and scheduled header calls must serialize');
       await blocked?.promise;
       activeReads--;
@@ -824,6 +826,7 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
     await waitFor(() => reads === 3 && !reconciler.getHealth().inFlight, 'one coalesced stream pass after the manual pass');
     await delay(15);
     assert.equal(reads, 3);
+    assert.deepEqual(headerLimits, [1, undefined, 1]);
 
     blocked = deferred();
     onStatus({ rawStatus: 'SEEN_ON_NETWORK' });

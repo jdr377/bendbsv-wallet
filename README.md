@@ -34,6 +34,8 @@ npm run demo
 # open http://127.0.0.1:4173/
 ```
 
+The **Receive wallet** panel uses a BRC-75 wallet opened from its recovery phrase and a separate IndexedDB wallet store. Keep the phrase separately. The downloadable backup contains address and recovery metadata. Start or stop polling against the verified IndexedDB archive, allocate receive addresses, scan retired addresses, or recover into a fresh wallet with the matching phrase and optional backup. Bulk header download remains available in the network panel.
+
 ### Pick a Recipe
 
 - **Node / Linux Desktop:** `createNodeDesktopWallet({ dataDir, identityPriv, chain })`

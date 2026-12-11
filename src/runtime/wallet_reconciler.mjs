@@ -310,7 +310,7 @@ export class WalletReconciler {
   async _runPoll(run) {
     run.lastStartedAt = Date.now();
     try {
-      const report = await this.reconcileOnce({ discoverInbound: true });
+      const report = await this.reconcileOnce({ discoverInbound: true, maxHeaderBatches: 1 });
       if (report.inbound?.errors.length) {
         throw new Error('receive discovery: ' + report.inbound.errors[0].error);
       }
@@ -1136,14 +1136,16 @@ export class WalletReconciler {
     return run;
   }
 
-  async _reconcileOnce({ syncHeaders = true, broadcast = true, pollProofs = true, discoverInbound = false } = {}) {
+  async _reconcileOnce({
+    syncHeaders = true, broadcast = true, pollProofs = true, discoverInbound = false, maxHeaderBatches,
+  } = {}) {
     let headersSynced = 0n;
     const reorgsObserved = [];
     const downgraded = [];
 
     // Step 1 (outside lock so HeaderStore onReorg listener can run handleReorg without deadlock)
     if (syncHeaders && this.peer.headerSync) {
-      const syncRep = await this.headerStore.syncFrom(this.peer.headerSync);
+      const syncRep = await this.headerStore.syncFrom(this.peer.headerSync, { maxBatches: maxHeaderBatches });
       headersSynced = syncRep.appendedCount;
       reorgsObserved.push(...syncRep.reorgs);
       downgraded.push(...(await this._drainPendingReorgs()));
