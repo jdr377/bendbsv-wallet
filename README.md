@@ -63,6 +63,12 @@ Live appends and reorgs verify expected BSV mainnet difficulty in both implement
 
 The Agent Wallet uses a Genesis archive for new wallets. Pass `--header-archive <directory>` to reuse a synced archive from either writer. Existing wallets with `headers.json` continue using that explicitly anchored store until pointed at an archive. Use a Bend core build that exports `headerChainVerifyMainnetBatch`.
 
+## Continuous wallet reconciliation
+
+Call `reconciler.start()` to run a pass immediately and poll again 15 seconds after each successful pass. Set `pollIntervalMs` and `maxBackoffMs` to tune the bounded retry delay. Tip and broadcaster streams wake the same reconciler early. Set `streams: false` to use polling alone. Stream payloads carry no authority over wallet state. Manual and scheduled calls to `reconcileOnce()` share one queue.
+
+`getHealth()` reports lifecycle state, the next poll time, the last successful pass, consecutive failures, and stream subscription errors. A scheduled pass that encounters a header, broadcast, proof, or status error retries with backoff. Await `stop()` to cancel polling, release stream subscriptions, and drain the active pass. The same reconciler can then restart. Reopening with the same persistent stores resumes the verified header archive and pending wallet actions.
+
 ## Multi-input payments
 
 The runtime supplies eligible wallet outputs to Bend's coin selector, signs the selected inputs in Bend's transaction order with their registered derivations, and asks Bend to verify merged funding BEEF and reserve the draft inputs. Peer-backed spending uses verified pending ancestry by default. Pass `allowUnconfirmed: false` for mined funding only. Bend needs trusted canonical headers at the proof heights in the transaction's BEEF package. A verified checkpoint-backed header store can supply them, and a full local archive makes every verified height available. The CLI uses the configured header store for sends. Use `sync` to update the full archive or `send <address> <satoshis> --sync-headers` to sync before sending.

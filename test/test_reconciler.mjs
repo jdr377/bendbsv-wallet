@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import * as consumer from '@bendbsv/core/consumer';
 import * as walletCore from '@bendbsv/core/wallet';
 import {
@@ -25,6 +26,7 @@ import {
   FileReconcilerStore,
   IndexedDbReconcilerStore,
   MemoryChainProvider,
+  createCompositePeer,
   createLocalKeyProvider,
   deterministicEntropy,
 } from '../index.mjs';
@@ -38,6 +40,20 @@ const concat = (...arrs) => {
   for (const a of arrs) { out.set(a, off); off += a.length; }
   return out;
 };
+
+async function waitFor(predicate, description) {
+  const deadline = Date.now() + 5000;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('timed out waiting for ' + description);
+    await delay(5);
+  }
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 /* --- Real Mined Funding Anchor & Parent UTXO (height 1000) --- */
 const ALICE_FUND_PRIV = new Uint8Array(32); ALICE_FUND_PRIV[31] = 7;
@@ -612,6 +628,7 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
       const r1 = await rec2.reconcileOnce({ syncHeaders: false, broadcast: true, pollProofs: false });
       assert.equal(r1.broadcastAttempted, 1);
       assert.equal(r1.broadcastAccepted, 0);
+      assert.deepEqual(r1.peerErrors, [{ operation: 'broadcast', txidHex: sentTxidHex, message: 'ECONNRESET' }]);
       assert.equal((await rec2.getAction(sentTxidHex)).status, 'sending');
       assert.equal(cas2.load().version, casVersionBeforeCrash);
       assert.equal(cas2.load().outbox.filter((o) => !o.delivered).length, 1);
@@ -632,13 +649,24 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
       const hs3 = new FileHeaderStore(headerFile);
       const rs3 = new FileReconcilerStore(recFile);
       const rt3 = new WalletRuntime({ store: cas3, keys: aliceKeys, chain: makeChain(), headerStore: hs3 });
+      const headerPeer = makeMockHeaderSync(peerHeaders);
+      let tipCalls = 0;
+      let statusSubscriptionClosed = false;
       const rec3 = new WalletReconciler({
         runtime: rt3,
         headerStore: hs3,
         store: rs3,
         peer: {
-          headerSync: makeMockHeaderSync(peerHeaders),
+          headerSync: {
+            ...headerPeer,
+            async getTip() {
+              if (++tipCalls === 1) throw new Error('peer temporarily unreachable');
+              return headerPeer.getTip();
+            },
+            async subscribeTips() { throw new Error('tip stream disconnected'); },
+          },
           broadcaster: {
+            subscribeStatuses() { return () => { statusSubscriptionClosed = true; }; },
             async broadcast() { throw new Error('MUST NOT RE-BROADCAST DELIVERED TX'); },
             async getStatus(txidHex) { return { txidHex, status: 'unproven' }; },
           },
@@ -651,15 +679,25 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
         },
       });
 
-      assert.equal((await rec3.getAction(sentTxidHex)).status, 'unproven');
-      const r3 = await rec3.reconcileOnce();
-      assert.equal(r3.headersSynced, 1n);
-      assert.equal(r3.broadcastAttempted, 0);
-      assert.deepEqual(r3.promoted, [sentTxidHex]);
-      assert.equal((await rec3.getAction(sentTxidHex)).status, 'completed');
-      assert.equal(cas3.load().version, casVersionBeforeCrash);
-      assert.equal(broadcastCalls, 2);
-      rec3.close();
+      try {
+        assert.equal((await rec3.getAction(sentTxidHex)).status, 'unproven');
+        rec3.start({ pollIntervalMs: 100, maxBackoffMs: 200 });
+        await waitFor(() => rec3.getHealth().consecutiveFailures === 1, 'header poll backoff');
+        assert.equal(rec3.getHealth().lastError, 'peer temporarily unreachable');
+        assert.equal(rec3.getHealth().streamErrors.tips, 'tip stream disconnected');
+        assert.equal(rec3.getHealth().lastSuccessAt, null);
+        await waitFor(() => rec3.getHealth().lastSuccessAt !== null, 'polling recovery without events');
+        assert.equal(rec3.getHealth().consecutiveFailures, 0);
+        assert.equal(rec3.getHealth().lastError, null);
+        await waitFor(() => tipCalls >= 3, 'steady polling with the tip stream offline');
+        assert.equal(await hs3.getHeight(), 1001n);
+        assert.equal((await rec3.getAction(sentTxidHex)).status, 'completed');
+        assert.equal(cas3.load().version, casVersionBeforeCrash);
+        assert.equal(broadcastCalls, 2);
+      } finally {
+        await rec3.close();
+      }
+      assert.equal(statusSubscriptionClosed, true);
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -729,4 +767,95 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
   assert.equal('FileReconcilerStore' in browserEntry, false);
 }
 
-console.log('RECONCILER_OK lying_broadcaster=rejected forged_bump=rejected reorg_downgrade_repromote=ok abort_guards=ok crash_recovery=ok double_spend=ok browser_safe=ok');
+/* Continuous scheduling shares the manual queue and stops stream wakeups. */
+{
+  let reads = 0;
+  let activeReads = 0;
+  let subscribedTips = 0;
+  let closedTips = 0;
+  let closedStatuses = 0;
+  let onTip;
+  let onStatus;
+  let blocked = deferred();
+  const statusSubscription = deferred();
+  const peer = createCompositePeer({ peers: [{
+    headerSync: {
+      subscribeTips(callback) {
+        subscribedTips++;
+        onTip = callback;
+        return () => { closedTips++; };
+      },
+    },
+    broadcaster: {
+      subscribeStatuses(callback) {
+        onStatus = callback;
+        return statusSubscription.promise;
+      },
+    },
+  }] });
+  const headerStore = {
+    onReorg() { return () => {}; },
+    async syncFrom() {
+      reads++;
+      assert.equal(++activeReads, 1, 'manual and scheduled header calls must serialize');
+      await blocked?.promise;
+      activeReads--;
+      return { appendedCount: 0n, reorgs: [] };
+    },
+  };
+  const reconciler = new WalletReconciler({ headerStore, peer, runtime: { store: new MemoryCasStore() } });
+  const pollOptions = { pollIntervalMs: 60000 };
+  try {
+    assert.equal(reconciler.getHealth().state, 'stopped');
+    assert.throws(() => reconciler.start({ pollIntervalMs: 0 }), { status: 'bad-argument' });
+    reconciler.start(pollOptions);
+    reconciler.start(pollOptions);
+    assert.equal(subscribedTips, 1);
+    await waitFor(() => reads === 1, 'initial reconciliation');
+    const manual = reconciler.reconcileOnce({ broadcast: false });
+    onTip({});
+    for (let i = 0; i < 20; i++) onStatus({ rawStatus: 'MINED' });
+    await delay(15);
+    assert.equal(reads, 1);
+
+    blocked.resolve();
+    blocked = null;
+    await manual;
+    await waitFor(() => reads === 3 && !reconciler.getHealth().inFlight, 'one coalesced stream pass after the manual pass');
+    await delay(15);
+    assert.equal(reads, 3);
+
+    blocked = deferred();
+    onStatus({ rawStatus: 'SEEN_ON_NETWORK' });
+    await waitFor(() => reads === 4, 'status wake before the next poll');
+    const stopping = reconciler.stop();
+    assert.equal(reconciler.stop(), stopping);
+    assert.equal(reconciler.getHealth().state, 'stopping');
+    assert.equal(reconciler.getHealth().nextRunAt, null);
+    assert.throws(() => reconciler.start(pollOptions), { status: 'invalid-transition' });
+    assert.equal(closedTips, 1);
+    onTip({});
+    onStatus({ rawStatus: 'MINED' });
+    blocked.resolve();
+    blocked = null;
+    await stopping;
+    statusSubscription.resolve(() => { closedStatuses++; });
+    await waitFor(() => closedStatuses === 1, 'late subscription disposal');
+    assert.equal(reconciler.getHealth().state, 'stopped');
+
+    reconciler.start({ ...pollOptions, streams: false });
+    await waitFor(() => reads === 5 && !reconciler.getHealth().inFlight, 'poll-only restart');
+    onTip({});
+    onStatus({ rawStatus: 'MINED' });
+    await delay(15);
+    assert.equal(reads, 5);
+    assert.equal(subscribedTips, 1);
+  } finally {
+    blocked?.resolve();
+    statusSubscription.resolve(() => {});
+    await reconciler.close();
+  }
+  assert.throws(() => reconciler.start(), { status: 'invalid-transition' });
+}
+
+console.log('RECONCILER_OK lying_broadcaster=rejected forged_bump=rejected reorg_downgrade_repromote=ok abort_guards=ok crash_recovery=ok double_spend=ok browser_safe=ok continuous_poll=ok stream_wakeups=ok');

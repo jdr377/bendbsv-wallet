@@ -9,6 +9,17 @@ const VALID_STATUSES = new Set([
 ]);
 
 const NON_ABORTABLE_STATUSES = new Set(['sending', 'unproven', 'completed']);
+const MAX_TIMER_MS = 0x7fffffff;
+
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function clearPoll(run) {
+  if (run.timer !== null) clearTimeout(run.timer);
+  run.timer = null;
+  run.nextRunAt = null;
+}
 
 function idbReq(req) {
   return new Promise((resolve, reject) => {
@@ -172,24 +183,146 @@ export class WalletReconciler {
     /** @type {Set<(ev: unknown) => void>} */
     this._listeners = new Set();
     this._lockChain = Promise.resolve();
+    this._reconcileChain = Promise.resolve();
     this._pendingReorgs = [];
-    this._reorgObservedDuringSync = [];
+    this._continuous = null;
+    this._closed = false;
 
     this._unsubReorg = this.headerStore.onReorg((ev) => {
-      this._reorgObservedDuringSync.push(ev);
       const p = this.handleReorg(ev);
       this._pendingReorgs.push(p);
-      p.finally(() => {
+      const settled = () => {
         const idx = this._pendingReorgs.indexOf(p);
         if (idx >= 0) this._pendingReorgs.splice(idx, 1);
-      });
+      };
+      void p.then(settled, settled);
     });
   }
 
   close() {
-    if (this._unsubReorg) {
-      this._unsubReorg();
+    this._closed = true;
+    const detachReorg = () => {
+      this._unsubReorg?.();
       this._unsubReorg = null;
+    };
+    const draining = this._continuous?.inFlight;
+    const stopped = this.stop();
+    if (draining) return stopped.then(detachReorg);
+    detachReorg();
+    return stopped;
+  }
+
+  start({ pollIntervalMs = 15000, maxBackoffMs = Math.max(120000, pollIntervalMs), streams = true } = {}) {
+    if (!Number.isSafeInteger(pollIntervalMs) || pollIntervalMs < 1 || !Number.isSafeInteger(maxBackoffMs) ||
+        maxBackoffMs < pollIntervalMs || maxBackoffMs > MAX_TIMER_MS || typeof streams !== 'boolean') {
+      throw new WalletError('bad-argument', 'invalid continuous reconciliation options');
+    }
+    if (this._closed || this._continuous?.state === 'stopping') {
+      throw new WalletError('invalid-transition', 'reconciler is closing or stopping');
+    }
+    if (this._continuous?.state === 'running') return;
+
+    const run = {
+      state: 'running', pollIntervalMs, maxBackoffMs, timer: null, inFlight: null, stopped: null,
+      requested: false, subscriptions: [], streamErrors: {},
+      nextRunAt: null, lastStartedAt: null, lastSuccessAt: null, lastError: null, consecutiveFailures: 0,
+    };
+    this._continuous = run;
+    this._schedulePoll(run, 0);
+    if (streams) {
+      void this._subscribeWakeup(run, 'tips', this.peer.headerSync, 'subscribeTips');
+      void this._subscribeWakeup(run, 'statuses', this.peer.broadcaster, 'subscribeStatuses');
+    }
+  }
+
+  stop() {
+    const run = this._continuous;
+    if (!run || run.state === 'stopped') return Promise.resolve();
+    if (run.state === 'stopping') return run.stopped;
+    run.state = 'stopping';
+    clearPoll(run);
+    run.requested = false;
+    run.stopped = Promise.resolve(run.inFlight).then(() => { run.state = 'stopped'; });
+    for (const [name, unsubscribe] of run.subscriptions.splice(0)) this._unsubscribeWakeup(run, name, unsubscribe);
+    return run.stopped;
+  }
+
+  getHealth() {
+    const run = this._continuous;
+    return {
+      state: run?.state ?? 'stopped',
+      inFlight: Boolean(run?.inFlight),
+      nextRunAt: run?.nextRunAt ?? null,
+      lastStartedAt: run?.lastStartedAt ?? null,
+      lastSuccessAt: run?.lastSuccessAt ?? null,
+      lastError: run?.lastError ?? null,
+      consecutiveFailures: run?.consecutiveFailures ?? 0,
+      streamErrors: { ...run?.streamErrors },
+    };
+  }
+
+  async _subscribeWakeup(run, name, peer, method) {
+    if (typeof peer?.[method] !== 'function') return;
+    try {
+      const unsubscribe = await peer[method](() => this._wakePoll(run));
+      if (typeof unsubscribe !== 'function') {
+        throw new WalletError('bad-argument', 'stream subscription did not return an unsubscribe function');
+      }
+      if (run.state === 'running') run.subscriptions.push([name, unsubscribe]);
+      else this._unsubscribeWakeup(run, name, unsubscribe);
+    } catch (error) {
+      run.streamErrors[name] = errorMessage(error);
+    }
+  }
+
+  _unsubscribeWakeup(run, name, unsubscribe) {
+    try {
+      unsubscribe();
+    } catch (error) {
+      run.streamErrors[name] = errorMessage(error);
+    }
+  }
+
+  _wakePoll(run) {
+    if (run.state !== 'running' || run.consecutiveFailures > 0 || run.requested) return;
+    run.requested = true;
+    if (!run.inFlight) this._schedulePoll(run, 0);
+  }
+
+  _schedulePoll(run, delay) {
+    clearPoll(run);
+    run.nextRunAt = Date.now() + delay;
+    run.timer = setTimeout(() => {
+      clearPoll(run);
+      if (run.state !== 'running') return;
+      run.requested = false;
+      run.inFlight = this._runPoll(run);
+    }, delay);
+  }
+
+  async _runPoll(run) {
+    run.lastStartedAt = Date.now();
+    try {
+      const report = await this.reconcileOnce();
+      if (report.peerErrors?.length) {
+        const { operation, message } = report.peerErrors[0];
+        throw new Error(operation + ': ' + message);
+      }
+      run.lastSuccessAt = Date.now();
+      run.lastError = null;
+      run.consecutiveFailures = 0;
+    } catch (error) {
+      run.lastError = errorMessage(error);
+      run.consecutiveFailures += 1;
+    } finally {
+      run.inFlight = null;
+      if (run.state === 'running') {
+        const delay = run.consecutiveFailures > 0
+          ? Math.min(run.pollIntervalMs * (2 ** run.consecutiveFailures), run.maxBackoffMs)
+          : run.requested ? 0 : run.pollIntervalMs;
+        run.requested = false;
+        this._schedulePoll(run, delay);
+      }
     }
   }
 
@@ -770,7 +903,7 @@ export class WalletReconciler {
     });
   }
 
-  async _broadcastPendingLocked() {
+  async _broadcastPendingLocked(peerErrors) {
     await this._syncFromWalletOutboxLocked();
     if (!this.peer.broadcaster) {
       return { attempted: 0, accepted: 0, failed: [] };
@@ -790,7 +923,8 @@ export class WalletReconciler {
         res = await this.peer.broadcaster.broadcast(rec.signedTx);
       } catch (err) {
         // Transient network error: remain 'sending' and keep outbox undelivered for idempotent retry.
-        rec.lastBroadcastStatus = err instanceof Error ? err.message : String(err);
+        rec.lastBroadcastStatus = errorMessage(err);
+        peerErrors?.push({ operation: 'broadcast', txidHex: rec.txidHex, message: rec.lastBroadcastStatus });
         await this._persist();
         continue;
       }
@@ -911,14 +1045,20 @@ export class WalletReconciler {
     return downgraded;
   }
 
-  async reconcileOnce({ syncHeaders = true, broadcast = true, pollProofs = true } = {}) {
+  reconcileOnce(options) {
+    // This queue covers header IO too. Reorg handlers keep using the independent wallet lock.
+    const run = this._reconcileChain.then(() => this._reconcileOnce(options));
+    this._reconcileChain = run.catch(() => {});
+    return run;
+  }
+
+  async _reconcileOnce({ syncHeaders = true, broadcast = true, pollProofs = true } = {}) {
     let headersSynced = 0n;
     const reorgsObserved = [];
     const downgraded = [];
 
     // Step 1 (outside lock so HeaderStore onReorg listener can run handleReorg without deadlock)
     if (syncHeaders && this.peer.headerSync) {
-      this._reorgObservedDuringSync = [];
       const syncRep = await this.headerStore.syncFrom(this.peer.headerSync);
       headersSynced = syncRep.appendedCount;
       reorgsObserved.push(...syncRep.reorgs);
@@ -938,9 +1078,10 @@ export class WalletReconciler {
       const failed = [];
       const promoted = [];
       const proofsRejected = [];
+      const peerErrors = [];
 
       if (broadcast && this.peer.broadcaster) {
-        const br = await this._broadcastPendingLocked();
+        const br = await this._broadcastPendingLocked(peerErrors);
         broadcastAttempted = br.attempted;
         broadcastAccepted = br.accepted;
         failed.push(...br.failed);
@@ -956,8 +1097,8 @@ export class WalletReconciler {
             let mp = null;
             try {
               mp = await this.peer.proofSource.getMerklePath(rec.txidHex);
-            } catch {
-              mp = null;
+            } catch (error) {
+              peerErrors.push({ operation: 'proof', txidHex: rec.txidHex, message: errorMessage(error) });
             }
             if (mp && mp.bumpBytes instanceof Uint8Array && mp.bumpBytes.length > 0) {
               const pr = await this._tryPromoteWithBumpLocked(rec, mp.bumpBytes);
@@ -972,49 +1113,51 @@ export class WalletReconciler {
 
           // 2. No verified inclusion proof yet: poll broadcaster status (double-spend/invalid or piggybacked BUMP).
           if (this.peer.broadcaster?.getStatus) {
+            let st;
             try {
-              const st = await this.peer.broadcaster.getStatus(rec.txidHex);
-              if (st) {
-                const prevBroadcastStatus = rec.lastBroadcastStatus;
-                rec.lastBroadcastStatus = st.rawStatus ?? st.status;
-                if (rec.lastBroadcastStatus && rec.lastBroadcastStatus !== prevBroadcastStatus) {
-                  await this._persist();
-                  this._emit({
-                    type: 'broadcast-status',
-                    txidHex: rec.txidHex,
-                    previousStatus: rec.status,
-                    status: rec.status,
-                    broadcastStatus: rec.lastBroadcastStatus,
-                    detail: st.detail ?? rec.lastBroadcastStatus,
-                  });
-                }
-                if (st.merklePathBytes instanceof Uint8Array && st.merklePathBytes.length > 0) {
-                  const pr = await this._tryPromoteWithBumpLocked(rec, st.merklePathBytes);
-                  if (pr.promoted) {
-                    promoted.push(rec.txidHex);
-                    continue;
-                  }
-                  proofsRejected.push({ txidHex: rec.txidHex, reason: pr.reason ?? 'invalid-receipt' });
+              st = await this.peer.broadcaster.getStatus(rec.txidHex);
+            } catch (error) {
+              peerErrors.push({ operation: 'status', txidHex: rec.txidHex, message: errorMessage(error) });
+              continue;
+            }
+            if (st) {
+              const prevBroadcastStatus = rec.lastBroadcastStatus;
+              rec.lastBroadcastStatus = st.rawStatus ?? st.status;
+              if (rec.lastBroadcastStatus && rec.lastBroadcastStatus !== prevBroadcastStatus) {
+                await this._persist();
+                this._emit({
+                  type: 'broadcast-status',
+                  txidHex: rec.txidHex,
+                  previousStatus: rec.status,
+                  status: rec.status,
+                  broadcastStatus: rec.lastBroadcastStatus,
+                  detail: st.detail ?? rec.lastBroadcastStatus,
+                });
+              }
+              if (st.merklePathBytes instanceof Uint8Array && st.merklePathBytes.length > 0) {
+                const pr = await this._tryPromoteWithBumpLocked(rec, st.merklePathBytes);
+                if (pr.promoted) {
+                  promoted.push(rec.txidHex);
                   continue;
                 }
-                if (st.status === 'double-spent' || st.status === 'invalid' || st.status === 'rejected') {
-                  const prev = rec.status;
-                  rec.status = 'failed';
-                  rec.failureReason = st.status;
-                  rec.competingTxs = Array.isArray(st.competingTxs) ? st.competingTxs.slice() : [];
-                  await this._persist();
-                  failed.push(rec.txidHex);
-                  this._emit({
-                    type: 'status-changed',
-                    txidHex: rec.txidHex,
-                    previousStatus: prev,
-                    status: 'failed',
-                    detail: st.detail ?? st.status,
-                  });
-                }
+                proofsRejected.push({ txidHex: rec.txidHex, reason: pr.reason ?? 'invalid-receipt' });
+                continue;
               }
-            } catch {
-              // Transient status poll error: stay unproven for next poll.
+              if (st.status === 'double-spent' || st.status === 'invalid' || st.status === 'rejected') {
+                const prev = rec.status;
+                rec.status = 'failed';
+                rec.failureReason = st.status;
+                rec.competingTxs = Array.isArray(st.competingTxs) ? st.competingTxs.slice() : [];
+                await this._persist();
+                failed.push(rec.txidHex);
+                this._emit({
+                  type: 'status-changed',
+                  txidHex: rec.txidHex,
+                  previousStatus: prev,
+                  status: 'failed',
+                  detail: st.detail ?? st.status,
+                });
+              }
             }
           }
         }
@@ -1030,6 +1173,7 @@ export class WalletReconciler {
         proofsRejected,
         downgraded,
         failed,
+        ...(peerErrors.length ? { peerErrors } : {}),
       };
     });
   }

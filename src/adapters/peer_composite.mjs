@@ -6,6 +6,33 @@
  *   by peer priority or height alone — feed each reachable peer through the
  *   Bend-verified HeaderStore so `@bendbsv/core` cumulative PoW is the SOLE arbiter.
  */
+function subscribePeers(peers, method, onEvent) {
+  const subscriptions = [];
+  let closed = false;
+  const dispose = (unsubscribe) => {
+    try { unsubscribe(); } catch {}
+  };
+  const retain = (unsubscribe) => {
+    if (typeof unsubscribe !== 'function') return;
+    if (closed) dispose(unsubscribe);
+    else subscriptions.push(unsubscribe);
+  };
+  const forward = (event) => { if (!closed) onEvent(event); };
+  for (const peer of peers) {
+    try {
+      const subscription = peer[method]?.(forward);
+      if (typeof subscription === 'function') retain(subscription);
+      else if (subscription) void Promise.resolve(subscription).then(retain, () => {});
+    } catch {
+      // Other peers and polling remain available.
+    }
+  }
+  return () => {
+    closed = true;
+    for (const unsubscribe of subscriptions.splice(0)) dispose(unsubscribe);
+  };
+}
+
 export function createCompositePeer({
   peers = [],
   broadcastStrategy = 'fallback',
@@ -52,18 +79,7 @@ export function createCompositePeer({
         },
 
         subscribeTips(onTip) {
-          const unsubs = [];
-          for (const p of headerPeers) {
-            if (typeof p.subscribeTips === 'function') {
-              const u = p.subscribeTips(onTip);
-              if (typeof u === 'function') unsubs.push(u);
-            }
-          }
-          return () => {
-            for (const u of unsubs) {
-              try { u(); } catch {}
-            }
-          };
+          return subscribePeers(headerPeers, 'subscribeTips', onTip);
         },
       }
     : undefined;
@@ -128,18 +144,7 @@ export function createCompositePeer({
         },
 
         subscribeStatuses(onStatus) {
-          const unsubs = [];
-          for (const b of broadcasters) {
-            if (typeof b.subscribeStatuses === 'function') {
-              const u = b.subscribeStatuses(onStatus);
-              if (typeof u === 'function') unsubs.push(u);
-            }
-          }
-          return () => {
-            for (const u of unsubs) {
-              try { u(); } catch {}
-            }
-          };
+          return subscribePeers(broadcasters, 'subscribeStatuses', onStatus);
         },
 
         async getPolicy() {

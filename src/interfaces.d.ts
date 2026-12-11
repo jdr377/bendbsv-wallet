@@ -432,8 +432,28 @@ export interface SpendReconciliationReport {
   rejected: Array<{ txidHex: string | null; reason: string }>;
 }
 
+export interface ContinuousReconcileOptions {
+  pollIntervalMs?: number;
+  maxBackoffMs?: number;
+  streams?: boolean;
+}
+
+export interface ReconcilerHealth {
+  state: 'running' | 'stopping' | 'stopped';
+  inFlight: boolean;
+  /** Unix milliseconds. */
+  nextRunAt: number | null;
+  lastStartedAt: number | null;
+  lastSuccessAt: number | null;
+  lastError: string | null;
+  consecutiveFailures: number;
+  /** Setup or cleanup errors reported by stream subscriptions. */
+  streamErrors: Partial<Record<'tips' | 'statuses', string>>;
+}
+
 export interface ReconcileReport {
   spendReconciliation?: SpendReconciliationReport;
+  peerErrors?: Array<{ operation: 'broadcast' | 'proof' | 'status'; txidHex: string; message: string }>;
   headersSynced: bigint;
   reorgsObserved: ReorgEvent[];
   broadcastAttempted: number;
@@ -550,7 +570,10 @@ export declare class WalletReconciler {
     scriptWork?: number;
   });
   onUpdate(listener: (event: ReconcilerEvent) => void): () => void;
-  close(): void;
+  start(options?: ContinuousReconcileOptions): void;
+  stop(): Promise<void>;
+  getHealth(): ReconcilerHealth;
+  close(): Promise<void>;
   getAction(txidHex: string): Promise<TrackedAction | null>;
   getActionByReference(reference: string): Promise<TrackedAction | null>;
   listActions(filter?: { status?: ActionStatus }): Promise<TrackedAction[]>;
