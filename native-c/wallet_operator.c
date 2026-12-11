@@ -22,7 +22,12 @@ enum {
     WALLET_OPERATOR_TIP_CACHE_MS = 5000,
     WALLET_OPERATOR_HISTORY_CAP = 2048,
     WALLET_OPERATOR_REPLY_CAP = BENDBSV_MAX_RECEIPT_BYTES + 4096,
-    WALLET_OPERATOR_MAX_PARAMS = 16
+    WALLET_OPERATOR_MAX_PARAMS = 16,
+    /* Hard result-object byte budget: the frame cap is 262144 including
+     * the envelope and request id, so list-bearing results (snapshot
+     * grants, history pages, grants pages) are built to fit this budget
+     * and paginate/truncate explicitly instead of overflowing it. */
+    WALLET_OPERATOR_RESULT_BUDGET = 248000
 };
 
 static const char wallet_version_text[] = "BendBSV-Native 0.1.0";
@@ -922,16 +927,6 @@ static void collect_grants(int directory, strlist *out) {
         qsort(out->items, out->len, sizeof *out->items, compare_strings);
 }
 
-static void sb_strlist(strbuf *out, const strlist *list) {
-    sb_putc(out, '[');
-    for (size_t i = 0; i < list->len; ++i) {
-        if (i)
-            sb_putc(out, ',');
-        sb_put_json(out, list->items[i]);
-    }
-    sb_putc(out, ']');
-}
-
 static void refresh_tip_cache(wallet_operator_state *state, const wallet_operator_host *host,
                               uint64_t now) {
     if (state->tip_cache_valid && now >= state->tip_cache_ms &&
@@ -1286,12 +1281,9 @@ static void build_snapshot_result(wallet_operator_state *state, const wallet_ope
         sb_put_u64(out, op_deadline_epoch_ms(pending[i].expires_at_ms));
         sb_putc(out, '}');
     }
-    sb_puts(out, "],\"grants\":");
-    strlist grants = {0};
-    collect_grants(host->directory, &grants);
-    sb_strlist(out, &grants);
-    strlist_free(&grants);
-    sb_puts(out, ",\"reviews\":[");
+    /* Reviews are built into a temp buffer first so the grants straight
+     * below can be sized against the exact remaining byte budget. */
+    strbuf reviews_buf = {0};
     bool first_review = true;
     char ticket[37];
     char origin[WALLET_ORIGIN_MAX + 1];
@@ -1300,17 +1292,53 @@ static void build_snapshot_result(wallet_operator_state *state, const wallet_ope
     if (host->get_dapp_review &&
         host->get_dapp_review(host->context, ticket, origin, &review, &deadline) &&
         deadline > now) {
-        build_review_object(out, ticket, NULL, origin, strlen(origin), "dapp", &review, true,
-                            op_deadline_epoch_ms(deadline));
+        build_review_object(&reviews_buf, ticket, NULL, origin, strlen(origin), "dapp", &review,
+                            true, op_deadline_epoch_ms(deadline));
         first_review = false;
     }
     if (state->operator_review_active) {
         if (!first_review)
-            sb_putc(out, ',');
-        build_review_object(out, state->operator_ticket, "send", "operator:local",
+            sb_putc(&reviews_buf, ',');
+        build_review_object(&reviews_buf, state->operator_ticket, "send", "operator:local",
                             strlen("operator:local"), "operator", &state->operator_review, true,
                             op_deadline_epoch_ms(state->operator_deadline_ms));
     }
+    sb_puts(out, "],\"grants\":[");
+    strlist grants = {0};
+    collect_grants(host->directory, &grants);
+    {
+        /* Paged by byte budget: emit grants until the next one would push
+         * the result over budget, then say so explicitly. The full list
+         * remains available through the paged grants operation. */
+        const size_t reserve = reviews_buf.len + 256;
+        bool grants_truncated = false;
+        size_t emitted = 0;
+        for (size_t i = 0; i < grants.len; ++i) {
+            strbuf one = {0};
+            sb_put_json(&one, grants.items[i]);
+            size_t need = one.len + (emitted ? 1 : 0);
+            if (out->len + need + reserve > WALLET_OPERATOR_RESULT_BUDGET) {
+                grants_truncated = true;
+                sb_free(&one);
+                break;
+            }
+            if (emitted)
+                sb_putc(out, ',');
+            if (one.buf)
+                sb_putn(out, one.buf, one.len);
+            sb_free(&one);
+            ++emitted;
+        }
+        sb_puts(out, "],\"grants_total\":");
+        sb_put_u64(out, grants.len);
+        sb_puts(out, ",\"grants_truncated\":");
+        sb_put_bool(out, grants_truncated);
+    }
+    strlist_free(&grants);
+    sb_puts(out, ",\"reviews\":[");
+    if (reviews_buf.buf)
+        sb_putn(out, reviews_buf.buf, reviews_buf.len);
+    sb_free(&reviews_buf);
     sb_putc(out, ']');
     if (with_refreshed) {
         sb_puts(out, ",\"refreshed_at_ms\":");
@@ -1350,6 +1378,7 @@ typedef struct {
 typedef struct {
     strbuf entries;
     bool first;
+    bool budget_truncated;
     uint64_t filtered_total, offset, limit;
     const char *status_filter;
     size_t status_len;
@@ -1446,10 +1475,23 @@ static void hist_consider(hist_sink *sink, const hist_entry *entry) {
     uint64_t index = sink->filtered_total++;
     if (index < sink->offset || index - sink->offset >= sink->limit)
         return;
+    /* Byte budget: serialize into a temp first so an oversized entry
+     * (e.g. a very large locking script) truncates the page explicitly
+     * instead of overflowing the response frame cap. */
+    strbuf one = {0};
+    sb_history_entry(&one, entry);
+    size_t need = one.len + (!sink->first ? 1 : 0);
+    if (sink->entries.len + need + 256 > WALLET_OPERATOR_RESULT_BUDGET) {
+        sink->budget_truncated = true;
+        sb_free(&one);
+        return;
+    }
     if (!sink->first)
         sb_putc(&sink->entries, ',');
     sink->first = false;
-    sb_history_entry(&sink->entries, entry);
+    if (one.buf)
+        sb_putn(&sink->entries, one.buf, one.len);
+    sb_free(&one);
 }
 
 /* Parses a RECORD_PENDING record (origin blob, fee, proofs, input kinds). */
@@ -1573,12 +1615,62 @@ static bool handle_refresh(const op_request *request, wallet_operator_state *sta
 
 static bool handle_grants_list(const op_request *request, const wallet_operator_host *host,
                                strbuf *result, const char **code, const char **message) {
-    if (!no_params(request, code, message))
-        return false;
+    /* Paged grants (P2 fix): offset/limit params plus the shared byte
+     * budget, so arbitrarily many saved origins can never overflow the
+     * response frame. `truncated` means more grants exist beyond this
+     * page (by offset/limit or by the byte budget). */
+    uint64_t offset = 0, limit = 200;
+    const op_param *param;
+    if ((param = find_param(request, "offset")) != NULL) {
+        if (param->kind != OP_PARAM_INT || param->overflow || param->num < 0) {
+            *code = "invalid_argument";
+            *message = "offset must be a non-negative integer.";
+            return false;
+        }
+        offset = (uint64_t)param->num;
+    }
+    if ((param = find_param(request, "limit")) != NULL) {
+        if (param->kind != OP_PARAM_INT) {
+            *code = "invalid_argument";
+            *message = "limit must be an integer.";
+            return false;
+        }
+        int64_t value = param->num;
+        if (param->overflow)
+            value = INT64_MAX;
+        limit = value < 1 ? 1 : value > 500 ? 500 : (uint64_t)value;
+    }
     strlist grants = {0};
     collect_grants(host->directory, &grants);
-    sb_puts(result, "{\"grants\":");
-    sb_strlist(result, &grants);
+    sb_puts(result, "{\"grants\":[");
+    uint64_t emitted = 0;
+    bool truncated = false;
+    for (uint64_t i = offset; i < grants.len && emitted < limit; ++i) {
+        strbuf one = {0};
+        sb_put_json(&one, grants.items[i]);
+        size_t need = one.len + (emitted ? 1 : 0);
+        if (result->len + need + 256 > WALLET_OPERATOR_RESULT_BUDGET) {
+            truncated = true;
+            sb_free(&one);
+            break;
+        }
+        if (emitted)
+            sb_putc(result, ',');
+        if (one.buf)
+            sb_putn(result, one.buf, one.len);
+        sb_free(&one);
+        ++emitted;
+    }
+    if (offset + emitted < grants.len)
+        truncated = true;
+    sb_puts(result, "],\"total\":");
+    sb_put_u64(result, grants.len);
+    sb_puts(result, ",\"offset\":");
+    sb_put_u64(result, offset);
+    sb_puts(result, ",\"limit\":");
+    sb_put_u64(result, limit);
+    sb_puts(result, ",\"truncated\":");
+    sb_put_bool(result, truncated);
     sb_putc(result, '}');
     strlist_free(&grants);
     return true;
@@ -1799,7 +1891,7 @@ static bool handle_history(const op_request *request, const wallet_operator_host
     sb_puts(result, ",\"limit\":");
     sb_put_u64(result, limit);
     sb_puts(result, ",\"truncated\":");
-    sb_put_bool(result, truncated);
+    sb_put_bool(result, truncated || sink.budget_truncated);
     sb_puts(result, ",\"entries\":");
     if (sink.entries.buf)
         sb_putn(result, sink.entries.buf, sink.entries.len);

@@ -79,6 +79,10 @@ struct bw_conn_state {
     bw_client *client;
     guint64 generation;
     GCancellable *snapshot_cancel;
+    GCancellable *grants_cancel;
+    gboolean grants_inflight;
+    guint grants_total;
+    gboolean grants_truncated;
     GCancellable *history_cancel;
     GCancellable *op_cancel;
     GCancellable *dialog_cancel;
@@ -117,11 +121,13 @@ typedef struct {
     bw_conn_action action;
     gchar *origin;
     gchar *ticket;
-    GPtrArray *accum; /* history chain: bw_history_entry* copies */
+    GPtrArray *accum;        /* history chain: bw_history_entry* copies */
+    GPtrArray *grants_accum; /* grants paging chain: gchar* copies */
     guint scanned;
     guint offset;
 } bw_op_ctx;
 
+static void start_grants_fetch(bw_conn_state *state);
 static void internal_refresh(bw_conn_state *state, gboolean manual);
 static void render_all_sections(bw_conn_state *state);
 static void render_reviews_section(bw_conn_state *state);
@@ -174,6 +180,8 @@ static void ctx_free(bw_op_ctx *ctx) {
     g_free(ctx->ticket);
     if (ctx->accum != NULL)
         bw_conn_ptr_array_free_full(ctx->accum, (GDestroyNotify)bw_history_entry_free);
+    if (ctx->grants_accum != NULL)
+        bw_conn_ptr_array_free_full(ctx->grants_accum, g_free);
     g_free(ctx);
 }
 
@@ -205,6 +213,7 @@ static void state_free(gpointer data) {
         g_hash_table_destroy(state->decided_origins);
     g_free(state->selected_ticket);
     g_clear_object(&state->snapshot_cancel);
+    g_clear_object(&state->grants_cancel);
     g_clear_object(&state->history_cancel);
     g_clear_object(&state->op_cancel);
     g_clear_object(&state->dialog_cancel);
@@ -605,6 +614,18 @@ static void render_grants_section(bw_conn_state *state) {
     if (!state->has_snapshot) {
         render_placeholder(state->grants_box, not_loaded_text(state));
         return;
+    }
+    if (state->grants_truncated) {
+        gchar *note =
+            g_strdup_printf("Showing first %u of %u saved grants (wallet paged the "
+                            "list)%s.",
+                            state->grants != NULL ? state->grants->len : 0, state->grants_total,
+                            state->grants_inflight ? " — loading the rest" : "");
+        GtkWidget *note_label = gtk_label_new(note);
+        gtk_label_set_xalign(GTK_LABEL(note_label), 0.0f);
+        gtk_label_set_wrap(GTK_LABEL(note_label), TRUE);
+        gtk_box_append(GTK_BOX(state->grants_box), note_label);
+        g_free(note);
     }
     if (state->grants == NULL || state->grants->len == 0) {
         render_placeholder(state->grants_box, "No saved grants.");
@@ -1354,6 +1375,8 @@ static void on_snapshot(bw_client *client, gboolean ok, const gchar *code, const
                 g_ptr_array_add(state->reviews, copy);
         }
     }
+    state->grants_total = snapshot->grants_total;
+    state->grants_truncated = snapshot->grants_truncated;
     state->has_snapshot = TRUE;
     if (state->selected_ticket != NULL && find_review_index(state, state->selected_ticket) < 0) {
         g_free(state->selected_ticket);
@@ -1362,9 +1385,88 @@ static void on_snapshot(bw_client *client, gboolean ok, const gchar *code, const
     prune_decided_origins(state);
     set_snapshot_error(state, NULL);
     render_all_sections(state);
+    /* Paged grants: fetch the remaining pages into the same section
+     * instead of leaving the first page looking complete. */
+    start_grants_fetch(state);
 
     bw_snapshot_free((bw_snapshot *)snapshot);
     ctx_free(ctx);
+}
+
+/* ---- paged grants fetch (snapshot grants may be byte-budget truncated) ---- */
+
+static void on_grants_page(bw_client *client, gboolean ok, const gchar *code, const gchar *message,
+                           const bw_grants_page *page, gpointer user) {
+    bw_op_ctx *ctx = (bw_op_ctx *)user;
+    bw_conn_state *state = ctx_state(ctx);
+    guint i;
+    (void)client;
+    (void)code;
+    (void)message;
+    if (state == NULL) {
+        bw_grants_page_free((bw_grants_page *)page);
+        ctx_free(ctx);
+        return;
+    }
+    if (!ok || page == NULL) {
+        state->grants_inflight = FALSE; /* snapshot first page stays shown */
+        bw_grants_page_free((bw_grants_page *)page);
+        ctx_free(ctx);
+        return;
+    }
+    if (ctx->grants_accum == NULL)
+        ctx->grants_accum = g_ptr_array_new();
+    if (page->grants != NULL) {
+        for (i = 0; i < page->grants->len; i++)
+            g_ptr_array_add(ctx->grants_accum,
+                            g_strdup((const gchar *)g_ptr_array_index(page->grants, i)));
+    }
+    gboolean more = page->truncated && page->grants != NULL && page->grants->len > 0 &&
+                    ctx->grants_accum->len < page->total && ctx->grants_accum->len < 20000;
+    guint total = page->total;
+    bw_grants_page_free((bw_grants_page *)page);
+    if (more) {
+        bw_op_ctx *next = ctx_new(state->root, state);
+        next->grants_accum = g_steal_pointer(&ctx->grants_accum);
+        g_clear_object(&state->grants_cancel);
+        state->grants_cancel = g_cancellable_new();
+        next->cancellable = state->grants_cancel;
+        guint offset = next->grants_accum->len;
+        ctx_free(ctx);
+        bw_client_grants(state->client, state->grants_cancel, offset, 500, on_grants_page, next);
+        return;
+    }
+    state->grants_inflight = FALSE;
+    if (ctx->grants_accum != NULL) {
+        if (state->grants != NULL)
+            bw_conn_ptr_array_free_full(state->grants, g_free);
+        state->grants = g_steal_pointer(&ctx->grants_accum);
+    }
+    state->grants_total = total;
+    state->grants_truncated = FALSE;
+    render_grants_section(state);
+    ctx_free(ctx);
+}
+
+static void start_grants_fetch(bw_conn_state *state) {
+    bw_op_ctx *ctx;
+    guint i;
+    if (state == NULL || state->client == NULL || state->grants_inflight ||
+        !state->grants_truncated)
+        return;
+    ctx = ctx_new(state->root, state);
+    ctx->grants_accum = g_ptr_array_new();
+    if (state->grants != NULL) {
+        for (i = 0; i < state->grants->len; i++)
+            g_ptr_array_add(ctx->grants_accum,
+                            g_strdup((const gchar *)g_ptr_array_index(state->grants, i)));
+    }
+    g_clear_object(&state->grants_cancel);
+    state->grants_cancel = g_cancellable_new();
+    ctx->cancellable = state->grants_cancel;
+    state->grants_inflight = TRUE;
+    bw_client_grants(state->client, state->grants_cancel, ctx->grants_accum->len, 500,
+                     on_grants_page, ctx);
 }
 
 static void start_snapshot_fetch(bw_conn_state *state) {
@@ -1494,6 +1596,8 @@ static void on_root_destroy(GtkWidget *widget, gpointer user) {
         return;
     state->generation++;
     cancel_cancellable(state->snapshot_cancel);
+    cancel_cancellable(state->grants_cancel);
+    state->grants_inflight = FALSE;
     cancel_cancellable(state->history_cancel);
     cancel_cancellable(state->op_cancel);
     cancel_cancellable(state->dialog_cancel);
@@ -1635,6 +1739,8 @@ void bw_connections_view_set_client(GtkWidget *view, bw_client *client) {
     changed = state->client != client;
     state->generation++;
     cancel_cancellable(state->snapshot_cancel);
+    cancel_cancellable(state->grants_cancel);
+    state->grants_inflight = FALSE;
     cancel_cancellable(state->history_cancel);
     cancel_cancellable(state->op_cancel);
     cancel_cancellable(state->dialog_cancel);
@@ -1652,6 +1758,8 @@ void bw_connections_view_set_client(GtkWidget *view, bw_client *client) {
         if (state->grants != NULL)
             bw_conn_ptr_array_free_full(state->grants, g_free);
         state->grants = NULL;
+        state->grants_total = 0;
+        state->grants_truncated = FALSE;
         if (state->reviews != NULL)
             bw_conn_ptr_array_free_full(state->reviews, (GDestroyNotify)bw_review_free);
         state->reviews = NULL;

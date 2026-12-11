@@ -103,7 +103,10 @@ Params: none. Result fields:
   ("synced"|"unknown"|"unavailable"), last_refresh_ms (number|null),
   discovery_configured, delivery_configured}`
 - `pending_origins`: `[{origin, expires_at_ms}]` live connection requests.
-- `grants`: `[origin, ...]` saved exact origins, sorted.
+- `grants`: `[origin, ...]` saved exact origins, sorted (first page only
+  when the byte budget truncates it; see the paged `grants` operation).
+- `grants_total`, `grants_truncated`: total saved-grant count and whether
+  the embedded `grants` page was truncated by the byte budget.
 - `reviews`: live native reviews (schema below).
 
 ### refresh
@@ -133,10 +136,21 @@ Deduplication across kinds is the GUI's display concern; the projection does
 not invent cross-kind identity beyond `id`.
 
 ### grants
-Params: none. Result `{grants:[origin, ...]}` — the same sorted saved-grant
-list embedded in `snapshot`, for callers that need only the grants. (Frozen
-by the lead at integration: lane 2 shipped this op and the fake implements
-it; it is read-only and adds no authority.)
+Params: `{offset=0, limit=200}` (limit clamped to 1..500). Result
+`{grants:[origin, ...], total, offset, limit, truncated}` — one page of the
+same sorted saved-grant list embedded in `snapshot`. `truncated:true` means
+more grants exist beyond this page. (Frozen by the lead at integration:
+lane 2 shipped this op and the fake implements it; it is read-only and adds
+no authority.)
+
+Byte budget (all list-bearing results): the endpoint builds `snapshot`,
+`history`, and `grants` results to at most 248000 bytes of result JSON
+(frame cap 262144 including envelope/id). `snapshot.grants` is therefore
+only the first page when the list is large, accompanied by
+`grants_total` and `grants_truncated:true` in the snapshot; the rest is
+fetched through paged `grants` calls. History pages truncate explicitly
+(`truncated:true`) when an entry would exceed the budget. A valid response
+must never exceed the frame cap.
 
 ### grant / revoke / deny_origin
 - `grant {origin}`: validates the exact origin with the endpoint's existing

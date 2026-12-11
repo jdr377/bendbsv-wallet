@@ -112,7 +112,11 @@ typedef struct {
     gboolean discovery_configured;
     gboolean delivery_configured;
     GPtrArray *pending_origins; /* bw_pending_origin* */
-    GPtrArray *grants;          /* gchar* */
+    GPtrArray *grants;          /* gchar*; first page only when truncated */
+    guint grants_total;         /* total saved grants (grants->len when the
+                                   endpoint did not supply a total) */
+    gboolean grants_truncated;  /* snapshot grants were byte-budget paged;
+                                   fetch the rest via bw_client_grants */
     GPtrArray *reviews;         /* bw_review* */
 } bw_snapshot;
 void bw_snapshot_free(bw_snapshot *snapshot);
@@ -150,6 +154,15 @@ typedef struct {
 void bw_history_page_free(bw_history_page *page);
 
 typedef struct {
+    guint total;
+    guint offset;
+    guint limit;
+    gboolean truncated; /* more grants exist beyond this page */
+    GPtrArray *grants;  /* gchar* exact origins, sorted */
+} bw_grants_page;
+void bw_grants_page_free(bw_grants_page *page);
+
+typedef struct {
     gchar *origin; /* nullable */
     gchar *ticket; /* nullable */
     gchar *target; /* nullable: "dapp"|"operator" */
@@ -176,6 +189,8 @@ typedef void (*bw_snapshot_cb)(bw_client *client, gboolean ok, const gchar *code
                                const gchar *message, const bw_snapshot *snapshot, gpointer user);
 typedef void (*bw_history_cb)(bw_client *client, gboolean ok, const gchar *code,
                               const gchar *message, const bw_history_page *page, gpointer user);
+typedef void (*bw_grants_cb)(bw_client *client, gboolean ok, const gchar *code,
+                             const gchar *message, const bw_grants_page *page, gpointer user);
 typedef void (*bw_op_result_cb)(bw_client *client, gboolean ok, const gchar *code,
                                 const gchar *message, const bw_op_result *result, gpointer user);
 typedef void (*bw_review_cb)(bw_client *client, gboolean ok, const gchar *code,
@@ -203,6 +218,10 @@ void bw_client_refresh(bw_client *client, GCancellable *cancellable, bw_snapshot
 void bw_client_history(bw_client *client, GCancellable *cancellable, guint offset, guint limit,
                        const gchar *status, const gchar *txid_substring, bw_history_cb cb,
                        gpointer user);
+/* Paged exact-origin grants (snapshot carries only the first page when
+ * the list is large). */
+void bw_client_grants(bw_client *client, GCancellable *cancellable, guint offset, guint limit,
+                      bw_grants_cb cb, gpointer user);
 void bw_client_grant(bw_client *client, GCancellable *cancellable, const gchar *origin,
                      bw_op_result_cb cb, gpointer user);
 void bw_client_revoke(bw_client *client, GCancellable *cancellable, const gchar *origin,

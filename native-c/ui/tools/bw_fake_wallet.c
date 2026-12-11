@@ -450,8 +450,10 @@ static gchar *snapshot_json(fake_state *state) {
             g_string_append_c(out, ',');
         append_json_escaped(out, g_ptr_array_index(sorted, i));
     }
+    guint grants_total = sorted->len;
     g_ptr_array_free(sorted, TRUE);
-    g_string_append(out, "],\"reviews\":[");
+    g_string_append_printf(out, "],\"grants_total\":%u,\"grants_truncated\":false,\"reviews\":[",
+                           grants_total);
     for (guint i = 0; i < state->reviews->len; i++) {
         if (i > 0)
             g_string_append_c(out, ',');
@@ -463,19 +465,24 @@ static gchar *snapshot_json(fake_state *state) {
     return g_string_free(out, FALSE);
 }
 
-static gchar *grants_json(fake_state *state) {
+static gchar *grants_json(fake_state *state, guint64 offset, guint64 limit) {
     GString *out = g_string_new("{\"grants\":[");
     GPtrArray *sorted = g_ptr_array_new();
     for (guint i = 0; i < state->grants->len; i++)
         g_ptr_array_add(sorted, g_ptr_array_index(state->grants, i));
     g_ptr_array_sort(sorted, compare_strings);
-    for (guint i = 0; i < sorted->len; i++) {
-        if (i > 0)
+    guint64 total = sorted->len;
+    guint64 emitted = 0;
+    for (guint64 i = offset; i < total && emitted < limit; i++, emitted++) {
+        if (emitted > 0)
             g_string_append_c(out, ',');
-        append_json_escaped(out, g_ptr_array_index(sorted, i));
+        append_json_escaped(out, g_ptr_array_index(sorted, (guint)i));
     }
     g_ptr_array_free(sorted, TRUE);
-    g_string_append(out, "]}");
+    g_string_append_printf(out,
+                           "],\"total\":%" G_GUINT64_FORMAT ",\"offset\":%" G_GUINT64_FORMAT
+                           ",\"limit\":%" G_GUINT64_FORMAT ",\"truncated\":%s}",
+                           total, offset, limit, (offset + emitted < total) ? "true" : "false");
     return g_string_free(out, FALSE);
 }
 
@@ -1068,7 +1075,19 @@ int main(int argc, char **argv) {
             reply_ok(id, result);
             g_free(result);
         } else if (g_strcmp0(op, "grants") == 0) {
-            gchar *result = grants_json(state);
+            gint64 offset_value = 0;
+            gint64 limit_value = 200;
+            if (!extract_int(line, "offset", &offset_value))
+                offset_value = 0;
+            if (!extract_int(line, "limit", &limit_value))
+                limit_value = 200;
+            if (offset_value < 0)
+                offset_value = 0;
+            if (limit_value < 1)
+                limit_value = 1;
+            if (limit_value > 500)
+                limit_value = 500;
+            gchar *result = grants_json(state, (guint64)offset_value, (guint64)limit_value);
             reply_ok(id, result);
             g_free(result);
         } else if (g_strcmp0(op, "grant") == 0) {

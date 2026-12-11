@@ -207,6 +207,14 @@ void bw_history_page_free(bw_history_page *page) {
     g_free(page);
 }
 
+void bw_grants_page_free(bw_grants_page *page) {
+    if (page == NULL)
+        return;
+    if (page->grants != NULL)
+        ptr_array_free_full(page->grants, g_free);
+    g_free(page);
+}
+
 void bw_op_result_free(bw_op_result *result) {
     if (result == NULL)
         return;

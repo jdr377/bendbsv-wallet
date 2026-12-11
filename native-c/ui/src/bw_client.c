@@ -39,6 +39,7 @@ typedef enum {
     BW_OP_SNAPSHOT,
     BW_OP_REFRESH,
     BW_OP_HISTORY,
+    BW_OP_GRANTS,
     BW_OP_GRANT,
     BW_OP_REVOKE,
     BW_OP_DENY_ORIGIN,
@@ -58,6 +59,7 @@ typedef union {
     bw_hello_cb hello;
     bw_snapshot_cb snapshot;
     bw_history_cb history;
+    bw_grants_cb grants;
     bw_op_result_cb op_result;
     bw_review_cb review;
 } bw_any_callback;
@@ -77,6 +79,12 @@ static bw_any_callback any_cb_snapshot(bw_snapshot_cb callback) {
 static bw_any_callback any_cb_history(bw_history_cb callback) {
     bw_any_callback result;
     result.history = callback;
+    return result;
+}
+
+static bw_any_callback any_cb_grants(bw_grants_cb callback) {
+    bw_any_callback result;
+    result.grants = callback;
     return result;
 }
 
@@ -640,6 +648,27 @@ static gboolean parse_snapshot_result(JsonObject *object, bw_snapshot **out) {
         bw_snapshot_free(snapshot);
         return FALSE;
     }
+    /* Optional paging fields (absent in older endpoints/fakes). */
+    snapshot->grants_total = snapshot->grants != NULL ? snapshot->grants->len : 0;
+    snapshot->grants_truncated = FALSE;
+    {
+        JsonNode *total_node = member_node(object, "grants_total");
+        JsonNode *trunc_node = member_node(object, "grants_truncated");
+        if (total_node != NULL) {
+            if (!node_is_int(total_node) || json_node_get_int(total_node) < 0) {
+                bw_snapshot_free(snapshot);
+                return FALSE;
+            }
+            snapshot->grants_total = (guint)json_node_get_int(total_node);
+        }
+        if (trunc_node != NULL) {
+            if (!node_is_bool(trunc_node)) {
+                bw_snapshot_free(snapshot);
+                return FALSE;
+            }
+            snapshot->grants_truncated = json_node_get_boolean(trunc_node);
+        }
+    }
     snapshot->protocol_version = (gint)protocol;
     snapshot->pending_origins = g_ptr_array_new();
     for (guint i = 0; i < json_array_get_length(pending); i++) {
@@ -740,6 +769,22 @@ static gboolean parse_history_result(JsonObject *object, bw_history_page **out) 
             return FALSE;
         }
         g_ptr_array_add(page->entries, entry);
+    }
+    *out = page;
+    return TRUE;
+}
+
+static gboolean parse_grants_result(JsonObject *object, bw_grants_page **out) {
+    bw_grants_page *page = g_new0(bw_grants_page, 1);
+    JsonArray *grants = req_array(object, "grants");
+    gboolean ok = req_uint(object, "total", &page->total) &&
+                  req_uint(object, "offset", &page->offset) &&
+                  req_uint(object, "limit", &page->limit) &&
+                  req_bool(object, "truncated", &page->truncated) && grants != NULL &&
+                  parse_string_array(grants, &page->grants);
+    if (!ok) {
+        bw_grants_page_free(page);
+        return FALSE;
     }
     *out = page;
     return TRUE;
@@ -886,6 +931,10 @@ static void invoke_callback_simple(bw_op_kind kind, bw_client *client, bw_any_ca
         if (callback.history != NULL)
             callback.history(client, FALSE, code, message, NULL, user);
         break;
+    case BW_OP_GRANTS:
+        if (callback.grants != NULL)
+            callback.grants(client, FALSE, code, message, NULL, user);
+        break;
     case BW_OP_SEND_DRAFT:
         if (callback.review != NULL)
             callback.review(client, FALSE, code, message, NULL, user);
@@ -948,6 +997,12 @@ static void invoke_waiter_detached(bw_waiter *waiter, gboolean ok, const gchar *
                 case BW_OP_HISTORY: {
                     bw_history_page *page = NULL;
                     parsed = parse_history_result(result, &page);
+                    payload = page;
+                    break;
+                }
+                case BW_OP_GRANTS: {
+                    bw_grants_page *page = NULL;
+                    parsed = parse_grants_result(result, &page);
                     payload = page;
                     break;
                 }
@@ -1014,6 +1069,13 @@ static void invoke_waiter_detached(bw_waiter *waiter, gboolean ok, const gchar *
                              (const bw_history_page *)payload, user);
         }
         break;
+    case BW_OP_GRANTS:
+        if (callback.grants != NULL) {
+            invoked = TRUE;
+            callback.grants(client, final_ok, final_code, final_message,
+                            (const bw_grants_page *)payload, user);
+        }
+        break;
     case BW_OP_SEND_DRAFT:
         if (callback.review != NULL) {
             invoked = TRUE;
@@ -1043,6 +1105,9 @@ static void invoke_waiter_detached(bw_waiter *waiter, gboolean ok, const gchar *
             break;
         case BW_OP_HISTORY:
             bw_history_page_free((bw_history_page *)payload);
+            break;
+        case BW_OP_GRANTS:
+            bw_grants_page_free((bw_grants_page *)payload);
             break;
         case BW_OP_SEND_DRAFT:
             bw_review_free((bw_review *)payload);
@@ -1643,6 +1708,8 @@ static const gchar *op_name_for_kind(bw_op_kind kind) {
         return "refresh";
     case BW_OP_HISTORY:
         return "history";
+    case BW_OP_GRANTS:
+        return "grants";
     case BW_OP_GRANT:
         return "grant";
     case BW_OP_REVOKE:
@@ -1980,6 +2047,16 @@ void bw_client_history(bw_client *client, GCancellable *cancellable, guint offse
     json_object_set_string_member(params, "txid", txid_substring != NULL ? txid_substring : "");
     (void)submit_request(client, BW_OP_HISTORY, op_name_for_kind(BW_OP_HISTORY), params,
                          default_timeout_for_kind(BW_OP_HISTORY), any_cb_history(cb), user,
+                         cancellable);
+}
+
+void bw_client_grants(bw_client *client, GCancellable *cancellable, guint offset, guint limit,
+                      bw_grants_cb cb, gpointer user) {
+    JsonObject *params = json_object_new();
+    json_object_set_int_member(params, "offset", (gint64)offset);
+    json_object_set_int_member(params, "limit", (gint64)limit);
+    (void)submit_request(client, BW_OP_GRANTS, op_name_for_kind(BW_OP_GRANTS), params,
+                         default_timeout_for_kind(BW_OP_GRANTS), any_cb_grants(cb), user,
                          cancellable);
 }
 

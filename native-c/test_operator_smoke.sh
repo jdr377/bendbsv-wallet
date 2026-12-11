@@ -187,6 +187,42 @@ try:
     check(history["limit"] == 200, "history limit clamped to 200")
     print("PASS history")
 
+    # P2 budget: 1,150 additional saved grants must never overflow the
+    # 262144-byte response frame. Snapshot paginates by budget and the
+    # grants operation pages explicitly.
+    grants_dir = os.path.join(profile, "approved-https")
+    check(os.path.isdir(grants_dir), "approved-https dir exists after earlier grant")
+    bulk_name = lambda i: ("a" * 60 + ".") * 3 + f"bulk{i:04d}." + "b" * 40 + ".example"
+    for i in range(1150):
+        fd = os.open(os.path.join(grants_dir, bulk_name(i)),
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+    counter += 1
+    frame = json.dumps({"id": f"bw-{counter}", "protocol": 1, "op": "snapshot", "params": {}})
+    proc.stdin.write(frame.encode() + b"\n")
+    proc.stdin.flush()
+    raw_line = proc.stdout.readline()
+    check(raw_line and len(raw_line) <= 262144 + 1,
+          f"snapshot frame within cap ({len(raw_line) if raw_line else 0} bytes)")
+    big_snap = json.loads(raw_line.decode())
+    check(big_snap.get("ok") is True, "big snapshot ok")
+    result = big_snap["result"]
+    check(result["grants_total"] == 1151, f"grants_total {result.get('grants_total')}")
+    check(result["grants_truncated"] is True, "snapshot grants truncated by budget")
+    check(0 < len(result["grants"]) < 1151, f"snapshot grants page {len(result['grants'])}")
+    page = ok_result(call("grants", {"offset": 1145, "limit": 200}), "grants last page")
+    check(page["total"] == 1151 and page["offset"] == 1145 and len(page["grants"]) == 6
+          and page["truncated"] is False, f"grants last page: {str(page)[:200]}")
+    page = ok_result(call("grants", {"offset": 0, "limit": 500}), "grants first page")
+    check(len(page["grants"]) == 500 and page["truncated"] is True, "grants first page truncated")
+    page = ok_result(call("grants", {"offset": 1151, "limit": 200}), "grants past end")
+    check(page["grants"] == [] and page["total"] == 1151 and page["truncated"] is False,
+          "grants past end empty")
+    # Clean up bulk grants so later checks see the small grant set.
+    for i in range(1150):
+        os.unlink(os.path.join(grants_dir, bulk_name(i)))
+    print("PASS grants paging + byte budget (1150 grants)")
+
     denied = send_raw("this is not json")
     check(denied["ok"] is False and denied["error"]["code"] == "malformed" and denied["id"] is None,
           f"malformed frame: {denied}")

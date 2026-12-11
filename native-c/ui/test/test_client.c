@@ -140,6 +140,22 @@ static void op_result_cb(bw_client *client, gboolean ok, const gchar *code, cons
     }
 }
 
+static void grants_cb(bw_client *client, gboolean ok, const gchar *code, const gchar *message,
+                      const bw_grants_page *page, gpointer user) {
+    (void)client;
+    Result *result = (Result *)user;
+    record_result(result, ok, code, message);
+    if (page != NULL) {
+        result->n1 = page->total;
+        result->count = page->grants != NULL ? page->grants->len : 0;
+        result->flag = page->truncated;
+        result->s1 = page->grants != NULL && page->grants->len > 0
+                         ? g_strdup((const gchar *)g_ptr_array_index(page->grants, 0))
+                         : NULL;
+        bw_grants_page_free((bw_grants_page *)page); /* caller-owned payload */
+    }
+}
+
 static void init_cb(gboolean ok, const gchar *code, const gchar *message, gint exit_code,
                     const gchar *stderr_tail, gpointer user) {
     Result *result = (Result *)user;
@@ -238,6 +254,7 @@ enum {
     D_WAIT_HISTORY,
     D_WAIT_CANCELLED,
     D_WAIT_GRANT,
+    D_WAIT_GRANTS,
     D_WAIT_SHUTDOWN,
     D_WAIT_EXITED,
     D_WAIT_INIT,
@@ -259,6 +276,7 @@ typedef struct {
     Result history;
     Result cancelled;
     Result grant;
+    Result grants;
     Result shutdown;
     Result init;
 } DirectCtx;
@@ -336,6 +354,18 @@ static gboolean tick_direct(gpointer user_data) {
             CHECK(ctx->grant.ok);
             CHECK(ctx->grant.flag); /* granted */
             CHECK(g_strcmp0(ctx->grant.s1, "https://example.invalid") == 0);
+            ctx->stage = D_WAIT_GRANTS;
+            bw_client_grants(ctx->client, NULL, 0, 2, grants_cb, &ctx->grants);
+        }
+        break;
+    case D_WAIT_GRANTS:
+        if (ctx->grants.called) {
+            /* Fake grants: 2 built-in + the one just granted = 3 total;
+             * limit 2 must page with truncated=true. */
+            CHECK(ctx->grants.ok);
+            CHECK(ctx->grants.n1 == 3);
+            CHECK(ctx->grants.count == 2);
+            CHECK(ctx->grants.flag);
             ctx->stage = D_WAIT_SHUTDOWN;
             bw_client_shutdown(ctx->client, NULL, op_result_cb, &ctx->shutdown);
         }
@@ -386,6 +416,7 @@ static void run_direct_fake(void) {
     result_reset(&ctx.history);
     result_reset(&ctx.cancelled);
     result_reset(&ctx.grant);
+    result_reset(&ctx.grants);
     result_reset(&ctx.shutdown);
     result_reset(&ctx.init);
     ctx.events.exit_status = -1;
@@ -438,6 +469,7 @@ static void run_direct_fake(void) {
     result_clear(&ctx.history);
     result_clear(&ctx.cancelled);
     result_clear(&ctx.grant);
+    result_clear(&ctx.grants);
     result_clear(&ctx.shutdown);
     result_clear(&ctx.init);
     g_free(ctx.events.last_log);
