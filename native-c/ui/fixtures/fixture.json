@@ -1,0 +1,56 @@
+{
+  "snapshot_result": "{\"protocol_version\":1,\"instance_id\":\"fixture-instance-1\",\"generated_at_ms\":1700000000000,\"profile_name\":\"fixture-file-profile\",\"network\":\"mainnet\",\"wallet_version\":\"fixture\",\"bridge_version\":\"operator/1\",\"balances\":{\"available\":true,\"confirmed_sats\":\"42\",\"pending_sats\":\"0\",\"spendable_sats\":\"42\",\"held_sats\":\"0\",\"reserved_sats\":\"0\",\"output_count\":1},\"health\":{\"tip_height\":\"900123\",\"tip_id\":\"900123ab900123ab900123ab900123ab900123ab900123ab900123ab900123ab\",\"sync_state\":\"synced\",\"last_refresh_ms\":null,\"discovery_configured\":true,\"delivery_configured\":true},\"pending_origins\":[],\"grants\":[\"https://app.example\"],\"reviews\":[]}",
+  "history_entries": [
+    {
+      "id": "outbox:0000000000000000000000000000000000000000000000000000000000000000",
+      "kind": "outbox",
+      "txid": "0000000000000000000000000000000000000000000000000000000000000000",
+      "vout": -1,
+      "status": "queued",
+      "satoshis": "1000",
+      "script_hex": "76a9147ad0369cf258be147ad0369cf258be147ad0369c88ac",
+      "basket": null,
+      "available": false,
+      "held": false,
+      "attempts": 0,
+      "retry_at_unix": 1700000000,
+      "time_unix": null,
+      "origin": "https://app.example",
+      "fee_sats": "250"
+    },
+    {
+      "id": "output:0000000000000000000000000000000000000000000000000000000000000007:1",
+      "kind": "output",
+      "txid": "0000000000000000000000000000000000000000000000000000000000000007",
+      "vout": 1,
+      "status": "confirmed",
+      "satoshis": "42",
+      "script_hex": "76a9148be147ad0369cf258be147ad0369cf258be147ad88ac",
+      "basket": "default",
+      "available": true,
+      "held": false,
+      "attempts": 0,
+      "retry_at_unix": null,
+      "time_unix": null,
+      "origin": null,
+      "fee_sats": null
+    },
+    {
+      "id": "output:0000000000000000000000000000000000000000000000000000000000000008:2",
+      "kind": "output",
+      "txid": "0000000000000000000000000000000000000000000000000000000000000008",
+      "vout": 2,
+      "status": "held",
+      "satoshis": null,
+      "script_hex": "76a914f258be147ad0369cf258be147ad0369cf258be1488ac",
+      "basket": null,
+      "available": false,
+      "held": true,
+      "attempts": 0,
+      "retry_at_unix": null,
+      "time_unix": null,
+      "origin": null,
+      "fee_sats": null
+    }
+  ]
+}
