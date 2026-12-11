@@ -880,6 +880,16 @@ export declare class WalletRuntime {
     Promise<{ reference: string; txids: string[] }>;
   retainProtectedBatch(options: { reference: string; roots: string[]; children: Uint8Array[]; beef: Uint8Array; origin?: string }):
     Promise<{ reference: string; txids: string[] }>;
+  prepareProtectedBatchChild(options: {
+    batchReference: string; reference: string; roots?: string[]; draftTx: Uint8Array; beef?: Uint8Array; origin?: string;
+  }): Promise<{ batchReference: string; reference: string; signableTransaction: Uint8Array; inputBeef: Uint8Array;
+    protectedRoots: NonNullable<ApprovalRequest['protectedRoots']> }>;
+  signProtectedBatchChild(options: {
+    batchReference: string; reference: string; callerSpends?: Array<{ inputIndex: number; unlockingScript: Uint8Array }>;
+    noSend?: true; sendWith?: []; origin?: string;
+  }): Promise<{ batchReference: string; reference: string; txidHex: string; signedTx: Uint8Array; atomicBeef: Uint8Array;
+    protectedRoots: NonNullable<ApprovalRequest['protectedRoots']> }>;
+  abortProtectedBatchChild(options: { batchReference: string; reference: string; origin?: string }): Promise<void>;
   publishProtectedBatch(options: { reference: string; sendWith: string[]; beef?: Uint8Array; origin?: string; delayed?: boolean }):
     ReturnType<WalletRuntime['publishProtectedPayments']>;
   publishProtectedPayments(options: { sendWith: string[]; origin?: string; delayed?: boolean }): Promise<{

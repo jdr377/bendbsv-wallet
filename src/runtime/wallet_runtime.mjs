@@ -832,6 +832,18 @@ export class WalletRuntime {
     return this.protectedPayments.retainBatch(options);
   }
 
+  prepareProtectedBatchChild(options) {
+    return this.protectedPayments.prepareChild(options);
+  }
+
+  signProtectedBatchChild(options) {
+    return this.protectedPayments.signChild(options);
+  }
+
+  abortProtectedBatchChild(options) {
+    return this.protectedPayments.abortChild(options);
+  }
+
   publishProtectedBatch(options) {
     return this.protectedPayments.publishBatch(options);
   }

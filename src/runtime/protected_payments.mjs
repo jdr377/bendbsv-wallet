@@ -32,6 +32,15 @@ function txidOf(tx) {
   return bytesToHex(requireOk(consumer.hash256(tx), 'protected transaction ID').digest);
 }
 
+function validChildReference(reference) {
+  return typeof reference === 'string' && Boolean(reference) && reference !== '__proto__';
+}
+
+function validChildReferences(references) {
+  return references === undefined || (Array.isArray(references) &&
+    references.every(validChildReference) && new Set(references).size === references.length);
+}
+
 export class ProtectedPayments {
   constructor(runtime) {
     this.runtime = runtime;
@@ -71,6 +80,9 @@ export class ProtectedPayments {
     });
     const batches = Object.entries(snapshot.metadata?.[BATCH_KEY] ?? {})
       .filter(([, batch]) => batch.roots.length && batch.origin === origin && batch.roots.every((reference) => refs.includes(reference)));
+    if (batches.some(([, batch]) => batch.pendingChild)) {
+      throw new WalletError('outpoint-reserved', 'complete or abort the pending batch child before syncing its batch');
+    }
     const stateHex = bytesToHex(wallet.encodeWalletState({ ...wallet.emptyWalletState(), outputs }));
     const plaintext = new TextEncoder().encode(JSON.stringify({
       schema: SYNC_SCHEMA, profileIndex: rt.profileIndex, network: rt.network, origin, stateHex, records, batches,
@@ -192,7 +204,8 @@ export class ProtectedPayments {
           peer?.origin !== origin || !Array.isArray(peer.roots) || !peer.roots.length || peer.roots.length > 16 ||
           new Set(peer.roots).size !== peer.roots.length ||
           peer.roots.some((root) => !rootReferences.has(root) || !records[root]?.batch) ||
-          !Array.isArray(peer.children) || !peer.children.length || peer.children.length > 48) {
+          !Array.isArray(peer.children) || peer.children.length > 48 || peer.pendingChild !== undefined ||
+          !validChildReferences(peer.childReferences) || (!peer.children.length && !peer.childReferences?.length)) {
         throw new WalletError('invalid-format', 'invalid protected sync batch');
       }
       seen.add(reference);
@@ -205,6 +218,8 @@ export class ProtectedPayments {
         throw new WalletError('invalid-format', 'invalid foreign protected sync members');
       }
       const local = Object.hasOwn(batches, reference) ? batches[reference] : undefined;
+      if (local?.pendingChild) throw new WalletError('outpoint-reserved', 'the local protected batch has a pending child');
+      const childReferences = [...new Set([...(local?.childReferences ?? []), ...(peer.childReferences ?? [])])];
       if ((local && (local.origin !== origin || !sameList(local.roots, peer.roots) || !sameList(local.children, peer.children) ||
           JSON.stringify(local.foreign) !== JSON.stringify(foreign))) ||
           Object.entries(batches).some(([key, batch]) => key !== reference && batch.roots.some((root) => peer.roots.includes(root)))) {
@@ -225,6 +240,7 @@ export class ProtectedPayments {
       }
       const merged = { origin, roots: peer.roots, children: peer.children, beefHex: local?.beefHex ?? peer.beefHex,
         ...(foreign ? { foreign } : {}),
+        ...(childReferences.length ? { childReferences } : {}),
       };
       if (peer.intent) {
         const readIntent = (intent) => {
@@ -305,8 +321,17 @@ export class ProtectedPayments {
     for (const batch of Object.values(saved.batches)) {
       if (!batch || !Array.isArray(batch.roots) || !Array.isArray(batch.children) || !isHex(batch.beefHex) ||
           batch.roots.some((reference) => !Object.hasOwn(saved.records, reference) || saved.records[reference].origin !== batch.origin) ||
-          batch.children.some((bytes) => !isHex(bytes))) {
+          batch.children.some((bytes) => !isHex(bytes)) || !validChildReferences(batch.childReferences)) {
         throw new WalletError('invalid-format', 'invalid protected backup batch');
+      }
+      if (batch.pendingChild !== undefined) {
+        const draft = batch.pendingChild;
+        if (!draft || !validChildReference(draft.reference) || batch.childReferences?.includes(draft.reference) ||
+            batch.foreign || batch.intent || !batch.roots.length ||
+            !isHex(draft.draftHex) || !isHex(draft.commitment) || draft.commitment.length !== 64 ||
+            txidOf(hexToBytes(draft.draftHex)) !== draft.commitment) {
+          throw new WalletError('invalid-format', 'invalid protected backup child draft');
+        }
       }
       for (const child of batch.children) protectedIds.add(txidOf(hexToBytes(child)));
       for (const parent of batch.foreign?.ancestors ?? []) protectedIds.add(txidOf(hexToBytes(parent)));
@@ -1043,6 +1068,136 @@ export class ProtectedPayments {
     return { reference, txids: ids };
   }
 
+  async childSigningPlan(snapshot, batch, draft, beef, completion = {}) {
+    const rt = this.runtime;
+    const roots = this.localBatchRoots(snapshot, batch);
+    const plan = requireOk(wallet.planProtectedChildSigning({
+      state: snapshot.stateBytes, rootRecords: roots.map(({ recordBytes }) => recordBytes),
+      children: batch.children.map(hexToBytes), draftTx: draft, heldScript: rt._getFundingLockScript(),
+      beef, spv: await rt.chain.getSpvOptions('beef', { beefBytes: beef }),
+      ...await this.clock(), ...completion,
+    }), 'validate protected child signing');
+    const inherited = new Set(plan.rootIds.map(bytesToHex));
+    const protectedRoots = roots.filter(({ txidHex }) => inherited.has(txidHex)).map(({ txidHex, mode, deadline }) => ({
+      txidHex, mode, deadline, foreign: false,
+    }));
+    return { ...plan, protectedRoots, totalInputSatoshis: plan.sources.reduce((sum, source) => sum + source.satoshis, 0n) };
+  }
+
+  async prepareChild({ batchReference, reference, roots, draftTx, beef, origin = this.runtime.defaultOrigin }) {
+    const rt = this.runtime;
+    if (!this.timer) throw new WalletError('missing-dependency', 'start the protected-payment monitor before preparing a batch child');
+    if (![batchReference, reference].every(validChildReference) ||
+        !(draftTx instanceof Uint8Array) || (beef !== undefined && !(beef instanceof Uint8Array))) {
+      throw new WalletError('bad-argument', 'invalid protected child draft');
+    }
+    const snapshot = await rt.refreshChainEvidence();
+    const batches = snapshot.metadata?.[BATCH_KEY] ?? {};
+    let batch = Object.hasOwn(batches, batchReference) ? batches[batchReference] : null;
+    if (batch) {
+      if (batch.origin !== origin) throw new WalletError('permission-denied', 'protected batch origin');
+      if (roots !== undefined || batch.foreign || batch.intent || batch.pendingChild || batch.children.length >= 48) {
+        throw new WalletError('invalid-transition', 'protected batch cannot accept a new draft');
+      }
+      if (batch.childReferences?.includes(reference)) throw new WalletError('duplicate-reference', 'protected child reference was already used');
+      beef ??= hexToBytes(batch.beefHex);
+    } else {
+      if (!Array.isArray(roots) || !roots.length || roots.length > 16 || new Set(roots).size !== roots.length ||
+          roots.some((root) => typeof root !== 'string') || !beef) {
+        throw new WalletError('bad-argument', 'a new signable batch requires owned root references and BEEF');
+      }
+      if (Object.values(batches).some((other) => other.roots.some((root) => roots.includes(root)))) {
+        throw new WalletError('outpoint-reserved', 'protected root already belongs to a retained batch');
+      }
+      batch = { origin, roots: [...roots], children: [] };
+    }
+    for (const root of this.localBatchRoots(snapshot, batch)) beef = await this.addLocalRootEvidence(root, beef);
+    for (const parent of batch.children) beef = this.addGraphMember(beef, hexToBytes(parent));
+    const checked = await this.childSigningPlan(snapshot, batch, draftTx, beef);
+    const { outpoints } = requireOk(consumer.txInputOutpoints(draftTx), 'read protected child inputs');
+    await this.requireUnspent(outpoints);
+    await rt._requireApproval({ origin, action: 'createPayment', satoshis: checked.totalInputSatoshis, protectedRoots: checked.protectedRoots });
+    const saved = {
+      ...batch, beefHex: bytesToHex(beef),
+      pendingChild: { reference, draftHex: bytesToHex(draftTx), commitment: bytesToHex(checked.commitment) },
+    };
+    await rt.store.commitCas(snapshot.version, snapshot.stateBytes, [], {
+      ...snapshot.metadata, [BATCH_KEY]: { ...batches, [batchReference]: saved },
+    });
+    return { batchReference, reference, signableTransaction: draftTx.slice(), inputBeef: beef, protectedRoots: checked.protectedRoots };
+  }
+
+  async signChild({ batchReference, reference, callerSpends = [], noSend = true, sendWith = [], origin = this.runtime.defaultOrigin }) {
+    const rt = this.runtime;
+    if (noSend !== true || !Array.isArray(sendWith) || sendWith.length || !Array.isArray(callerSpends)) {
+      throw new WalletError('bad-argument', 'protected child signing requires noSend and carries no publication request');
+    }
+    const snapshot = await rt.refreshChainEvidence();
+    const batches = snapshot.metadata?.[BATCH_KEY] ?? {};
+    const batch = Object.hasOwn(batches, batchReference) && batches[batchReference];
+    if (!batch || batch.origin !== origin) throw new WalletError('permission-denied', 'protected batch origin');
+    if (!batch.pendingChild || batch.pendingChild.reference !== reference) {
+      throw new WalletError('invalid-transition', 'protected child is no longer signable');
+    }
+    const draftTx = hexToBytes(batch.pendingChild.draftHex);
+    const beef = hexToBytes(batch.beefHex);
+    const checked = await this.childSigningPlan(snapshot, batch, draftTx, beef);
+    if (bytesToHex(checked.commitment) !== batch.pendingChild.commitment) {
+      throw new WalletError('invalid-format', 'protected child draft does not match its commitment');
+    }
+    if (callerSpends.length !== checked.sources.length - 1 ||
+        new Set(callerSpends.map((spend) => spend?.inputIndex)).size !== callerSpends.length ||
+        callerSpends.some((spend) => !Number.isInteger(spend?.inputIndex) || spend.inputIndex < 1 ||
+          spend.inputIndex >= checked.sources.length || !(spend.unlockingScript instanceof Uint8Array) || spend.sequenceNumber != null)) {
+      throw new WalletError('bad-argument', 'supply one script for each caller input and leave wallet input zero withheld');
+    }
+    await rt._requireApproval({ origin, action: 'createPayment', satoshis: checked.totalInputSatoshis, protectedRoots: checked.protectedRoots });
+    const { outpoints } = requireOk(consumer.txInputOutpoints(draftTx), 'read protected child inputs');
+    await this.requireUnspent(outpoints);
+    const held = checked.sources[0];
+    const signature = requireOk(await rt.keys.signInput({
+      draftTx, inputIndex: 0, sourceSatoshis: held.satoshis, sourceLockingScript: held.lockingScript,
+      totalInputSatoshis: checked.totalInputSatoshis,
+    }), 'sign held protected child input');
+    await this.requireUnspent(outpoints);
+
+    const current = await rt.refreshChainEvidence();
+    const retained = current.metadata?.[BATCH_KEY] ?? {};
+    if (JSON.stringify(retained[batchReference]) !== JSON.stringify(batch)) {
+      throw new WalletError('invalid-transition', 'protected batch changed during signing');
+    }
+    const signed = await this.childSigningPlan(current, batch, draftTx, beef, {
+      commitment: hexToBytes(batch.pendingChild.commitment),
+      spends: [{ inputIndex: 0, unlockingScript: signature.unlockingScript }, ...callerSpends],
+    });
+    const delivery = this.delivery(signed.signedTx, beef);
+    const { pendingChild, ...history } = batch;
+    await rt.store.commitCas(current.version, current.stateBytes, [], {
+      ...current.metadata, [BATCH_KEY]: { ...retained, [batchReference]: {
+        ...history, children: [...batch.children, bytesToHex(signed.signedTx)],
+        childReferences: [...(batch.childReferences ?? []), reference],
+        beefHex: bytesToHex(this.addGraphMember(beef, signed.signedTx)),
+      } },
+    });
+    return { batchReference, reference, ...delivery, protectedRoots: signed.protectedRoots };
+  }
+
+  async abortChild({ batchReference, reference, origin = this.runtime.defaultOrigin }) {
+    const rt = this.runtime;
+    await rt._requireApproval({ origin, action: 'abortAction' });
+    const snapshot = await rt.store.load();
+    const batches = snapshot.metadata?.[BATCH_KEY] ?? {};
+    const batch = Object.hasOwn(batches, batchReference) && batches[batchReference];
+    if (!batch || batch.origin !== origin) throw new WalletError('permission-denied', 'protected batch origin');
+    if (batch.pendingChild?.reference !== reference) throw new WalletError('invalid-transition', 'protected child is no longer signable');
+    const { pendingChild, ...history } = batch;
+    await rt.store.commitCas(snapshot.version, snapshot.stateBytes, [], {
+      ...snapshot.metadata, [BATCH_KEY]: { ...batches, [batchReference]: {
+        ...history, childReferences: [...(batch.childReferences ?? []), reference],
+      } },
+    });
+  }
+
   async publishBatch({ reference, sendWith, beef, origin = this.runtime.defaultOrigin, delayed = false }) {
     const rt = this.runtime;
     if (!this.timer) throw new WalletError('missing-dependency', 'start the protected-payment monitor before publishing a batch');
@@ -1055,7 +1210,7 @@ export class ProtectedPayments {
     const batches = snapshot.metadata?.[BATCH_KEY] ?? {};
     const batch = Object.hasOwn(batches, reference) && batches[reference];
     if (!batch || batch.origin !== origin) throw new WalletError('permission-denied', 'protected batch origin');
-    if (batch.intent) throw new WalletError('outpoint-reserved', 'protected batch already has a publication intent');
+    if (batch.intent || batch.pendingChild) throw new WalletError('outpoint-reserved', 'protected batch has a publication intent or a pending child');
     const evidence = beef ?? hexToBytes(batch.beefHex);
     const closure = await this.batchPlan(snapshot, batch, sendWith, evidence);
     for (const member of closure) {

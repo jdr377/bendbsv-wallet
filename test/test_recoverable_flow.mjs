@@ -1660,4 +1660,90 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   }
 }
 
-console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok brc177_sync=ok brc177_batch_sync=ok brc177_fence=ok brc177_reclaim_reorg=ok brc177_cross_wallet=ok brc177_mixed_roots=ok browser_safe=ok');
+/* === BRC-177: A retained child draft withholds its signature across restart === */
+{
+  const sim = createSimChain({ policySatPerKb: 1000 });
+  const headers = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
+  const chain = createPeerChainProvider({ headerStore: headers, peer: sim.peer });
+  const custody = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '61') });
+  const target = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '62') });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bend-signable-child-'));
+  const filename = path.join(dir, 'wallet.json');
+  let signCalls = 0;
+  const keys = { ...custody, signInput(request) { signCalls++; return custody.signInput(request); } };
+  const open = (store = new FileCasStore(filename)) => new WalletRuntime({ store, keys, chain });
+  let runtime = open();
+  let stop = runtime.startProtectedPaymentMonitor({ intervalMs: 60000 });
+  const published = [];
+  const broadcast = sim.peer.broadcaster.broadcast;
+  sim.peer.broadcaster.broadcast = async (tx) => {
+    published.push(tx);
+    const result = broadcast(tx);
+    sim.mineTx(tx);
+    await headers.syncFrom(sim.peer.headerSync);
+    return result;
+  };
+  try {
+    const deposit = await runtime.createReceiveAddress();
+    const funding = buildFundingTx(0x92, [{ satoshis: 14000n, lockingScript: deposit.lockingScript }]);
+    const proved = sim.mineTx(funding.rawTx);
+    await headers.syncFrom(sim.peer.headerSync);
+    await runtime.internalizeDeposit({ atomicBeef: buildMinedAtomicBeef({ ...funding, bumpBytes: proved.bumpBytes }), index: deposit.index });
+    const root = await runtime.createProtectedPayment({
+      address: pubKeyToP2pkhAddress(keys.fundingPub, 'mainnet'), amountSatoshis: 1500n, reference: 'owned-root',
+      label: 'p nosend expiry seconds 300', batch: true,
+    });
+    const { beef } = await runtime.exportProtectedGraph({ reference: root.reference });
+    const address = pubKeyToP2pkhAddress(target.identityPub, 'mainnet');
+    const { lockingScript } = p2pkhAddressToLockingScript(address, { network: 'mainnet' });
+    const draftTx = concat(u32le(2), new Uint8Array([1]), consumer.hash256(root.signedTx).digest, u32le(0),
+      new Uint8Array([0]), u32le(0xffffffff), new Uint8Array([1]), u64le(1200n),
+      encodeVarInt(lockingScript.length), lockingScript, u32le(0));
+    const cancelled = { batchReference: 'child-batch', reference: 'cancelled-child' };
+    const signing = { ...cancelled, reference: 'kept-child' };
+    const selected = { references: [root.reference] };
+    const initialCalls = signCalls;
+    await runtime.prepareProtectedBatchChild({ ...cancelled, roots: [root.reference], draftTx, beef });
+    assert.equal(signCalls, initialCalls);
+    await assert.rejects(runtime.exportProtectedSync(selected), { status: 'outpoint-reserved' });
+    await runtime.abortProtectedBatchChild(cancelled);
+    const replica = open(new MemoryCasStore());
+    await replica.mergeProtectedSync({ envelope: await runtime.exportProtectedSync(selected) });
+    const stopReplica = replica.startProtectedPaymentMonitor({ intervalMs: 60000 });
+    try {
+      await assert.rejects(replica.prepareProtectedBatchChild({ ...cancelled, draftTx }), { status: 'duplicate-reference' });
+    } finally {
+      stopReplica();
+    }
+    const prepared = await runtime.prepareProtectedBatchChild({ ...signing, draftTx });
+    assert.deepEqual(prepared.signableTransaction, draftTx);
+    assert.equal(prepared.signableTransaction[41], 0);
+    assert.deepEqual(prepared.protectedRoots, [{ txidHex: root.txidHex, mode: root.mode, deadline: root.deadline, foreign: false }]);
+    assert.equal(signCalls, initialCalls);
+    assert.equal(published.length, 1);
+    await assert.rejects(runtime.publishProtectedBatch({ reference: signing.batchReference, sendWith: [root.txidHex] }),
+      { status: 'outpoint-reserved' });
+
+    stop();
+    runtime = open();
+    stop = runtime.startProtectedPaymentMonitor({ intervalMs: 60000 });
+    await assert.rejects(runtime.signProtectedBatchChild({ ...signing, noSend: false }), { status: 'bad-argument' });
+    await assert.rejects(runtime.signProtectedBatchChild({
+      ...signing, callerSpends: [{ inputIndex: 0, unlockingScript: new Uint8Array([1]) }],
+    }), { status: 'bad-argument' });
+    assert.equal(signCalls, initialCalls);
+    const signed = await runtime.signProtectedBatchChild(signing);
+    assert.equal(signCalls, initialCalls + 1);
+    assert.equal(published.length, 1);
+    const spv = await chain.getSpvOptions('atomic', { beefBytes: signed.atomicBeef });
+    assert.equal(consumer.verifySpvAtHeights(signed.atomicBeef, { ...spv, headers: spv.canonicalHeaders }).status, 'ok');
+    await assert.rejects(runtime.signProtectedBatchChild(signing), { status: 'invalid-transition' });
+    const graph = await runtime.exportProtectedGraph({ reference: signing.batchReference });
+    assert.deepEqual(graph.ancestors, [signed.signedTx]);
+  } finally {
+    stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok brc177_sync=ok brc177_batch_sync=ok brc177_fence=ok brc177_reclaim_reorg=ok brc177_cross_wallet=ok brc177_mixed_roots=ok brc177_signable_child=ok browser_safe=ok');
