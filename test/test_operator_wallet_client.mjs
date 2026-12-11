@@ -137,7 +137,7 @@ async function waitUntil(predicate, description, timeoutMs = 10000) {
 
 function startChrome() {
   const chrome = spawn(chromeBin, [
-    '--headless=new', '--no-first-run', '--disable-sync', '--remote-debugging-pipe',
+    '--headless=new', '--no-first-run', '--disable-sync', '--disable-gpu', '--remote-debugging-pipe',
     '--user-data-dir=' + path.join(temporary, 'chrome'), 'about:blank',
   ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: true });
   const pending = new Map();
@@ -475,11 +475,22 @@ try {
   function assertDraftReview(review) {
     assert.match(review.ticket, /^[0-9a-f]{36}$/);
     assert.equal(review.origin, first);
+    // The draft review must show EVERY draft output: the exact recipient
+    // outputs (amount + script) plus the exact change output, and the
+    // exact fee. (Lead integration fix: the original assertion omitted
+    // the change output that the fixture draft contains.)
     const amounts = (review.outputs ?? []).map((row) => String(row.satoshis)).sort();
-    const expected = desktop.recipients.map((row) => String(row.satoshis)).sort();
-    assert.deepEqual(amounts, expected, 'review outputs must be the exact createAction outputs');
-    assert.ok(typeof review.fee_sats === 'string' && /^\d+$/.test(review.fee_sats),
-      `review fee_sats must be a decimal string, got ${JSON.stringify(review.fee_sats)}`);
+    const expected = [...desktop.recipients.map((row) => String(row.satoshis)), String(desktop.change)].sort();
+    assert.deepEqual(amounts, expected, 'review outputs must be recipients + exact change');
+    for (const row of desktop.recipients) {
+      assert.ok((review.outputs ?? []).some((out) =>
+        String(out.satoshis) === String(row.satoshis) && out.script_hex === row.script),
+        `review must contain exact recipient ${row.satoshis} sats @ ${row.script}`);
+    }
+    assert.ok((review.outputs ?? []).some((out) =>
+      String(out.satoshis) === String(desktop.change) && out.script_hex === desktop.changeScript),
+      'review must contain exact change output');
+    assert.equal(review.fee_sats, String(desktop.fee), 'review fee must be the exact draft fee');
   }
 
   // 1) createAction draft, rejected via operator -> WalletClient rejects.
