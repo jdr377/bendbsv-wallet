@@ -3,12 +3,12 @@
 
 #include "wallet_actions.h"
 
-enum { RECORD_FUNDING = 1, RECORD_PENDING = 2, RECORD_OUTBOX = 3, RECORD_DELIVERY = 4 };
+enum { RECORD_FUNDING = 1, RECORD_PENDING = 2, RECORD_OUTBOX = 3, RECORD_DELIVERY = 4, RECORD_HELD_OWNER = 5 };
 
 typedef struct {
     bytes point, script, basket, tags, instructions, funding, spending;
     uint64_t satoshis;
-    bool available;
+    bool available, held;
 } wallet_output;
 
 typedef struct {

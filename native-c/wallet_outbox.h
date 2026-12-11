@@ -13,6 +13,8 @@ typedef struct {
 } wallet_delivery;
 
 void wallet_deliver(wallet_actions *wallet, wallet_delivery *delivery, const wallet_discovery *discovery);
+bool wallet_delivery_results(int directory, const wallet_delivery *delivery, const wallet_review *review,
+                             uint8_t *response);
 int native_wallet_queue(int directory, bool status);
 
 #endif

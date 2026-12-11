@@ -410,6 +410,7 @@ try {
 
   const broadcaster = directory + '/broadcast-fixture';
   const attempts = directory + '/attempts';
+  const failNext = directory + '/fail-next';
   native('python3', ['-c', [
     'import sys, pathlib',
     'p = pathlib.Path(sys.argv[1])',
@@ -422,6 +423,10 @@ try {
     'first = not p.exists()',
     'with p.open("a") as f:',
     '  print(sys.argv[1], sys.stdin.buffer.read().hex(), file=f)',
+    'fail = pathlib.Path(' + JSON.stringify(failNext) + ')',
+    'if fail.exists() and sys.argv[1] == fail.read_text():',
+    '  fail.unlink()',
+    '  sys.exit(75)',
     'sys.exit(75 if first else 0)',
   ].join('\n'));
   const deliveries = () => native(endpoint, ['delivery', walletDir]).split(/\r?\n/);
@@ -464,10 +469,59 @@ try {
   assert.deepEqual(native('cat', [attempts]).split(/\r?\n/), [queued[0], queued[0], queued[1]]);
   await firstPage(connect());
 
+  const hold = { ...create, outputs: [{ ...create.outputs[0], satoshis: 100 }],
+    options: { noSend: true, randomizeOutputs: false } };
+  const parent = await requestReview('createAction', hold, true, 'signing');
+  assert.ok(parent.value?.noSendChange?.[0], JSON.stringify(parent));
+  assert.equal(native(endpoint, ['queued', walletDir]), '');
+  assert.ok(deliveries().some((row) => row === parent.value.txid + ' held 0 0'));
+  const child = await requestReview('createAction', {
+    ...hold, outputs: [{ ...hold.outputs[0], satoshis: 90 }],
+    options: { ...hold.options, noSendChange: parent.value.noSendChange },
+  }, true, 'signing');
+  assert.ok(child.value?.txid, JSON.stringify(child));
+  assert.ok(deliveries().some((row) => row === child.value.txid + ' held 0 0'));
+  assert.equal(native(endpoint, ['queued', walletDir]), '');
+
+  assert.equal((await firstPage(invoke('listOutputs', { basket: 'change' }))).value.totalOutputs, 0);
+  await stopNativeService(service, walletDir);
+  ({ base: baseUrl } = await startNativeService(broadcaster));
+  await firstPage(connect());
+  assert.equal(native(endpoint, ['queued', walletDir]), '');
+  assert.ok(deliveries().some((row) => row === parent.value.txid + ' held 0 0'));
+
+  const batch = {
+    description: 'Publish the held parent and child',
+    options: { sendWith: [child.value.txid, parent.value.txid], acceptDelayedBroadcast: false },
+  };
+  const childOnly = (await firstPage(invoke('createAction', {
+    ...batch, options: { sendWith: [child.value.txid] },
+  })));
+  assert.equal(childOnly.error.code, 6);
+  await secondPage(connect());
+  assert.equal((await secondPage(invoke('createAction', batch))).error.code, 6);
+  assert.equal((await requestReview('createAction', batch, false, 'publication')).error.code, 1);
+  fixtureFile(failNext, child.value.txid);
+  const published = await requestReview('createAction', batch, true, 'publication');
+  assert.deepEqual(published.value, { sendWithResults: [
+    { txid: child.value.txid, status: 'failed' }, { txid: parent.value.txid, status: 'unproven' },
+  ] });
+  const recentAttempts = () => native('cat', [attempts]).split(/\r?\n/).slice(3);
+  const parentRaw = await firstPage('decodeTransaction(' + JSON.stringify(parent.value.tx) + ')');
+  const childRaw = await firstPage('decodeTransaction(' + JSON.stringify(child.value.tx) + ')');
+  assert.deepEqual(recentAttempts(), [parent.value.txid + ' ' + parentRaw, child.value.txid + ' ' + childRaw]);
+  await stopNativeService(service, walletDir);
+  ({ base: baseUrl } = await startNativeService(broadcaster));
+  await waitUntil(() => deliveries().every((row) => row.includes(' delivered ')), 'held batch retry and acknowledgement');
+  assert.deepEqual(recentAttempts(), [
+    parent.value.txid + ' ' + parentRaw, child.value.txid + ' ' + childRaw, child.value.txid + ' ' + childRaw,
+  ]);
+  await firstPage(connect());
+
   native(endpoint, ['revoke', walletDir, first]);
   assert.deepEqual([...(await rawRequest(baseUrl, 'isAuthenticated', first)).body], [0, 0]);
   assert.equal((await firstPage('call("getHeight")')).error.code, 1);
-  console.log('NATIVE_WALLET_CLIENT_OK transport=brc5 origin_approval=ok exact_origin=ok host_guard=ok revoke=ok bend_identity=ok native_headers=ok shared_import=ok output_query=ok abort=ok desktop_review=ok shared_wallet_spend=ok durable_queue=ok restart=ok immediate_signing=ok broadcast_retry=ok detached_proof=ok ordered_ancestors=ok delivered_restart=ok discovered_spend=ok restart_reorg=ok conflict_blocks_outbox=ok');
+  console.log('NATIVE_WALLET_CLIENT_OK transport=brc5 origin_approval=ok exact_origin=ok host_guard=ok revoke=ok bend_identity=ok native_headers=ok shared_import=ok output_query=ok abort=ok desktop_review=ok shared_wallet_spend=ok durable_queue=ok restart=ok immediate_signing=ok broadcast_retry=ok detached_proof=ok ordered_ancestors=ok delivered_restart=ok discovered_spend=ok restart_reorg=ok conflict_blocks_outbox=ok held_batch=ok publication_approval=ok partial_failure=ok');
 } finally {
   if (browser) {
     const exited = once(browser.chrome, 'exit');

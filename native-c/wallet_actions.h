@@ -26,7 +26,7 @@ typedef struct {
     bool dirty;
 } wallet_snapshot;
 
-enum { REVIEW_DRAFT, REVIEW_SIGNING, REVIEW_IMPORT };
+enum { REVIEW_DRAFT, REVIEW_SIGNING, REVIEW_IMPORT, REVIEW_PUBLICATION, MAX_SEND_WITH = 64 };
 
 typedef struct {
     uint8_t raw[BENDBSV_MAX_RAW_BYTES];
@@ -34,6 +34,10 @@ typedef struct {
     uint8_t nonce[18];
     uint64_t fee;
     uint8_t kind;
+    bool no_send, wait_publication;
+    size_t publication_count;
+    uint8_t publications[MAX_SEND_WITH + 1][32];
+    size_t status_offsets[MAX_SEND_WITH + 1];
 } wallet_review;
 
 bool native_wallet_method(const char *method);

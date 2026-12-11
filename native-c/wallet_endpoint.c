@@ -39,12 +39,24 @@ typedef struct {
     wallet_review review;
 } pending_action;
 
+enum { MAX_WALLET_RESPONSE = BENDBSV_MAX_RECEIPT_BYTES + 4096, PUBLICATION_WAIT_MS = 9000 };
+
+typedef struct {
+    int fd;
+    uint64_t deadline;
+    char origin[WALLET_ORIGIN_MAX + 1];
+    size_t len;
+    uint8_t response[MAX_WALLET_RESPONSE];
+    wallet_review review;
+} pending_publication;
+
 typedef struct {
     int directory;
     const char *worker, *archive_tool, *archive_dir;
     uint8_t identity[33];
     pending_approval pending[MAX_PENDING];
     pending_action action;
+    pending_publication publication;
     wallet_actions commands;
     wallet_delivery delivery;
     wallet_discovery discovery;
@@ -369,11 +381,27 @@ static int set_action_decision(const char *path, const char *ticket, bool confir
 
 static void print_action(const pending_action *action) {
     const wallet_review *review = &action->review;
-    const char *kind = review->kind == REVIEW_IMPORT ? "import" : review->kind == REVIEW_SIGNING ? "signing" : "draft";
+    const char *kind = review->kind == REVIEW_IMPORT ? "import" : review->kind == REVIEW_PUBLICATION ? "publication" :
+        review->kind == REVIEW_SIGNING ? "signing" : "draft";
     fprintf(stderr, "Review %s %s from %s", action->ticket, kind, action->request.origin);
-    if (review->kind != REVIEW_IMPORT) fprintf(stderr, ", fee %llu sats", (unsigned long long)review->fee);
+    if (review->kind == REVIEW_SIGNING || review->kind == REVIEW_DRAFT)
+        fprintf(stderr, ", fee %llu sats%s", (unsigned long long)review->fee, review->no_send ? ", held" : "");
     fputc('\n', stderr);
     reader tx = {.rest = slice(review->raw, review->raw_len)};
+    if (review->kind == REVIEW_PUBLICATION) {
+        while (tx.rest.n) {
+            bytes id = take(&tx, 32);
+            fputs("  publish ", stderr);
+            for (size_t j = id.n; j; --j) fprintf(stderr, "%02x", id.p[j - 1]);
+            fputc('\n', stderr);
+        }
+        return;
+    }
+    for (size_t i = 0; i < review->publication_count; ++i) {
+        fputs("  publish ", stderr);
+        for (size_t j = 32; j; --j) fprintf(stderr, "%02x", review->publications[i][j - 1]);
+        fputc('\n', stderr);
+    }
     if (review->kind == REVIEW_IMPORT) {
         bytes txid = take(&tx, 32);
         fputs("  transaction ", stderr);
@@ -437,7 +465,7 @@ static bool defer_action(desktop_wallet *wallet, int fd, const wallet_request *r
 
 static bool dispatch_wallet_action(desktop_wallet *wallet, int fd, const wallet_request *request,
                                    bool approved_action, wallet_review *review) {
-    uint8_t response[BENDBSV_MAX_RECEIPT_BYTES + 1024] = {0};
+    uint8_t response[MAX_WALLET_RESPONSE] = {0};
     writer reply = {.p = response, .n = 1, .cap = sizeof response};
     const char *error;
     int result = native_wallet_call(&wallet->commands, request, approved_action, &reply, review, &error);
@@ -447,7 +475,17 @@ static bool dispatch_wallet_action(desktop_wallet *wallet, int fd, const wallet_
         error = "Could not open a desktop review.";
     }
     if (result) wallet_wire_error(fd, request->origin, (uint8_t)(result < 0 ? 1 : result), error);
-    else wallet_http_reply(fd, 200, request->origin, reply.p, reply.n);
+    else if (review->wait_publication && review->publication_count &&
+        !wallet_delivery_results(wallet->directory, &wallet->delivery, review, response)) {
+        pending_publication *pending = &wallet->publication;
+        pending->fd = fd;
+        pending->deadline = wallet_now_ms() + PUBLICATION_WAIT_MS;
+        strcpy(pending->origin, request->origin);
+        pending->len = reply.n;
+        memcpy(pending->response, response, reply.n);
+        pending->review = *review;
+        return true;
+    } else wallet_http_reply(fd, 200, request->origin, reply.p, reply.n);
     return false;
 }
 
@@ -469,7 +507,11 @@ static bool check_action(desktop_wallet *wallet) {
         if (!approved(wallet->directory, origin) || decision == 'D' || wallet_now_ms() >= action->deadline) {
             wallet_wire_error(action->fd, origin, 1, "Desktop review was declined, revoked, or timed out.");
         } else if (decision == 'A') {
-            dispatch_wallet_action(wallet, action->fd, &action->request, true, &action->review);
+            if (dispatch_wallet_action(wallet, action->fd, &action->request, true, &action->review)) {
+                action->fd = -1;
+                unlinkat(wallet->directory, name, 0);
+                return false;
+            }
         } else {
             return true;
         }
@@ -477,6 +519,24 @@ static bool check_action(desktop_wallet *wallet) {
     close(action->fd);
     action->fd = -1;
     unlinkat(wallet->directory, name, 0);
+    return false;
+}
+
+static bool check_publication(desktop_wallet *wallet) {
+    pending_publication *pending = &wallet->publication;
+    if (pending->fd < 0) return false;
+    uint8_t spare;
+    ssize_t connection = recv(pending->fd, &spare, 1, MSG_DONTWAIT | MSG_PEEK);
+    if (connection < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        if (!approved(wallet->directory, pending->origin)) {
+            wallet_wire_error(pending->fd, pending->origin, 1, "The desktop wallet revoked this site.");
+        } else if (wallet_delivery_results(wallet->directory, &wallet->delivery, &pending->review, pending->response) ||
+                   wallet_now_ms() >= pending->deadline) {
+            wallet_http_reply(pending->fd, 200, pending->origin, pending->response, pending->len);
+        } else return true;
+    }
+    close(pending->fd);
+    pending->fd = -1;
     return false;
 }
 
@@ -529,7 +589,7 @@ static bool serve_call(desktop_wallet *wallet, int fd, const wallet_request *req
                 if (!len) goto chain;
             } else if (native_wallet_method(call)) {
                 bool listing = !strcmp(call, "listOutputs");
-                if (!listing && wallet->action.fd >= 0) {
+                if (!listing && (wallet->action.fd >= 0 || wallet->publication.fd >= 0)) {
                     wallet_wire_error(fd, origin, 1, "A desktop transaction review is pending.");
                     return false;
                 }
@@ -571,6 +631,7 @@ static int run_listener(desktop_wallet *wallet, uint16_t port) {
         pending = check_action(wallet) || pending;
         wallet_discover(&wallet->commands, &wallet->discovery);
         wallet_deliver(&wallet->commands, &wallet->delivery, &wallet->discovery);
+        pending = check_publication(wallet) || pending;
         int ready = poll(fds, 2, pending ? 100 : wallet->delivery.program || wallet->discovery.program ? 500 : -1);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) break;
@@ -626,6 +687,7 @@ static int serve(int argc, char **argv) {
     if (flock(wallet.directory, LOCK_EX | LOCK_NB)) { close(wallet.directory); return -1; }
     for (size_t i = 0; i < MAX_PENDING; ++i) wallet.pending[i].fd = -1;
     wallet.action.fd = -1;
+    wallet.publication.fd = -1;
     char worker[4096];
     const char *last = strrchr(wallet.worker, '/');
     size_t prefix = last ? (size_t)(last - wallet.worker + 1) : 0;

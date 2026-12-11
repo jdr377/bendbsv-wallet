@@ -267,7 +267,7 @@ static int list_outputs(wallet_actions *wallet, const wallet_snapshot *s, const 
         put_blob(&w, row->basket);
         put(&w, row->tags);
         le(&w, row->satoshis, 8);
-        le(&w, row->available, 1);
+        le(&w, row->available && !row->held, 1);
         le(&w, i + 1, 8);
     }
     if (w.bad) return 1;

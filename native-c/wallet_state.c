@@ -226,7 +226,7 @@ bool wallet_outputs(bytes state, wallet_output *outputs, size_t capacity, size_t
     if (!done(&r)) return false;
     for (size_t i = 0; i < *count; ++i) {
         for (size_t j = 0; j < hidden; ++j) {
-            if (!memcmp(outputs[i].point.p, txids.p + j * 32, 32)) outputs[i].available = false;
+            if (!memcmp(outputs[i].point.p, txids.p + j * 32, 32)) outputs[i].held = true;
         }
     }
     return true;

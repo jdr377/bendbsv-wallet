@@ -72,7 +72,9 @@ To enable automatic publication, pass the absolute path to a trusted broadcaster
 
 The executable receives the expected display-order TXID as its first argument and the exact signed transaction as binary stdin. Configure it to exit zero only after the configured peer accepts that TXID or confirms that it already knows the transaction. Nonzero exits and timeouts retry with a persisted backoff. The executable should tolerate resubmission of identical bytes after an interrupted attempt. The wallet checks the retained Atomic BEEF against the current canonical archive before each attempt and publishes queued parents before their children. `delivery` reports the TXID, delivery status, attempt count and next retry as Unix seconds. `queued` lists transactions still awaiting delivery.
 
-BRC-100 responses still represent a signed and durably queued transaction. Immediate broadcast status, `noSend`/`sendWith`, and tracked recipient metadata remain follow-up work.
+BRC-100 responses distinguish signing from delivery. Use `noSend: true` to store signed bytes without queuing them for submission. A held payment's change can fund a later held payment from the same origin through `noSendChange`. Use `createAction` with `options.sendWith` and no outputs to review and release a held batch. Bend requires the batch to include its held ancestors. The current desktop profile accepts up to 64 named transactions per batch.
+
+With `acceptDelayedBroadcast: false`, the endpoint waits up to nine seconds for the committed outbox to report results. A peer acknowledgement returns `unproven`, an unfinished submission returns `sending`, and an unsuccessful attempt returns `failed`. Retryable work remains in the durable outbox. Tracked recipient metadata remains follow-up work.
 
 The compatibility test launches an isolated endpoint and drives two sites in Chrome using the pinned `ts-stack` `WalletClient`. It also imports and spends the same funding fixture exercised by the C and JS consumer gate. On Windows pass Linux executable paths for the WSL distribution that contains the build.
 

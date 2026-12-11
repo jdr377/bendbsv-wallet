@@ -14,7 +14,7 @@
 extern char **environ;
 
 enum { POLL_MS = 1000, BROADCAST_TIMEOUT_MS = 5000, MAX_RETRY_SECONDS = 300 };
-enum { RETRYING, DELIVERED };
+enum { RETRYING, DELIVERED, FAILED_ATTEMPT };
 
 typedef struct {
     uint8_t status;
@@ -29,7 +29,7 @@ static delivery_state delivery_get(const wallet_snapshot *snapshot, bytes txid) 
     status.status = (uint8_t)read_le(&r, 1);
     status.attempts = (uint32_t)read_le(&r, 4);
     status.retry_at = read_le(&r, 8);
-    if (!done(&r) || status.status > DELIVERED) return (delivery_state){0};
+    if (!done(&r) || status.status > FAILED_ATTEMPT) return (delivery_state){0};
     return status;
 }
 
@@ -125,6 +125,7 @@ static bool process_item(wallet_actions *wallet, wallet_snapshot *s, wallet_deli
     memcpy(saved, raw.p, raw.n);
     raw = slice(saved, raw.n);
     bool verified = verified_transmission(wallet, s, txid, raw);
+    state.status = verified ? RETRYING : FAILED_ATTEMPT;
 
     // Persist the retry schedule before starting the external effect. An interrupted attempt
     // sends the exact same bytes after restart, even if the peer accepted the first submission.
@@ -134,6 +135,9 @@ static bool process_item(wallet_actions *wallet, wallet_snapshot *s, wallet_deli
         if (delivery->child > 0) {
             delivery->deadline = wallet_now_ms() + BROADCAST_TIMEOUT_MS;
             memcpy(delivery->txid, key, sizeof key);
+        } else {
+            state.status = FAILED_ATTEMPT;
+            return delivery_set(s, txid, state) && wallet_snapshot_commit(wallet->directory, s);
         }
     }
     return true;
@@ -149,13 +153,13 @@ static bool finish_broadcast(wallet_actions *wallet, wallet_delivery *delivery) 
         return false;
     }
     delivery->child = 0;
-    if (child < 0 || !WIFEXITED(status) || WEXITSTATUS(status)) return true;
+    bool accepted = child > 0 && WIFEXITED(status) && !WEXITSTATUS(status);
     wallet_snapshot s = {0};
     bytes txid = slice(delivery->txid, sizeof delivery->txid);
     if (wallet_snapshot_load(wallet->directory, &s)) {
         delivery_state state = delivery_get(&s, txid);
-        state.status = DELIVERED;
-        state.retry_at = 0;
+        state.status = accepted ? DELIVERED : FAILED_ATTEMPT;
+        if (accepted) state.retry_at = 0;
         if (delivery_set(&s, txid, state) && wallet_snapshot_commit(wallet->directory, &s)) {
             wallet_snapshot_free(&s);
             return true;
@@ -187,7 +191,7 @@ void wallet_deliver(wallet_actions *wallet, wallet_delivery *delivery, const wal
         bytes raw = wallet_record_next(&r, &type, &txid);
         if (r.bad || type != RECORD_OUTBOX || txid.n != 32) continue;
         delivery_state state = delivery_get(&s, txid);
-        if (state.status == DELIVERED || state.retry_at > now || has_queued_parent(wallet, &s, raw) || wallet_conflicting_spend(wallet, &s, raw, txid)) continue;
+        if (wallet_record(&s, RECORD_HELD_OWNER, txid).p || state.status == DELIVERED || state.retry_at > now || has_queued_parent(wallet, &s, raw) || wallet_conflicting_spend(wallet, &s, raw, txid)) continue;
         if (!wallet_discovery_ready(wallet, discovery)) break;
         if (!process_item(wallet, &s, delivery, txid, raw)) {
             fprintf(stderr, "Could not commit native delivery state.\n");
@@ -195,6 +199,23 @@ void wallet_deliver(wallet_actions *wallet, wallet_delivery *delivery, const wal
         break;
     }
     wallet_snapshot_free(&s);
+}
+
+bool wallet_delivery_results(int directory, const wallet_delivery *delivery, const wallet_review *review,
+                             uint8_t *response) {
+    wallet_snapshot state = {0};
+    if (!wallet_snapshot_load(directory, &state)) return false;
+    bool finished = true;
+    for (size_t i = 0; i < review->publication_count; ++i) {
+        bytes id = slice(review->publications[i], 32);
+        delivery_state item = delivery_get(&state, id);
+        uint8_t status = item.status == DELIVERED ? 1 :
+            item.status == FAILED_ATTEMPT || !delivery->program ? 3 : 2;
+        if (status == 2) finished = false;
+        response[review->status_offsets[i]] = status;
+    }
+    wallet_snapshot_free(&state);
+    return finished;
 }
 
 int native_wallet_queue(int dir, bool status) {
@@ -209,11 +230,12 @@ int native_wallet_queue(int dir, bool status) {
         delivery_state delivery = delivery_get(&s, txid);
         char display[65];
         display_txid(txid, display);
+        bool held = wallet_record(&s, RECORD_HELD_OWNER, txid).p;
         if (status) {
             printf("%s %s %u %llu\n", display,
-                delivery.status == DELIVERED ? "delivered" : delivery.attempts ? "retrying" : "queued",
+                held ? "held" : delivery.status == DELIVERED ? "delivered" : delivery.attempts ? "retrying" : "queued",
                 delivery.attempts, (unsigned long long)delivery.retry_at);
-        } else if (delivery.status != DELIVERED) {
+        } else if (!held && delivery.status != DELIVERED) {
             printf("%s ", display);
             for (size_t i = 0; i < raw.n; ++i) printf("%02x", raw.p[i]);
             putchar('\n');
