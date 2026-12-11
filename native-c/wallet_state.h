@@ -9,6 +9,11 @@ typedef struct {
     bytes point, script, basket, tags, instructions, funding, spending;
     uint64_t satoshis;
     bool available, held;
+    /* Additive operator projection fields (lane 2): local_status is the
+     * wallet-local status byte (0 unspent, 1 reserved, 2 spent);
+     * *_observed report a canonical funding/spending observation. */
+    uint8_t local_status;
+    bool funding_observed, spending_observed;
 } wallet_output;
 
 typedef struct {

@@ -220,6 +220,10 @@ bool wallet_outputs(bytes state, wallet_output *outputs, size_t capacity, size_t
         row->funding = observed ? optional_blob(&r) : (bytes){0};
         row->spending = observed ? optional_blob(&r) : (bytes){0};
         row->available = status == 0 && !row->spending.p;
+        row->held = false;
+        row->local_status = (uint8_t)status;
+        row->funding_observed = observed && row->funding.p != NULL;
+        row->spending_observed = observed && row->spending.p != NULL;
     }
     size_t hidden = (size_t)read_le(&r, 2);
     bytes txids = take(&r, hidden * 32);

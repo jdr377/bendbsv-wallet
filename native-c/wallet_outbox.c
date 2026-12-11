@@ -33,6 +33,16 @@ static delivery_state delivery_get(const wallet_snapshot *snapshot, bytes txid) 
     return status;
 }
 
+bool wallet_delivery_state_get(const wallet_snapshot *snapshot, bytes txid, wallet_delivery_state *out) {
+    *out = (wallet_delivery_state){0};
+    if (!wallet_record(snapshot, RECORD_DELIVERY, txid).p) return false;
+    delivery_state state = delivery_get(snapshot, txid);
+    out->status = state.status;
+    out->attempts = state.attempts;
+    out->retry_at = state.retry_at;
+    return true;
+}
+
 static bool delivery_set(wallet_snapshot *snapshot, bytes txid, delivery_state state) {
     uint8_t raw[13];
     writer w = {.p = raw, .cap = sizeof raw};
