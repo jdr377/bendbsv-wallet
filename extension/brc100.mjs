@@ -1,3 +1,4 @@
+import { lockingScriptToP2pkhAddress } from '../src/runtime/address.mjs';
 import { reverseHex } from '../src/adapters/net_http.mjs';
 
 const encoder = new TextEncoder();
@@ -77,7 +78,51 @@ async function listOutputs(runtime, args, origin) {
   };
 }
 
-export async function handleBrc100(request, origin, { version, getAuthorizedWallet, requestConnection }) {
+function paymentDescription(value) {
+  const length = typeof value === 'string' ? encoder.encode(value).length : 0;
+  return length >= 5 && length <= 50;
+}
+
+function paymentRequest(args, network) {
+  const { description, outputs, options = {}, inputs = [], labels = [], inputBEEF, version = 1, lockTime = 0 } = args;
+  const fields = ['description', 'outputs', 'options', 'inputs', 'labels', 'inputBEEF', 'version', 'lockTime'];
+  if (!Array.isArray(inputs) || !Array.isArray(labels) || !options || typeof options !== 'object' || Array.isArray(options) ||
+      !paymentDescription(description) || !Array.isArray(outputs)) {
+    throw invalid('Invalid BRC-100 createAction arguments.');
+  }
+  if (Object.keys(args).some((key) => !fields.includes(key)) ||
+      outputs.length !== 1 || inputs.length || labels.length || inputBEEF !== undefined || lockTime !== 0) {
+    throw unsupported('This extension supports a single P2PKH payment funded by the wallet.');
+  }
+  if (!Number.isSafeInteger(version) || version < 0 || version > 0xffffffff) throw invalid('Invalid transaction version.');
+  const flags = new Map([
+    ['signAndProcess', true], ['acceptDelayedBroadcast', true], ['noSend', false], ['randomizeOutputs', true],
+    ['returnTXIDOnly', undefined],
+  ]);
+  for (const [key, value] of Object.entries(options)) {
+    if (!flags.has(key)) throw unsupported('This createAction option is not implemented.');
+    if (typeof value !== 'boolean') throw invalid('Invalid createAction option.');
+    const required = flags.get(key);
+    if (required !== undefined && value !== required) throw unsupported('This createAction option is not implemented.');
+  }
+  const output = outputs[0];
+  if (!output || typeof output !== 'object' || Array.isArray(output)) throw invalid('A payment output is required.');
+  const { lockingScript, satoshis, outputDescription } = output;
+  if (Object.keys(output).some((key) => !['lockingScript', 'satoshis', 'outputDescription'].includes(key))) {
+    throw unsupported('Tracked recipient baskets, instructions and tags are not implemented for this payment.');
+  }
+  if (!Number.isSafeInteger(satoshis) || satoshis < 1 || satoshis > 2100000000000000 ||
+      !paymentDescription(outputDescription) || typeof lockingScript !== 'string' || !/^(?:[a-f0-9]{2})+$/i.test(lockingScript)) {
+    throw invalid('Invalid payment output.');
+  }
+  if (lockingScript.length !== 50) throw unsupported('The payment output must be a standard P2PKH script.');
+  const script = Uint8Array.from(lockingScript.match(/../g), (byte) => parseInt(byte, 16));
+  const address = lockingScriptToP2pkhAddress(script, network);
+  if (!address) throw unsupported('The payment output must be a standard P2PKH script.');
+  return { description, outputDescription, satoshis, address, version, returnTXIDOnly: options.returnTXIDOnly === true };
+}
+
+export async function handleBrc100(request, origin, { version, getAuthorizedWallet, requestConnection, createPayment }) {
   const { method, args, originator } = request;
   if (typeof method !== 'string' || !args || typeof args !== 'object' || Array.isArray(args)) {
     throw invalid('Invalid BRC-100 request.');
@@ -90,7 +135,10 @@ export async function handleBrc100(request, origin, { version, getAuthorizedWall
     throw invalid('This wallet method does not accept arguments.');
   }
   if (method === 'getVersion') return { version };
-  if (!queryMethods.has(method) && method !== 'isAuthenticated') throw unsupported('This BRC-100 operation is not implemented.');
+  if (!queryMethods.has(method) && method !== 'isAuthenticated' &&
+      !(method === 'createAction' && createPayment)) {
+    throw unsupported('This BRC-100 operation is not implemented through this connection.');
+  }
   const runtime = await getAuthorizedWallet(origin);
   if (!runtime) {
     if (method === 'isAuthenticated') await requestConnection(origin);
@@ -122,6 +170,8 @@ export async function handleBrc100(request, origin, { version, getAuthorizedWall
         throw invalid('Invalid seekPermission value.');
       }
       return { publicKey: bytesToHex(runtime.getIdentityKey()) };
+    case 'createAction':
+      return createPayment(runtime, origin, paymentRequest(args, runtime.network));
     case 'listOutputs':
       return listOutputs(runtime, args, origin);
   }

@@ -4,7 +4,8 @@
   "version": "0.1.0",
   "description": "Bend-backed Bitcoin wallet with an isolated BRC-100 connection.",
   "permissions": [
-    "storage"
+    "storage",
+    "alarms"
   ],
   "host_permissions": [
     "https://api.1sat.app/*"

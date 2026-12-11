@@ -1,0 +1,39 @@
+import assert from 'node:assert/strict';
+import * as consumer from '@bendbsv/core/consumer';
+import * as wallet from '@bendbsv/core/wallet';
+
+export function paymentFixture(publicKeyHex) {
+  const publicKey = Buffer.from(publicKeyHex, 'hex');
+  const lockingScript = consumer.p2pkhLockScript(consumer.hash160(publicKey).digest).script;
+  const funding = Buffer.concat([
+    Buffer.from('0200000001' + '00'.repeat(32) + 'ffffffff03025501ffffffff01', 'hex'),
+    Buffer.from('e80300000000000019', 'hex'), lockingScript, Buffer.alloc(4),
+  ]);
+  const txid = consumer.hash256(funding).digest;
+  const sibling = Buffer.alloc(32, 0x99);
+  const header = Buffer.alloc(80);
+  header.writeUInt32LE(1, 0);
+  Buffer.from(consumer.hash256(Buffer.concat([txid, sibling])).digest).copy(header, 36);
+  header.writeUInt32LE(1700000000, 68);
+  header.writeUInt32LE(0x207fffff, 72);
+  let headerId;
+  for (let nonce = 0; nonce < 100; nonce += 1) {
+    header.writeUInt32LE(nonce, 76);
+    const hash = consumer.hash256(header).digest;
+    if (hash[31] < 127) {
+      headerId = hash;
+      break;
+    }
+  }
+  assert.ok(headerId);
+  const bump = Buffer.concat([Buffer.from([2, 1, 2, 0, 2]), txid, Buffer.from([1, 0]), sibling]);
+  const state = wallet.emptyWalletState();
+  state.outputs.push({
+    txid, vout: 0, satoshis: 1000n, lockingScript, basket: Buffer.from('default'), status: 'unspent', tags: [],
+  });
+  const outputScript = Buffer.from('76a914' + 'ab'.repeat(20) + '88ac', 'hex');
+  return {
+    funding, txid, bump, header, headerId, stateBytes: wallet.encodeWalletState(state),
+    outputScript, displayTxid: Buffer.from(txid).reverse().toString('hex'),
+  };
+}

@@ -1,3 +1,6 @@
+import * as wallet from '@bendbsv/core/wallet';
+import { WalletReconciler, IndexedDbReconcilerStore } from '../src/runtime/wallet_reconciler.mjs';
+import { createPaymentRequests, paymentReferencePrefix } from './payments.mjs';
 import { createBrowserExtensionWallet } from '../src/recipes/browser_extension.mjs';
 import { create1SatStackPeer } from '../src/adapters/peer_1sat_stack.mjs';
 import { IndexedDbHeaderStore } from '../src/adapters/header_store_indexeddb.mjs';
@@ -25,6 +28,12 @@ const headerStore = new IndexedDbHeaderStore({ dbName: 'bendbsv-extension-header
 const headerSync = createPacedHeaderSync(peer.headerSync);
 let cachedWallet;
 let managementQueue = Promise.resolve();
+const payments = createPaymentRequests({
+  peer, getAuthorizedWallet: authorizedWallet,
+  onQueued(runtime) {
+    if (cachedWallet?.runtime === runtime) void cachedWallet.reconciler.broadcastPending().catch(() => {});
+  },
+});
 
 async function privateSession() {
   return (await session.get(sessionKey))[sessionKey] ?? null;
@@ -39,6 +48,18 @@ async function isAuthorized(origin) {
   return allowed.includes(origin) ? key : null;
 }
 
+async function recoverUnfinishedPayments(runtime) {
+  const snapshot = await runtime.store.load();
+  const drafts = wallet.decodeWalletState(snapshot.stateBytes).drafts;
+  const decoder = new TextDecoder();
+  for (const draft of drafts) {
+    const reference = decoder.decode(draft.reference);
+    if (draft.state === 'pending' && reference.startsWith(paymentReferencePrefix) && !payments.hasReference(reference)) {
+      await runtime.abortPendingAction(reference, popup);
+    }
+  }
+}
+
 function walletWithKey(key) {
   if (cachedWallet?.identity !== key.identity) {
     const { runtime } = createBrowserExtensionWallet({
@@ -47,24 +68,53 @@ function walletWithKey(key) {
       chain: createPeerChainProvider({ headerStore, peer }),
     });
     runtime.approval = {
-      async authorize({ action, origin, basket }) {
-        if (action === 'listOutputs' && basket !== 'internal-vault' && await isAuthorized(origin)) return 'authorized';
+      async authorize({ action, origin, basket, reference }) {
+        if (origin === popup && ['listOutputs', 'abortAction', 'createReceiveAddress', 'internalize'].includes(action)) {
+          return await privateSession() ? 'authorized' : 'denied';
+        }
+        if (!await isAuthorized(origin)) return 'denied';
+        if (action === 'listOutputs' && basket !== 'internal-vault') return 'authorized';
+        if (action === 'createPayment' && payments.hasReference(reference, origin)) return 'authorized';
         return 'denied';
       },
     };
-    cachedWallet = { identity: key.identity, runtime };
+    runtime.defaultOrigin = popup;
+    cachedWallet = {
+      identity: key.identity, runtime,
+      reconciler: new WalletReconciler({
+        runtime, headerStore, peer: { ...peer, headerSync },
+        store: new IndexedDbReconcilerStore({ dbName: 'bendbsv-extension-reconciler', key: key.identity }),
+      }),
+      recovered: recoverUnfinishedPayments(runtime),
+    };
+    void cachedWallet.recovered.catch(() => {});
   }
-  return cachedWallet.runtime;
+  return cachedWallet;
 }
 
 async function authorizedWallet(origin) {
   const key = await isAuthorized(origin);
-  return key ? walletWithKey(key) : null;
+  if (!key) return null;
+  const current = walletWithKey(key);
+  await current.recovered;
+  return current.runtime;
+}
+
+async function syncWallet() {
+  await ready;
+  const key = await privateSession();
+  if (!key) return null;
+  const current = walletWithKey(key);
+  await current.recovered;
+  await current.reconciler.reconcileOnce({ discoverInbound: true, maxHeaderBatches: 1 });
+  const balance = await current.runtime.getBalanceBreakdown();
+  return { confirmed: balance.confirmed.toString(), pending: balance.pending.toString() };
 }
 
 async function unlockRoot(root) {
   const key = { identity: root.identityPubHex, privateKey: Array.from(root.identityPriv) };
   await session.set({ [sessionKey]: key });
+  await cachedWallet?.reconciler.close();
   cachedWallet = undefined;
   return key;
 }
@@ -124,7 +174,9 @@ async function manage(request) {
       return {};
     }
     case 'lock':
+      payments.cancel();
       await session.remove(sessionKey);
+      await cachedWallet?.reconciler.close();
       cachedWallet = undefined;
       return {};
     case 'grant': {
@@ -137,7 +189,21 @@ async function manage(request) {
       return {};
     }
     case 'revoke':
+      payments.cancel(request.origin);
       await local.set({ [originsKey]: (await grants()).filter((origin) => origin !== request.origin) });
+      return {};
+    case 'showReceiveAddress': {
+      const key = await privateSession();
+      if (!key) throw new Error('Unlock the wallet first.');
+      const current = walletWithKey(key);
+      await current.recovered;
+      const entries = await current.runtime.listReceiveAddresses();
+      const existing = entries.find(({ status }) => status === 'active');
+      return { address: existing?.address ?? (await current.runtime.createReceiveAddress()).address };
+    }
+    case 'reviewPayment':
+      if (typeof request.allow !== 'boolean') throw new Error('A review decision is required.');
+      await payments.decide(request.reference, request.allow);
       return {};
     default:
       throw new Error('Unsupported wallet management request.');
@@ -157,6 +223,8 @@ async function dispatch(request, sender) {
     await headerStore.syncFrom(headerSync, { maxBatches: 1 });
     return { height: Number(await headerStore.getHeight()) };
   }
+  if (request.method === 'pendingPayments') return payments.list();
+  if (request.method === 'syncWallet') return syncWallet();
   return serializeManagement(() => manage(request));
 }
 
@@ -176,3 +244,43 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   );
   return true;
 });
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'bendbsv-payment-v1') return;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 115000);
+  let started = false;
+  port.onDisconnect.addListener(() => {
+    clearTimeout(timeout);
+    controller.abort();
+  });
+  port.onMessage.addListener((request) => {
+    if (started || request?.method !== 'createAction') return;
+    started = true;
+    const run = async () => {
+      await ready;
+      const origin = callerOrigin(port.sender, chrome.runtime.id);
+      return handleBrc100(request, origin, {
+        version, getAuthorizedWallet: authorizedWallet, requestConnection,
+        createPayment: (runtime, site, action) => payments.create(runtime, site, action, controller.signal),
+      });
+    };
+    run().then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error: error.isError
+        ? { code: error.code, kind: error.kind, message: error.message }
+        : { code: 1, message: 'The wallet could not prepare this payment.' } }),
+    ).then((reply) => {
+      clearTimeout(timeout);
+      if (!controller.signal.aborted) port.postMessage(reply);
+    }).catch(() => {});
+  });
+});
+
+const syncAlarm = 'bendbsv-wallet-sync';
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === syncAlarm) void syncWallet().catch(() => {});
+});
+void chrome.alarms.get(syncAlarm).then((existing) => {
+  if (!existing) return chrome.alarms.create(syncAlarm, { periodInMinutes: 1 });
+}).catch(() => {});

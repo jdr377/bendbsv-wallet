@@ -860,6 +860,23 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   sim.spendsByOutpoint.delete(spendDuringSigning);
   spendDuringSigning = null;
 
+  const commitCas = store.commitCas.bind(store);
+  let finalConflict = true;
+  store.commitCas = (version, state, outbox, metadata) => {
+    if (finalConflict && outbox?.some((entry) => entry.kind === 'broadcast')) {
+      finalConflict = false;
+      commitCas(version, store.load().stateBytes);
+    }
+    return commitCas(version, state, outbox, metadata);
+  };
+  await assert.rejects(runtime.sendToAddress({
+    ...payment, reference: 'm4-final-cas', reviewPayment: async () => true, includeAtomicBeef: true,
+  }), { code: 'CAS_CONFLICT' });
+  const afterConflict = await snapshot();
+  assert.equal(afterConflict.outbox.length, before.outbox.length);
+  assert.ok(wallet.decodeWalletState(afterConflict.stateBytes).outputs.every(({ status }) => status !== 'reserved'));
+  store.commitCas = commitCas;
+
   const child = await runtime.sendToAddress({ ...payment, reference: 'm4-mixed' });
   const spent = consumer.txInputOutpoints(child.signedTx);
   assert.equal(spent.status, 'ok');

@@ -775,6 +775,7 @@ export interface ApprovalRequest {
   action: 'listOutputs' | 'createPayment' | 'createReceiveAddress' | 'abortAction' | 'internalize' | 'signMessage' | 'encryptMessage';
   basket?: string | null;
   satoshis?: bigint;
+  reference?: string;
   protectedRoots?: Array<{ txidHex: string; mode: 'timestamp' | 'blockheight'; deadline: bigint; foreign: boolean }>;
   protectedTokens?: Array<ProtectedTokenOutpoint & { assetId: string; units: bigint }>;
 }
@@ -905,6 +906,9 @@ export declare class WalletRuntime {
     /** Defaults to true for peer-backed spending. Pass false for mined funding only. */
     allowUnconfirmed?: boolean;
     noSend?: boolean;
+    reviewPayment?: ((draft: { fee: bigint; change: bigint }) => boolean | Promise<boolean>) | null;
+    includeAtomicBeef?: boolean;
+    version?: number;
     peer?: WalletNetworkPeer | null;
     chainIndexer?: ChainIndexer | null;
     outpoint?: { txidHex: string; vout: number } | null;
@@ -917,6 +921,7 @@ export declare class WalletRuntime {
     changeAddress: string | null;
     changeDerivationIndex: number | null;
     signedTx: Uint8Array;
+    atomicBeef?: Uint8Array;
     recipientAddress: string;
     events: AdapterEvent[];
   }>;

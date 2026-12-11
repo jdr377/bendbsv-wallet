@@ -1,6 +1,8 @@
 const element = (id) => document.getElementById(id);
 let state;
 let restoring = false;
+let lastPreviews = '';
+let paymentRefreshRunning = false;
 
 async function call(method, args = {}) {
   const reply = await chrome.runtime.sendMessage({ channel: 'wallet-ui', method, ...args });
@@ -60,6 +62,55 @@ async function refresh() {
   element('grants').replaceChildren(...grants);
 }
 
+async function refreshPayments() {
+  if (paymentRefreshRunning) return;
+  paymentRefreshRunning = true;
+  try {
+    const previews = await call('pendingPayments');
+    const current = JSON.stringify(previews);
+    if (current === lastPreviews) return;
+    lastPreviews = current;
+    element('payments').hidden = previews.length === 0;
+    const cards = previews.map(({ reference, origin, address, satoshis, fee, description, outputDescription }) => {
+      const card = document.createElement('article');
+      const details = document.createElement('dl');
+      for (const [label, value] of [
+        ['Site', origin],
+        ['Description', description],
+        ['Output', outputDescription],
+        ['Recipient', address],
+        ['Amount', satoshis + ' sats'],
+        ['Miner fee', fee + ' sats'],
+        ['Total debit', (BigInt(satoshis) + BigInt(fee)).toString() + ' sats'],
+      ]) {
+        const term = document.createElement('dt');
+        const text = document.createElement('dd');
+        term.textContent = label;
+        text.textContent = value;
+        details.append(term, text);
+      }
+      const controls = document.createElement('div');
+      controls.className = 'actions';
+      for (const [label, allow] of [['Approve payment', true], ['Decline', false]]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.approval = String(allow);
+        button.textContent = label;
+        button.onclick = () => action(button, async () => {
+          await call('reviewPayment', { reference, allow });
+          await refreshPayments();
+        });
+        controls.append(button);
+      }
+      card.append(details, controls);
+      return card;
+    });
+    element('payment-list').replaceChildren(...cards);
+  } finally {
+    paymentRefreshRunning = false;
+  }
+}
+
 element('unlock-form').onsubmit = (event) => {
   event.preventDefault();
   void action(element('unlock'), async () => {
@@ -85,6 +136,20 @@ element('dismiss-phrase').onclick = () => {
 element('lock').onclick = () => action(element('lock'), async () => {
   await call('lock');
   element('dismiss-phrase').click();
+  element('address').textContent = '';
+  element('address').hidden = true;
+  element('balance').textContent = '';
 });
+element('receive').onclick = () => action(element('receive'), async () => {
+  const { address } = await call('showReceiveAddress');
+  element('address').textContent = address;
+  element('address').hidden = false;
+});
+element('sync-wallet').onclick = () => action(element('sync-wallet'), async () => {
+  const balance = await call('syncWallet');
+  if (balance) element('balance').textContent = balance.confirmed + ' confirmed / ' + balance.pending + ' pending sats';
+});
+setInterval(() => void refreshPayments().catch(() => {}), 750);
+void refreshPayments().catch(() => {});
 element('sync').onclick = () => action(element('sync'), () => call('syncHeaders'));
 void refresh().catch((error) => { element('message').textContent = error.message; });

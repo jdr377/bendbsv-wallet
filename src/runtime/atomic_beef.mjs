@@ -1,3 +1,13 @@
+import * as consumer from '@bendbsv/core/consumer';
+
+/** Add an unmined transaction to funding BEEF through Bend's merger. */
+export function mergeRawTxIntoBeef(beef, rawTx) {
+  const member = new Uint8Array(7 + rawTx.length);
+  member.set([2, 0, 0xbe, 0xef, 0, 1, 0]);
+  member.set(rawTx, 7);
+  return consumer.mergeBeef(beef, member);
+}
+
 function concatBytes(...chunks) {
   let len = 0;
   for (const c of chunks) len += c.length;

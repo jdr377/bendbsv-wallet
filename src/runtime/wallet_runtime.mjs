@@ -6,7 +6,7 @@ import {
   p2pkhAddressToLockingScript,
   lockingScriptHashHex,
 } from './address.mjs';
-import { buildMinedAtomicBeef, readFirstBumpHeightFromBeef } from './atomic_beef.mjs';
+import { buildMinedAtomicBeef, mergeRawTxIntoBeef, readFirstBumpHeightFromBeef } from './atomic_beef.mjs';
 import {
   BRC29_PROTOCOL,
   BRC29_SECURITY_LEVEL,
@@ -637,9 +637,17 @@ export class WalletRuntime {
     outpoint = null,
     allowUnconfirmed = true,
     noSend = false,
+    reviewPayment = null,
+    includeAtomicBeef = false,
+    version = 2,
   }) {
     const amount = distribution ? null : BigInt(amountSatoshis);
-    if (amount !== null) await this._requireApproval({ origin, action: 'createPayment', satoshis: amount });
+    if (amount !== null) {
+      await this._requireApproval({
+        origin, action: 'createPayment', satoshis: amount,
+        ...(reviewPayment ? { reference } : {}),
+      });
+    }
 
     const policy = await this.getFeePolicy({ peer });
     const effectiveSatPerKb = satPerKb ?? policy.satPerKb;
@@ -673,7 +681,7 @@ export class WalletRuntime {
     const change = distribution ? null : deriveChange(null, 0);
     const outputScripts = ownedCount ? destinations.map((entry) => entry.lockingScript) : [recipientLock];
     const { built, selected, inputBeef, explicitSources } = await this._fundDraft(candidates, {
-      version: 2,
+      version,
       locktime: 0,
       satPerKb: effectiveSatPerKb,
       dustFloor: effectiveMinOut,
@@ -714,6 +722,13 @@ export class WalletRuntime {
       newOutputs.push({ outputIndex: recipientOutputIndex, basket: 'default' });
     }
 
+    if (includeAtomicBeef && !inputBeef?.length) {
+      throw new WalletError('missing-dependency', 'Atomic BEEF requires proved funding');
+    }
+    if (reviewPayment && !(await reviewPayment({ fee: built.fee, change: built.change }))) {
+      throw new WalletError('permission-denied', 'payment review declined');
+    }
+
     const created = unwrap(wallet.createAction({
       state: snap1.stateBytes,
       reference: ref,
@@ -752,6 +767,7 @@ export class WalletRuntime {
 
     let snap2;
     let signed;
+    let atomicBeef;
     try {
       const spends = [];
       for (const [inputIndex, source] of selected.entries()) {
@@ -783,10 +799,15 @@ export class WalletRuntime {
       }
       snap2 = await this.refreshChainEvidence();
       signed = unwrap(wallet.signAction({ state: snap2.stateBytes, reference: ref, spends, spv, noSend }), 'signAction');
+      if (reviewPayment && signed.fee !== built.fee) {
+        throw new WalletError('invalid-receipt', 'signed fee differs from the approved draft');
+      }
+      if (includeAtomicBeef) {
+        const { beef } = unwrap(mergeRawTxIntoBeef(inputBeef, signed.signedTx), 'assemble signed transaction ancestry');
+        ({ atomicBeef } = unwrap(consumer.encodeAtomicBeef(signed.txid, beef), 'bind signed Atomic BEEF'));
+      }
     } catch (error) {
-      const abort = await this.store.load();
-      const released = wallet.abortAction(abort.stateBytes, ref);
-      if (released.status === 'ok') await this.store.commitCas(abort.version, released.nextStateBytes);
+      await this._abortDraft(ref);
       throw error;
     }
 
@@ -812,7 +833,12 @@ export class WalletRuntime {
         txid: e.txid,
         signedTx: signed.signedTx,
       }));
-    await this.store.commitCas(snap2.version, signed.nextStateBytes, outboxEntries, nextMeta2);
+    try {
+      await this.store.commitCas(snap2.version, signed.nextStateBytes, outboxEntries, nextMeta2);
+    } catch (error) {
+      if (error instanceof CasConflictError) await this._abortDraft(ref);
+      throw error;
+    }
 
     if (autoBroadcast && !noSend) {
       await this.drainOutbox();
@@ -828,6 +854,7 @@ export class WalletRuntime {
       changeAddress: changeOutputIndex !== null ? change.address : null,
       changeDerivationIndex: changeOutputIndex !== null ? changeIndex : null,
       signedTx: signed.signedTx,
+      ...(atomicBeef ? { atomicBeef } : {}),
       events: signed.events,
       ...(distribution ? {
         inputCount: selected.length,
@@ -945,6 +972,9 @@ export class WalletRuntime {
     outpoint = null,
     allowUnconfirmed = true,
     noSend = false,
+    reviewPayment = null,
+    includeAtomicBeef = false,
+    version = 2,
   }) {
     const parsed = p2pkhAddressToLockingScript(address, { network: this.network });
     const res = await this._executeSpend({
@@ -961,6 +991,9 @@ export class WalletRuntime {
       outpoint,
       allowUnconfirmed,
       noSend,
+      reviewPayment,
+      includeAtomicBeef,
+      version,
     });
     return {
       ...res,
@@ -1601,6 +1634,20 @@ export class WalletRuntime {
       scannedBrc29,
       balanceSatoshis,
     };
+  }
+
+  async _abortDraft(reference) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const snapshot = await this.store.load();
+      const released = wallet.abortAction(snapshot.stateBytes, reference);
+      if (released.status !== 'ok') return;
+      try {
+        await this.store.commitCas(snapshot.version, released.nextStateBytes);
+        return;
+      } catch (error) {
+        if (!(error instanceof CasConflictError) || attempt === 2) throw error;
+      }
+    }
   }
 
   async abortPendingAction(reference, origin = this.defaultOrigin) {

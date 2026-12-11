@@ -1,3 +1,4 @@
+import { mergeRawTxIntoBeef } from './atomic_beef.mjs';
 import * as consumer from '@bendbsv/core/consumer';
 import * as wallet from '@bendbsv/core/wallet';
 import { WalletError } from './wallet_runtime.mjs';
@@ -586,10 +587,7 @@ export class ProtectedPayments {
   }
 
   addGraphMember(beef, signedTx) {
-    const input = new Uint8Array(7 + signedTx.length);
-    input.set([2, 0, 0xbe, 0xef, 0, 1, 0]);
-    input.set(signedTx, 7);
-    return requireOk(consumer.mergeBeef(beef, input), 'assemble protected graph ancestry').beef;
+    return requireOk(mergeRawTxIntoBeef(beef, signedTx), 'assemble protected graph ancestry').beef;
   }
 
   delivery(rootTx, beef) {

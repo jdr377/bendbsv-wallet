@@ -18,3 +18,8 @@ ul { padding-left: 18px; }
 li { margin: 4px 0; overflow-wrap: anywhere; }
 li button { margin-left: 5px; }
 [hidden] { display: none !important; }
+
+article { margin-bottom: 10px; padding: 8px; border: 1px solid GrayText; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 8px; margin: 0 0 8px; }
+dt { font-weight: 600; }
+dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }

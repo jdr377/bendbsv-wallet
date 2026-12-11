@@ -26,8 +26,9 @@
       const id = crypto.randomUUID();
       const timer = setTimeout(() => {
         pending.delete(id);
+        if (method === 'createAction') window.postMessage({ protocol, direction: 'cancel', id }, target);
         reject(walletError('BendBSV wallet did not respond.', 1));
-      }, timeoutMs);
+      }, method === 'createAction' ? 120000 : timeoutMs);
       pending.set(id, { resolve, reject, timer });
       try {
         window.postMessage({ protocol, direction: 'request', id, method, args, originator }, target);

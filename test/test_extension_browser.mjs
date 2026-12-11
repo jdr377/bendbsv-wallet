@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import * as consumer from '@bendbsv/core/consumer';
+import { paymentFixture } from './fixtures/browser_payment.mjs';
 import { mainnetBlock1HeaderHex } from './fixtures/mainnet_header.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -142,26 +144,124 @@ try {
     assert.deepEqual((await evaluate(dapp, call('getNetwork'))).value, { network: 'mainnet' });
     const key = (await evaluate(dapp, call('getPublicKey', { identityKey: true }))).value.publicKey;
     assert.match(key, /^(02|03)[a-f0-9]{64}$/);
+    const funding = paymentFixture(key);
+    const broadcasts = [];
     headerFixture = async ({ sessionId, params }) => {
       const { pathname } = new URL(params.request.url);
-      const isTip = pathname.endsWith('/tip');
-      const body = isTip
-        ? Buffer.from(JSON.stringify({ height: 1, rawHeader: mainnetBlock1HeaderHex }))
-        : Buffer.from(mainnetBlock1HeaderHex, 'hex');
+      let body;
+      let responseCode = 200;
+      let contentType = 'application/json';
+      if (pathname.endsWith('/tip')) {
+        body = { height: 1, rawHeader: mainnetBlock1HeaderHex };
+      } else if (pathname.endsWith('/headers')) {
+        body = Buffer.from(mainnetBlock1HeaderHex, 'hex');
+      } else if (pathname.endsWith('/arcade/policy')) {
+        body = { policy: { miningFee: { satoshis: 100, bytes: 1000 } } };
+      } else if (pathname.endsWith('/txo/spends')) {
+        body = {};
+      } else if (pathname.endsWith('/beef/' + funding.displayTxid + '/proof')) {
+        body = funding.bump;
+      } else if (pathname.endsWith('/beef/' + funding.displayTxid + '/tx')) {
+        body = funding.funding;
+      } else if (pathname.endsWith('/arcade/tx') && params.request.method === 'POST') {
+        broadcasts.push(params.request.postDataEntries?.[0]?.bytes ?? '');
+        responseCode = broadcasts.length === 1 ? 503 : 200;
+        body = { txStatus: 'SEEN_ON_NETWORK' };
+      } else {
+        responseCode = 404;
+        body = {};
+      }
+      if (Buffer.isBuffer(body)) contentType = 'application/octet-stream';
+      else body = Buffer.from(JSON.stringify(body));
       await cdp('Fetch.fulfillRequest', {
-        requestId: params.requestId, responseCode: 200,
-        responseHeaders: [{ name: 'Content-Type', value: isTip ? 'application/json' : 'application/octet-stream' }],
+        requestId: params.requestId, responseCode, responseHeaders: [{ name: 'Content-Type', value: contentType }],
         body: body.toString('base64'),
       }, sessionId);
     };
-    await cdp('Fetch.enable', { patterns: [{ urlPattern: 'https://api.1sat.app/1sat/chaintracks/*' }] }, worker);
+    await cdp('Fetch.enable', { patterns: [{ urlPattern: 'https://api.1sat.app/*' }] }, worker);
     assert.deepEqual(await evaluate(popup, management('syncHeaders')), { ok: true, value: { height: 1 } });
-    await cdp('Fetch.disable', {}, worker);
     assert.deepEqual((await evaluate(dapp, call('getHeight'))).value, { height: 1 });
     assert.deepEqual((await evaluate(dapp, call('getHeaderForHeight', { height: 1 }))).value, { header: mainnetBlock1HeaderHex });
     assert.deepEqual((await evaluate(dapp, call('listOutputs', { basket: 'default' }))).value, { totalOutputs: 0, outputs: [] });
     assert.ok((await evaluate(dapp, call('listOutputs', { basket: 'internal-vault' }))).error);
-    assert.equal((await evaluate(dapp, call('createAction', { description: 'Send funds' }))).error.code, 2);
+
+    // Seed only the disposable browser profile with an explicit synthetic proof anchor and wallet fixture.
+    const seed = async (data) => {
+      const open = (name, version) => new Promise((resolve, reject) => {
+        const request = indexedDB.open(name, version);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      const put = (db, store, value) => new Promise((resolve, reject) => {
+        const tx = db.transaction(store, 'readwrite');
+        tx.objectStore(store).put(value);
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      const headers = await open('bendbsv-extension-headers', 2);
+      await put(headers, 'header_archive', {
+        id: JSON.stringify(['mainnet', 'height', '2']),
+        record: { height: 2n, header: Uint8Array.from(data.header), headerId: Uint8Array.from(data.headerId), cumulativeWork: new Uint8Array(32) },
+      });
+      headers.close();
+      const db = await open('bendbsv-ext-wallet', 1);
+      await put(db, 'wallets', {
+        id: data.identity, version: 1, nextOutboxId: 1, stateBytes: Uint8Array.from(data.stateBytes), metadata: null, outbox: [],
+      });
+      db.close();
+      return true;
+    };
+    assert.equal(await evaluate(popup, '(' + seed + ')(' + JSON.stringify({
+      identity: key, header: [...funding.header], headerId: [...funding.headerId], stateBytes: [...funding.stateBytes],
+    }) + ')'), true);
+
+    const args = {
+      description: 'Offline fixture payment',
+      outputs: [{ outputDescription: 'Return test funds', lockingScript: funding.outputScript.toString('hex'), satoshis: 125 }],
+    };
+    assert.equal((await evaluate(dapp, call('createAction', { ...args, options: { signAndProcess: false } }))).error.code, 2);
+    const startPayment = async () => {
+      await evaluate(dapp, 'window.payment = ' + call('createAction', args) + '; true');
+      await waitPage(popup, 'document.querySelector("[data-approval]") !== null');
+      const text = await evaluate(popup, 'document.querySelector("#payment-list").textContent');
+      assert.ok(text.includes(origin) && text.includes('125 sats') && text.includes('Miner fee'));
+    };
+    await startPayment();
+    assert.equal(broadcasts.length, 0);
+    await evaluate(popup, 'document.querySelector("[data-approval=false]").click(); true');
+    assert.match((await evaluate(dapp, 'window.payment')).error.message, /not approved/);
+    assert.equal(broadcasts.length, 0);
+    assert.equal((await evaluate(dapp, call('listOutputs', { basket: 'default' }))).value.totalOutputs, 1);
+    await waitPage(popup, 'document.querySelector("[data-approval]") === null');
+
+    await startPayment();
+    await cdp('Page.reload', {}, dapp);
+    await waitPage(dapp, 'document.readyState === "complete" && Boolean(window.CWI) && !window.payment');
+    await waitPage(popup, 'document.querySelector("[data-approval]") === null');
+    assert.equal(broadcasts.length, 0);
+    assert.equal(await evaluate(dapp, 'import("/client.js").then(({default: Client}) => { window.wallet = new Client("auto"); return true; })'), true);
+
+    await startPayment();
+    assert.equal(broadcasts.length, 0);
+    await evaluate(popup, 'document.querySelector("[data-approval=true]").click(); true');
+    const payment = await evaluate(dapp, 'window.payment');
+    assert.ok(payment.value, JSON.stringify(payment));
+    const { txid, tx } = payment.value;
+    assert.match(txid, /^[a-f0-9]{64}$/);
+    const verified = consumer.verifySpvAtHeights(Uint8Array.from(tx), {
+      mode: 'atomic', headers: [{ height: 2n, id: funding.headerId, header: funding.header }],
+      flags: 25, scriptWork: 4096, minimumFee: 0n,
+    });
+    assert.equal(verified.status, 'ok');
+    assert.equal(Buffer.from(verified.txid).reverse().toString('hex'), txid);
+    for (let i = 0; i < 50 && broadcasts.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(broadcasts.length, 1);
+    assert.equal((await evaluate(popup, management('syncWallet'))).ok, true);
+    assert.equal(broadcasts.length, 2);
+    assert.ok(broadcasts[0], 'Chrome captured the submitted transaction bytes');
+    assert.equal(broadcasts[0], broadcasts[1]);
+    assert.equal(Buffer.from(consumer.hash256(Buffer.from(broadcasts[0], 'base64')).digest).reverse().toString('hex'), txid);
+    assert.equal((await evaluate(dapp, call('listOutputs', { basket: 'default' }))).value.totalOutputs, 0);
     assert.equal(await evaluate(dapp, 'window.CWI.getNetwork({}, "spoof.example").then(() => false, () => true)'), true);
 
     const foreignTarget = (await cdp('Target.createTarget', { url: foreignOrigin, background: true })).targetId;
@@ -180,7 +280,7 @@ try {
     assert.equal((await evaluate(dapp, call('getPublicKey', { identityKey: true }))).value.publicKey, key);
     assert.equal((await evaluate(popup, management('revoke', { origin }))).ok, true);
     assert.match((await evaluate(dapp, call('getPublicKey', { identityKey: true }))).error.message, /connect/i);
-    console.log('BRC100_CHROME_OK discovery=auto identity=ok header=ok outputs=ok origin_grants=ok custody=ok');
+    console.log('BRC100_CHROME_OK discovery=auto identity=ok header=ok outputs=ok origin_grants=ok custody=ok payment=ok decline=ok navigation_cancel=ok outbox_retry=ok');
   } finally {
     await cdp('Browser.close').catch(() => {});
     await exited;
