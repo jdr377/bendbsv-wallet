@@ -253,6 +253,8 @@ static bw_req_ctx *req_ctx_begin(bw_app_state *state, gboolean is_refresh) {
 }
 
 static void req_ctx_finish(bw_req_ctx *ctx, bw_app_state *state) {
+    if (ctx == NULL)
+        return;
     if (state != NULL && state->cancellable == ctx->cancellable)
         g_clear_object(&state->cancellable);
     g_clear_object(&ctx->cancellable);

@@ -311,6 +311,9 @@ static GPtrArray *build_argv(const bw_launch_config *config, gboolean init_mode)
 static GSubprocess *spawn_from_config(const bw_launch_config *config, gboolean init_mode,
                                       GError **error) {
     GPtrArray *argv = build_argv(config, init_mode);
+    /* GSubprocessFlags is a flags enum: combining valid flag values is
+     * the intended argument (see the clang-tidy exclusions in
+     * scripts/check.sh for the opt-in enum-cast check). */
     GSubprocessLauncher *launcher =
         g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE |
                                   G_SUBPROCESS_FLAGS_STDERR_PIPE);

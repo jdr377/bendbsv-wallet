@@ -110,11 +110,15 @@ else
         while IFS= read -r -d '' file; do
             tidy_files+=("$file")
         done < <(find src tools test -type f -name '*.c' -print0 | sort -z)
-        # Inline tidy config (no .clang-tidy in this lane's scope). One narrow
-        # exclusion: clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling
+        # Inline tidy config (no .clang-tidy in this lane's scope). Two narrow
+        # exclusions: clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling
         # flags every memset/memcpy/fprintf (including the lead skeleton);
         # bounded glib APIs plus -Wformat=2 cover those call sites here.
-        tidy_config=$'Checks: "clang-analyzer-*,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,bugprone-unchecked-ret-val,bugprone-infinite-loop,bugprone-suspicious-include"\nWarningsAsErrors: "clang-analyzer-*,bugprone-unchecked-ret-val,bugprone-infinite-loop,bugprone-suspicious-include"\nHeaderFilterRegex: ".*"'
+        # clang-analyzer-optin.core.EnumCastOutOfRange expects a single
+        # enumerator and false-positives on GLib flag combinations such as
+        # G_SUBPROCESS_FLAGS_STDIN_PIPE|STDOUT_PIPE|STDERR_PIPE (bw_client.c),
+        # where bitwise combination of valid flags is the API contract.
+        tidy_config=$'Checks: "clang-analyzer-*,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,-clang-analyzer-optin.core.EnumCastOutOfRange,bugprone-unchecked-ret-val,bugprone-infinite-loop,bugprone-suspicious-include"\nWarningsAsErrors: "clang-analyzer-*,bugprone-unchecked-ret-val,bugprone-infinite-loop,bugprone-suspicious-include"\nHeaderFilterRegex: ".*"'
         if clang-tidy --config="$tidy_config" \
             --extra-arg=-Wall --extra-arg=-Wextra --extra-arg=-Wpedantic \
             --extra-arg=-Wformat=2 -p build/linux-dev "${tidy_files[@]}"; then
