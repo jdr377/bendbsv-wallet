@@ -1431,11 +1431,22 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
       return 'authorized';
     } },
   });
-  const onward = new WalletRuntime({ store: new MemoryCasStore(), keys: onwardKeys, chain, protectedCounterparty: trustSender });
+  let onwardSigns = 0;
+  let spendDuringOnwardSigning;
+  const onwardCustody = { ...onwardKeys, signInput(request) {
+    const signed = onwardKeys.signInput(request);
+    onwardSigns++;
+    if (spendDuringOnwardSigning) sim.spendsByOutpoint.set(spendDuringOnwardSigning, 'aa'.repeat(32));
+    return signed;
+  } };
+  const openOnward = () => new WalletRuntime({
+    store: new MemoryCasStore(), keys: onwardCustody, chain, protectedCounterparty: trustSender,
+  });
+  let onward = openOnward();
   let receiver = open(() => false);
   const stopSender = sender.startProtectedPaymentMonitor({ intervalMs: 60000 });
   let stopReceiver = receiver.startProtectedPaymentMonitor({ intervalMs: 60000 });
-  const stopOnward = onward.startProtectedPaymentMonitor({ intervalMs: 60000 });
+  let stopOnward = onward.startProtectedPaymentMonitor({ intervalMs: 60000 });
   const published = [];
   const broadcast = sim.peer.broadcaster.broadcast;
   let mineFunding = true;
@@ -1449,11 +1460,14 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     }
     return response;
   };
+  const draftChild = (parent, address, amount) => {
+    const locking = p2pkhAddressToLockingScript(address, { network: 'mainnet' }).lockingScript;
+    return concat(u32le(2), new Uint8Array([1]), consumer.hash256(parent).digest, u32le(0), new Uint8Array([0]),
+      u32le(0xffffffff), new Uint8Array([1]), u64le(amount), encodeVarInt(locking.length), locking, u32le(0));
+  };
   const signChild = (parent, key, address, amount) => {
     const source = parseTxInputsAndOutputs(parent).outputs[0];
-    const locking = p2pkhAddressToLockingScript(address, { network: 'mainnet' }).lockingScript;
-    const draft = concat(u32le(2), new Uint8Array([1]), consumer.hash256(parent).digest, u32le(0), new Uint8Array([0]),
-      u32le(0xffffffff), new Uint8Array([1]), u64le(amount), encodeVarInt(locking.length), locking, u32le(0));
+    const draft = draftChild(parent, address, amount);
     const result = key.signInput({ draftTx: draft, inputIndex: 0, sourceSatoshis: source.satoshis, sourceLockingScript: source.script });
     assert.equal(result.status, 'ok');
     return concat(draft.slice(0, 41), encodeVarInt(result.unlockingScript.length), result.unlockingScript, draft.slice(42));
@@ -1475,6 +1489,9 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     const childId = toHex(consumer.hash256(child).digest);
     const intake = { reference: 'forwarded', graph: delivery, children: [child] };
     await assert.rejects(receiver.retainProtectedExtension(intake), { status: 'permission-denied' });
+    await assert.rejects(receiver.prepareProtectedBatchChild({
+      batchReference: intake.reference, reference: 'draft', graph: delivery, draftTx: draftChild(original.signedTx, onwardAddress, 1200n),
+    }), { status: 'permission-denied' });
     stopReceiver();
     receiver = open(trustSender);
     stopReceiver = receiver.startProtectedPaymentMonitor({ intervalMs: 60000 });
@@ -1487,9 +1504,41 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     const packet = await receiver.exportProtectedGraph({ reference: intake.reference });
     assert.deepEqual(packet.roots, delivery.roots);
     assert.deepEqual(packet.ancestors, [child]);
-    const grandchild = signChild(child, onwardKeys, address, 900n);
-    const grandchildId = toHex(consumer.hash256(grandchild).digest);
-    await onward.retainProtectedExtension({ reference: 'onward', graph: packet, children: [grandchild] });
+    const onwardSigning = { batchReference: 'onward', reference: 'grandchild' };
+    const grandchildDraft = draftChild(child, address, 900n);
+    const basePublicationCount = published.length;
+    const pending = await onward.prepareProtectedBatchChild({ ...onwardSigning, graph: packet, draftTx: grandchildDraft });
+    assert.deepEqual(pending.signableTransaction, grandchildDraft);
+    assert.equal(onwardSigns, 0);
+    await assert.rejects(onward.prepareProtectedBatchChild({
+      ...onwardSigning, batchReference: 'competing', graph: packet, draftTx: grandchildDraft,
+    }), { status: 'outpoint-reserved' });
+    const backup = await onward.exportBackup({ includeProtectedState: true });
+    stopOnward();
+    onward = openOnward();
+    await onward.restoreBackup(backup);
+    stopOnward = onward.startProtectedPaymentMonitor({ intervalMs: 60000 });
+    const anchor = wallet.decodeProtectedPayment(fromHex((await sender.store.load()).metadata.protectedPayments177[original.reference].recordHex)).anchor;
+    const anchorKey = toHex(anchor.txid) + '.' + anchor.vout;
+    sim.spendsByOutpoint.set(anchorKey, 'aa'.repeat(32));
+    await assert.rejects(onward.signProtectedBatchChild(onwardSigning), { status: 'outpoint-not-spendable' });
+    assert.equal(onwardSigns, 0);
+    sim.spendsByOutpoint.delete(anchorKey);
+    spendDuringOnwardSigning = anchorKey;
+    await assert.rejects(onward.signProtectedBatchChild(onwardSigning), { status: 'outpoint-not-spendable' });
+    assert.equal(onwardSigns, 1);
+    const retainedDraft = (await onward.store.load()).metadata.protectedBatches177[onwardSigning.batchReference];
+    assert.equal(retainedDraft.pendingChild.reference, onwardSigning.reference);
+    assert.deepEqual(retainedDraft.children, []);
+    spendDuringOnwardSigning = undefined;
+    sim.spendsByOutpoint.delete(anchorKey);
+    const signedGrandchild = await onward.signProtectedBatchChild(onwardSigning);
+    const grandchildId = signedGrandchild.txidHex;
+    assert.equal(onwardSigns, 2);
+    assert.equal(published.length, basePublicationCount);
+    assert.deepEqual(signedGrandchild.protectedRoots, [
+      { txidHex: original.txidHex, mode: 'timestamp', deadline: original.deadline, foreign: true },
+    ]);
     await assert.rejects(receiver.publishProtectedBatch({ reference: intake.reference, sendWith: [original.txidHex] }),
       { status: 'invalid-format' });
     await assert.rejects(onward.publishProtectedBatch({ reference: 'onward', sendWith: [childId] }), { status: 'invalid-format' });
@@ -1526,7 +1575,8 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     mineFunding = true;
     const heightDeadline = (await headers.getHeight()) + 15n;
     const localRoot = await receiver.createProtectedPayment({
-      address, amountSatoshis: 1000n, reference: 'joined-local', label: 'p nosend expiry blockheight ' + heightDeadline, batch: true,
+      address: onwardAddress, amountSatoshis: 1000n, reference: 'joined-local',
+      label: 'p nosend expiry blockheight ' + heightDeadline, batch: true,
     });
     const parents = [offered, localRoot];
     const inheritedInputs = parents.map((parent) => parseTxInputsAndOutputs(parent.signedTx).outputs[0]);
@@ -1535,18 +1585,23 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     const prefix = concat(u32le(2), new Uint8Array([2]));
     const suffix = concat(new Uint8Array([1]), u64le(2000n), encodeVarInt(sendScript.length), sendScript, u32le(0));
     const rawDraft = concat(prefix, ...parents.map((parent) => input(parent, new Uint8Array())), suffix);
-    const localSignatures = inheritedInputs.map(({ satoshis, script }, inputIndex) => {
-      const signed = recipientKeys.signInput({ draftTx: rawDraft, inputIndex, sourceSatoshis: satoshis, sourceLockingScript: script });
-      assert.equal(signed.status, 'ok');
-      return signed.unlockingScript;
+    const caller = inheritedInputs[1];
+    const callerSignature = onwardKeys.signInput({
+      draftTx: rawDraft, inputIndex: 1, sourceSatoshis: caller.satoshis, sourceLockingScript: caller.script,
     });
-    const joinedChild = concat(prefix, ...parents.map((parent, index) => input(parent, localSignatures[index])), suffix);
-    const joinedId = toHex(consumer.hash256(joinedChild).digest);
-    const extension = { reference: 'mixed-join', graph: imported, children: [joinedChild], localRoots: [localRoot.reference] };
+    assert.equal(callerSignature.status, 'ok');
+    const extension = { reference: 'mixed-join' };
+    const joinedSigning = { batchReference: extension.reference, reference: 'joined-child' };
+    const joinedOptions = { ...joinedSigning, graph: imported, draftTx: rawDraft, roots: [localRoot.reference] };
     denyJoined = true;
-    await assert.rejects(receiver.retainProtectedExtension(extension), { status: 'permission-denied' });
+    await assert.rejects(receiver.prepareProtectedBatchChild(joinedOptions), { status: 'permission-denied' });
     denyJoined = false;
-    assert.deepEqual(await receiver.retainProtectedExtension(extension), { reference: extension.reference, txids: [joinedId] });
+    await receiver.prepareProtectedBatchChild(joinedOptions);
+    await assert.rejects(receiver.signProtectedBatchChild(joinedSigning), { status: 'bad-argument' });
+    const released = await receiver.signProtectedBatchChild({
+      ...joinedSigning, callerSpends: [{ inputIndex: 1, unlockingScript: callerSignature.unlockingScript }],
+    });
+    const { signedTx: joinedChild, txidHex: joinedId } = released;
     assert.deepEqual(inheritedApprovals.at(-1), [
       { txidHex: localRoot.txidHex, mode: 'blockheight', deadline: heightDeadline, foreign: false },
       { txidHex: offered.txidHex, mode: 'timestamp', deadline: offered.deadline, foreign: true },
@@ -1746,4 +1801,4 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   }
 }
 
-console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok brc177_sync=ok brc177_batch_sync=ok brc177_fence=ok brc177_reclaim_reorg=ok brc177_cross_wallet=ok brc177_mixed_roots=ok brc177_signable_child=ok browser_safe=ok');
+console.log('RECOVERABLE_FLOW_OK local=ok crash_restart=ok restore_spend_change=ok gap_scan=ok brc29=ok companion_hw=ok m4_mixed_funding=ok m4_spend_reorg=ok m4_distribution=ok m4_protected=ok brc177_two_phase=ok brc177_callers=ok brc177_publication=ok brc177_batch=ok brc177_backup=ok brc177_lifecycle=ok brc177_sync=ok brc177_batch_sync=ok brc177_fence=ok brc177_reclaim_reorg=ok brc177_cross_wallet=ok brc177_mixed_roots=ok brc177_signable_child=ok brc177_signable_delivery=ok browser_safe=ok');
