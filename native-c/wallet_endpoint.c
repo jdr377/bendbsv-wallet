@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "wallet_actions.h"
+#include "wallet_operator.h"
 #include "wallet_outbox.h"
 #include <inttypes.h>
 #include <sys/file.h>
@@ -10,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,7 +54,9 @@ typedef struct {
 
 typedef struct {
     int directory;
+    const char *path;
     const char *worker, *archive_tool, *archive_dir;
+    wallet_operator_state opstate;
     uint8_t identity[33];
     pending_approval pending[MAX_PENDING];
     pending_action action;
@@ -618,23 +622,113 @@ chain:
     return false;
 }
 
-static int run_listener(desktop_wallet *wallet, uint16_t port) {
-    struct pollfd fds[] = {{.fd = -1, .events = POLLIN}, {.fd = -1, .events = POLLIN}};
+/* Operator host callbacks: thin wrappers over the endpoint's existing
+ * grant, ticket, pending-approval and discovery state. */
+static bool op_discovery_configured(void *context) { return ((desktop_wallet *)context)->discovery.program != NULL; }
+
+static bool op_discovery_synced(void *context) { return ((desktop_wallet *)context)->discovery.synced; }
+
+static void op_nudge_discovery(void *context) { ((desktop_wallet *)context)->discovery.next_poll = 0; }
+
+static bool op_delivery_configured(void *context) { return ((desktop_wallet *)context)->delivery.program != NULL; }
+
+static int op_change_approval(void *context, const char *origin, bool allow) {
+    return change_approval(((desktop_wallet *)context)->path, origin, allow);
+}
+
+static bool op_deny_origin(void *context, const char *origin) {
+    desktop_wallet *wallet = context;
+    for (size_t i = 0; i < MAX_PENDING; ++i) {
+        pending_approval *pending = &wallet->pending[i];
+        if (pending->fd >= 0 && !strcmp(pending->origin, origin)) {
+            wallet_wire_error(pending->fd, pending->origin, 1, "Desktop wallet denied this site.");
+            close(pending->fd);
+            pending->fd = -1;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool op_dapp_decide(void *context, const char *ticket, bool confirm) {
+    desktop_wallet *wallet = context;
+    pending_action *action = &wallet->action;
+    if (action->fd < 0 || strcmp(action->ticket, ticket) || wallet_now_ms() >= action->deadline) return false;
+    return set_action_decision(wallet->path, ticket, confirm) == 0;
+}
+
+static size_t op_list_pending(void *context, wallet_operator_pending_origin *out, size_t cap) {
+    desktop_wallet *wallet = context;
+    size_t count = 0;
+    for (size_t i = 0; i < MAX_PENDING && count < cap; ++i) {
+        pending_approval *pending = &wallet->pending[i];
+        if (pending->fd < 0) continue;
+        strcpy(out[count].origin, pending->origin);
+        out[count].expires_at_ms = pending->deadline;
+        ++count;
+    }
+    return count;
+}
+
+static bool op_get_dapp_review(void *context, char ticket[37], char origin[WALLET_ORIGIN_MAX + 1],
+                               wallet_review *review, uint64_t *deadline_ms) {
+    desktop_wallet *wallet = context;
+    pending_action *action = &wallet->action;
+    if (action->fd < 0) return false;
+    strcpy(ticket, action->ticket);
+    strcpy(origin, action->request.origin);
+    *review = action->review;
+    *deadline_ms = action->deadline;
+    return true;
+}
+
+static int run_listener(desktop_wallet *wallet, uint16_t port, bool operator_mode) {
+    struct pollfd fds[] = {{.fd = -1, .events = POLLIN}, {.fd = -1, .events = POLLIN}, {.fd = -1, .events = POLLIN}};
     fds[0].fd = listen_loopback(AF_INET, &port);
     if (fds[0].fd < 0) return -1;
     fds[1].fd = listen_loopback(AF_INET6, &port);
     const bool dual = fds[1].fd >= 0;
-    printf("Ready http://%s:%u\n", dual ? "localhost" : "127.0.0.1", (unsigned)port);
-    fflush(stdout);
+    wallet_operator_host host = {0};
+    if (operator_mode) {
+        /* Stdout carries protocol frames only. SIGPIPE is ignored so a
+         * closed GUI pipe surfaces as a write error, not process death. */
+        signal(SIGPIPE, SIG_IGN);
+        int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+        if (flags >= 0) fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
+        fds[2].fd = STDIN_FILENO;
+        host = (wallet_operator_host){
+            .context = wallet, .directory = wallet->directory, .commands = &wallet->commands,
+            .profile_path = wallet->path, .discovery_configured = op_discovery_configured,
+            .discovery_synced = op_discovery_synced, .nudge_discovery = op_nudge_discovery,
+            .delivery_configured = op_delivery_configured, .change_approval = op_change_approval,
+            .deny_origin = op_deny_origin, .dapp_decide = op_dapp_decide, .list_pending = op_list_pending,
+            .get_dapp_review = op_get_dapp_review,
+        };
+    } else {
+        printf("Ready http://%s:%u\n", dual ? "localhost" : "127.0.0.1", (unsigned)port);
+        fflush(stdout);
+    }
     for (;;) {
         bool pending = check_approvals(wallet);
         pending = check_action(wallet) || pending;
         wallet_discover(&wallet->commands, &wallet->discovery);
         wallet_deliver(&wallet->commands, &wallet->delivery, &wallet->discovery);
         pending = check_publication(wallet) || pending;
-        int ready = poll(fds, 2, pending ? 100 : wallet->delivery.program || wallet->discovery.program ? 500 : -1);
+        int timeout = pending ? 100 : wallet->delivery.program || wallet->discovery.program ? 500 : -1;
+        if (operator_mode && wallet_operator_has_line(&wallet->opstate)) timeout = 0;
+        int ready = poll(fds, operator_mode ? 3 : 2, timeout);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) break;
+        if (operator_mode &&
+            (wallet_operator_has_line(&wallet->opstate) ||
+             (fds[2].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)))) {
+            wallet_operator_service(&wallet->opstate, &host, STDIN_FILENO);
+            if (wallet->opstate.shutdown_requested || wallet->opstate.stdin_eof) {
+                close(fds[0].fd);
+                if (dual) close(fds[1].fd);
+                return 0;
+            }
+        }
         for (size_t i = 0; i < 2; ++i) {
             if (!(fds[i].revents & POLLIN)) continue;
             int fd = accept(fds[i].fd, NULL, NULL);
@@ -661,7 +755,7 @@ static int run_listener(desktop_wallet *wallet, uint16_t port) {
     return -1;
 }
 
-static int serve(int argc, char **argv) {
+static int serve(int argc, char **argv, bool operator_mode) {
     uint16_t port = DEFAULT_PORT;
     if (argc >= 7) {
         char *end;
@@ -671,8 +765,13 @@ static int serve(int argc, char **argv) {
         port = (uint16_t)n;
     }
     desktop_wallet wallet = {
-        .directory = open_directory(argv[2]), .worker = argv[3], .archive_tool = argv[4], .archive_dir = argv[5],
+        .directory = open_directory(argv[2]), .path = argv[2], .worker = argv[3], .archive_tool = argv[4],
+        .archive_dir = argv[5],
     };
+    if (operator_mode && !wallet_operator_state_init(&wallet.opstate)) {
+        if (wallet.directory >= 0) close(wallet.directory);
+        return -1;
+    }
     for (int i = 7; i < argc; ++i) {
         if (i == 7 && !strcmp(argv[i], "-")) continue;
         if (argv[i][0] != '/' || access(argv[i], X_OK)) {
@@ -703,7 +802,7 @@ static int serve(int argc, char **argv) {
         close(wallet.directory);
         return -1;
     }
-    int result = run_listener(&wallet, port);
+    int result = run_listener(&wallet, port, operator_mode);
     bendbsv_session_close(wallet.commands.engine);
     close(wallet.directory);
     return result;
@@ -720,14 +819,15 @@ int main(int argc, char **argv) {
         int dir = open_directory(argv[2]);
         if (dir < 0) result = -1;
         else { result = native_wallet_queue(dir, !strcmp(argv[1], "delivery")); close(dir); }
-    } else if ((argc >= 6 && argc <= 9) && !strcmp(argv[1], "serve")) result = serve(argc, argv);
+    } else if ((argc >= 6 && argc <= 9) && !strcmp(argv[1], "serve")) result = serve(argc, argv, false);
+    else if ((argc >= 6 && argc <= 9) && !strcmp(argv[1], "serve-operator")) result = serve(argc, argv, true);
     else {
         fprintf(stderr, "Usage:\n"
             "  %s init <wallet-dir>\n"
             "  %s approve|revoke <wallet-dir> <origin>\n"
             "  %s approve-action|reject-action <wallet-dir> <review-ticket>\n"
             "  %s queued|delivery <wallet-dir>\n"
-            "  %s serve <wallet-dir> <worker> <header-archive> <archive-dir> [port [absolute-broadcaster|- [absolute-spend-source]]]\n",
+            "  %s serve|serve-operator <wallet-dir> <worker> <header-archive> <archive-dir> [port [absolute-broadcaster|- [absolute-spend-source]]]\n",
             argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
