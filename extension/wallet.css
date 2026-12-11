@@ -1,0 +1,20 @@
+:root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+body { margin: 0; min-width: 350px; max-width: 470px; }
+header, main { padding: 14px 18px; }
+header { border-bottom: 1px solid GrayText; }
+header p, section p { margin: 4px 0 10px; }
+h1 { font-size: 19px; margin: 0; }
+h2 { font-size: 15px; margin: 0 0 6px; }
+section, form { margin-bottom: 16px; }
+label, input, textarea, output { display: block; }
+input, textarea {
+  box-sizing: border-box; width: 100%; margin: 4px 0 10px; padding: 6px;
+  font: inherit;
+}
+button { padding: 5px 9px; font: inherit; cursor: pointer; }
+output { overflow-wrap: anywhere; margin: 6px 0; user-select: text; }
+.actions { display: flex; flex-wrap: wrap; gap: 6px; }
+ul { padding-left: 18px; }
+li { margin: 4px 0; overflow-wrap: anywhere; }
+li button { margin-left: 5px; }
+[hidden] { display: none !important; }

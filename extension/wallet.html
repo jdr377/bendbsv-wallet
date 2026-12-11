@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BendBSV Wallet</title>
+  <link rel="stylesheet" href="wallet.css">
+  <script type="module" src="wallet.js"></script>
+</head>
+<body>
+  <header>
+    <h1>BendBSV Wallet</h1>
+    <p id="wallet-status">Opening wallet…</p>
+  </header>
+  <main>
+    <form id="unlock-form" hidden>
+      <label for="password">Wallet password</label>
+      <input id="password" type="password" required minlength="12" autocomplete="off">
+      <div id="restore-fields" hidden>
+        <label for="restore">Recovery phrase</label>
+        <textarea id="restore" rows="3" autocomplete="off" spellcheck="false"></textarea>
+      </div>
+      <div class="actions">
+        <button id="unlock" type="submit">Unlock</button>
+        <button id="restore-toggle" type="button" hidden>Restore wallet</button>
+      </div>
+    </form>
+    <section id="backup" hidden>
+      <h2>Recovery phrase</h2>
+      <p>Save these words before closing the popup.</p>
+      <output id="phrase"></output>
+      <button id="dismiss-phrase" type="button">Hide phrase</button>
+    </section>
+    <section id="unlocked" hidden>
+      <h2>Site access</h2>
+      <p id="request-status"></p>
+      <ul id="requests"></ul>
+      <button id="lock" type="button">Lock wallet</button>
+      <ul id="grants"></ul>
+    </section>
+    <section>
+      <h2>Verified headers</h2>
+      <p id="height">Loading…</p>
+      <button id="sync" type="button">Sync next header batch</button>
+    </section>
+    <p id="message" role="status"></p>
+  </main>
+</body>
+</html>

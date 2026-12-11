@@ -1,0 +1,90 @@
+const element = (id) => document.getElementById(id);
+let state;
+let restoring = false;
+
+async function call(method, args = {}) {
+  const reply = await chrome.runtime.sendMessage({ channel: 'wallet-ui', method, ...args });
+  if (reply?.ok !== true) throw new Error(reply?.error?.message ?? 'The extension did not respond.');
+  return reply.value;
+}
+
+function action(button, handler) {
+  button.disabled = true;
+  element('message').textContent = '';
+  return Promise.resolve().then(handler).catch((error) => {
+    element('message').textContent = error.message;
+  }).finally(async () => {
+    button.disabled = false;
+    try {
+      await refresh();
+    } catch (error) {
+      element('message').textContent = error.message;
+    }
+  });
+}
+
+async function refresh() {
+  state = await call('status');
+  element('wallet-status').textContent = state.unlocked ? 'Unlocked' : state.initialized ? 'Locked' : 'Set up your wallet';
+  element('unlock-form').hidden = state.unlocked;
+  element('unlocked').hidden = !state.unlocked;
+  element('restore-toggle').hidden = state.initialized;
+  element('restore-toggle').textContent = restoring ? 'Create a wallet' : 'Restore wallet';
+  element('restore-fields').hidden = !restoring || state.initialized;
+  element('unlock').textContent = state.initialized ? 'Unlock' : restoring ? 'Restore' : 'Create wallet';
+  element('request-status').textContent = state.requests.length
+    ? 'Allow the sites you recognize to read wallet data.'
+    : 'No pending site requests.';
+  const requests = state.requests.map((origin) => {
+    const item = document.createElement('li');
+    item.textContent = origin;
+    const allow = document.createElement('button');
+    allow.type = 'button';
+    allow.textContent = 'Allow reads';
+    allow.onclick = () => action(allow, () => call('grant', { origin }));
+    item.append(allow);
+    return item;
+  });
+  element('requests').replaceChildren(...requests);
+  element('height').textContent = state.height.toLocaleString();
+  const grants = state.origins.map((origin) => {
+    const item = document.createElement('li');
+    item.textContent = origin;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = 'Disconnect';
+    remove.onclick = () => action(remove, () => call('revoke', { origin }));
+    item.append(remove);
+    return item;
+  });
+  element('grants').replaceChildren(...grants);
+}
+
+element('unlock-form').onsubmit = (event) => {
+  event.preventDefault();
+  void action(element('unlock'), async () => {
+    const password = element('password').value;
+    const mnemonic = element('restore').value;
+    element('password').value = '';
+    element('restore').value = '';
+    const result = await call(state.initialized ? 'unlock' : restoring ? 'restore' : 'create', { password, mnemonic });
+    if (result.mnemonic) {
+      element('phrase').textContent = result.mnemonic;
+      element('backup').hidden = false;
+    }
+  });
+};
+element('restore-toggle').onclick = () => {
+  restoring = !restoring;
+  void refresh();
+};
+element('dismiss-phrase').onclick = () => {
+  element('phrase').textContent = '';
+  element('backup').hidden = true;
+};
+element('lock').onclick = () => action(element('lock'), async () => {
+  await call('lock');
+  element('dismiss-phrase').click();
+});
+element('sync').onclick = () => action(element('sync'), () => call('syncHeaders'));
+void refresh().catch((error) => { element('message').textContent = error.message; });

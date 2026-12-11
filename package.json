@@ -23,8 +23,9 @@
     "./recipes/companion-signer": "./src/recipes/companion_signer.mjs"
   },
   "scripts": {
-    "test": "node test/run_all.mjs && node test/test_header_store.mjs && node test/test_reconciler.mjs && node test/test_peer_adapters.mjs && node test/test_recoverable_flow.mjs",
-    "demo": "node demo/server.mjs"
+    "test": "node test/run_all.mjs && node test/test_header_store.mjs && node test/test_reconciler.mjs && node test/test_peer_adapters.mjs && node test/test_recoverable_flow.mjs && node test/test_brc100_outputs.mjs",
+    "demo": "node demo/server.mjs",
+    "build:extension": "node scripts/build_extension.mjs"
   },
   "engines": {
     "node": ">=20.0.0"

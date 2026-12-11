@@ -39,7 +39,8 @@ The **Receive wallet** panel uses a BRC-75 wallet opened from its recovery phras
 ### Pick a Recipe
 
 - **Node / Linux Desktop:** `createNodeDesktopWallet({ dataDir, identityPriv, chain })`
-- **Browser Extension:** `createBrowserExtensionWallet({ indexedDB, identityPriv, chain, allowedOrigins, onPrompt })`
+- **Chrome Extension:** Build the isolated BRC-100 browser wallet with `npm run build:extension`. See [extension/README.md](extension/README.md) for WalletClient usage and supported calls.
+- **Browser Extension Recipe:** `createBrowserExtensionWallet({ indexedDB, identityPriv, chain, allowedOrigins, onPrompt })`
 - **Companion Hardware Signer:** `createCompanionHostWallet({ device, store, chain })` paired with `createCompanionSignerDevice({ identityPriv, maxFeeSatoshis, confirmSpend })`
 
 ## Native C99 Desktop Shell (`native-c/`)

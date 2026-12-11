@@ -26,15 +26,13 @@ import {
 } from '../index.mjs';
 import * as browserEntry from '../browser.mjs';
 
+import { mainnetBlock1HeaderHex } from './fixtures/mainnet_header.mjs';
+
 const fromHex = (h) => Uint8Array.from(Buffer.from(h, 'hex'));
 const toHex = (b) => Buffer.from(b).toString('hex');
 
 /* Real Bitcoin SV mainnet blocks 1..3 extending MAINNET_GENESIS_CHECKPOINT (block 0). */
-const MAINNET_BLK_1 = fromHex(
-  '010000006fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000' +
-  '982051fd1e4ba744bbbe680e1fee14677ba1a3c3540bf7b1cdb606e857233e0e' +
-  '61bc6649ffff001d01e36299'
-);
+const MAINNET_BLK_1 = fromHex(mainnetBlock1HeaderHex);
 const MAINNET_BLK_2 = fromHex(
   '010000004860eb18bf1b1620e37e9490fc8a427514416fd75159ab86688e9a8300000000' +
   'd5fdcc541e25de1c7a5addedf24858b8bb665c9f36ef744ee42c316022c90f9b' +
