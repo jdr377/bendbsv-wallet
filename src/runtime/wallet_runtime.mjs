@@ -1891,7 +1891,7 @@ export class WalletRuntime {
     basket = null,
     tags = [],
     tagMode = 'any',
-    limit = 100,
+    limit = 10,
     offset = 0,
     includeDetails = false,
     origin = this.defaultOrigin,

@@ -86,7 +86,9 @@ async function listOutputs(runtime, args, origin) {
 }
 
 function paymentDescription(value) {
-  const length = typeof value === 'string' ? encoder.encode(value).length : 0;
+  // BRC-100 counts characters. Reject unpaired surrogates before encoding.
+  if (typeof value !== 'string' || value.length > 4000 || /[\uD800-\uDFFF]/u.test(value)) return false;
+  const length = Array.from(value).length;
   return length >= 5 && length <= 2000;
 }
 

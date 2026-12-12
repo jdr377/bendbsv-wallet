@@ -38,4 +38,47 @@ assert.deepEqual(result, {
 assert.deepEqual(await handleBrc100({
   method: 'listOutputs', args: { basket: 'mybasket', offset: 1 },
 }, origin, context), { totalOutputs: 1, outputs: [] });
+// Synthetic host data. No network or transaction submission.
+const eleven = wallet.emptyWalletState();
+for (let vout = 0; vout < 11; ++vout) eleven.outputs.push({ ...output, vout });
+const identity = '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
+const appWallet = new WalletRuntime({
+  store: new MemoryCasStore(wallet.encodeWalletState(eleven)),
+  keys: { identityPub: Uint8Array.from(Buffer.from(identity, 'hex')) },
+  chain: {},
+});
+const app = { ...context, getAuthorizedWallet: site => site === origin ? appWallet : null };
+const call = (method, args) => handleBrc100({ method, args }, origin, app);
+assert.equal((await appWallet.listOutputs({ basket: 'mybasket' })).rows.length, 10);
+const page = await call('listOutputs', { basket: 'mybasket' });
+assert.equal(page.totalOutputs, 11);
+assert.equal(page.outputs.length, 10);
+const rest = await call('listOutputs', { basket: 'mybasket', offset: 10 });
+assert.equal(rest.outputs.length, 1);
+assert.ok(!page.outputs.some(row => row.outpoint === rest.outputs[0].outpoint));
+
+// BRC-42 application requests must never acquire a signing scalar.
+assert.deepEqual(await call('getPublicKey', { identityKey: true }), { publicKey: identity });
+for (const method of ['getPrivateKey', 'brc42DerivePrivate', 'brc43Derive', 'ecdsaSign', 'createSignature']) {
+  await assert.rejects(call(method, { identityKey: true, wantPrivate: true }), { code: 2 });
+}
+await assert.rejects(call('getPublicKey', { identityKey: true, wantPrivate: true }), { code: 2 });
+
+let calls = 0;
+const payment = (description, outputDescription = 'merchant payment') => handleBrc100({
+  method: 'createAction', args: {
+    description, outputs: [{ satoshis: 1, outputDescription, lockingScript: '76a914' + '00'.repeat(20) + '88ac' }],
+  },
+}, origin, { ...app, createPayment: (_, site, draft) => {
+  assert.equal(site, origin);
+  assert.equal(draft.description, description);
+  calls++;
+} });
+await payment('é'.repeat(5));
+await payment('😀'.repeat(2000));
+for (const invalid of ['é'.repeat(4), '😀'.repeat(2001), 'aaaa\ud800']) {
+  await assert.rejects(payment(invalid), { code: 6 });
+  await assert.rejects(payment('merchant payment', invalid), { code: 6 });
+}
+assert.equal(calls, 2);
 console.log('BRC100_OUTPUTS_OK wire_order=ok tags=ok pagination=ok spent_excluded=ok');
