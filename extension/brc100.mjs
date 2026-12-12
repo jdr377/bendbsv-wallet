@@ -62,7 +62,8 @@ async function listOutputs(runtime, args, origin) {
     throw invalid('Invalid output-list flags.');
   }
   if (!validText(basket) || !Number.isSafeInteger(limit) || limit < 1 || limit > 10000 ||
-      !Number.isSafeInteger(offset) || offset < 0 || !Array.isArray(tags) || tags.length > 10000 ||
+      !Number.isSafeInteger(offset) || offset < -4294967296 || offset > 4294967295 ||
+      !Array.isArray(tags) || tags.length > 10000 ||
       !tags.every(validText) || !['any', 'all'].includes(tagQueryMode) ||
       (seekPermission !== undefined && typeof seekPermission !== 'boolean')) {
     throw invalid('Invalid BRC-100 output-list arguments.');

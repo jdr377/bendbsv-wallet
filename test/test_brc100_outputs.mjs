@@ -57,6 +57,20 @@ const rest = await call('listOutputs', { basket: 'mybasket', offset: 10 });
 assert.equal(rest.outputs.length, 1);
 assert.ok(!page.outputs.some(row => row.outpoint === rest.outputs[0].outpoint));
 
+const list = offset => call('listOutputs', { basket: 'mybasket', limit: 2, offset });
+for (const offset of [-4294967297, 4294967296, 0.5]) {
+  await assert.rejects(list(offset), { code: 6 });
+}
+if (wallet.encodeListOutputsQuery({ offset: -1 })[1] === 2) {
+  for (const [offset, indices] of [[-1, [10, 9]], [-2, [9, 8]], [-11, [0]], [-12, []]]) {
+    const result = await list(offset);
+    assert.equal(result.totalOutputs, 11);
+    assert.deepEqual(result.outputs.map(o => Number(o.outpoint.split('.')[1])), indices);
+  }
+} else {
+  await assert.rejects(list(-1), { status: 'unsupported' });
+}
+
 // BRC-42 application requests must never acquire a signing scalar.
 assert.deepEqual(await call('getPublicKey', { identityKey: true }), { publicKey: identity });
 for (const method of ['getPrivateKey', 'brc42DerivePrivate', 'brc43Derive', 'ecdsaSign', 'createSignature']) {

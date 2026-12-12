@@ -1896,6 +1896,14 @@ export class WalletRuntime {
     includeDetails = false,
     origin = this.defaultOrigin,
   } = {}) {
+    if (!Number.isInteger(offset) || offset < -4294967296 || offset > 4294967295 ||
+        !Number.isInteger(limit) || limit < 1 || limit > 10000) {
+      throw new WalletError('bad-argument', 'output page is outside the core query range');
+    }
+    // Older core packages encode -1 as a very large forward skip.
+    if (offset < 0 && wallet.encodeListOutputsQuery({ offset: -1 })[1] !== 2) {
+      throw new WalletError('unsupported', 'installed core lacks newest-first output queries');
+    }
     const permission = await this.approval.authorize({ origin, action: 'listOutputs', basket });
     const snap = permission === 'authorized' ? await this.refreshChainEvidence() : await this.store.load();
     const st = wallet.decodeWalletState(snap.stateBytes);
