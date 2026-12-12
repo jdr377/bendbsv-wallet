@@ -1,10 +1,11 @@
+import { checkActionLabels, validActionDescription as paymentDescription } from '../src/runtime/wallet_runtime.mjs';
 import { limits } from '@bendbsv/core/consumer';
 import { lockingScriptToP2pkhAddress } from '../src/runtime/address.mjs';
 import { reverseHex } from '../src/adapters/net_http.mjs';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const queryMethods = new Set(['getNetwork', 'getHeight', 'getHeaderForHeight', 'getPublicKey', 'listOutputs']);
+const queryMethods = new Set(['getNetwork', 'getHeight', 'getHeaderForHeight', 'getPublicKey', 'listOutputs', 'listActions']);
 const emptyMethods = new Set(['getVersion', 'isAuthenticated', 'getNetwork', 'getHeight']);
 const basketArgs = new Set(['basket', 'limit', 'offset', 'tags', 'tagQueryMode', 'seekPermission', 'includeTags', 'includeLabels', 'includeCustomInstructions', 'include', 'includeEntireTransactions']);
 
@@ -55,7 +56,6 @@ async function listOutputs(runtime, args, origin) {
     throw unsupported('This output listing option is unavailable.');
   }
   const { basket, limit = 10, offset = 0, tags = [], tagQueryMode = 'any', seekPermission, includeTags, includeLabels, includeCustomInstructions, include, includeEntireTransactions } = args;
-  if (includeLabels === true) throw unsupported('Transaction labels are unavailable.');
   if ((include !== undefined && !['locking scripts', 'entire transactions'].includes(include)) ||
       (includeEntireTransactions === true && include === 'locking scripts')) {
     throw invalid('Invalid output inclusion mode.');
@@ -71,7 +71,7 @@ async function listOutputs(runtime, args, origin) {
     throw invalid('Invalid BRC-100 output-list arguments.');
   }
   const result = await runtime.listOutputs({
-    basket, limit, offset, tags, tagMode: tagQueryMode, origin,
+    basket, limit, offset, tags, tagMode: tagQueryMode, origin, includeLabels, seekPermission,
     includeDetails: include === 'locking scripts' || includeCustomInstructions === true,
     includeEntireTransactions: include === 'entire transactions' || includeEntireTransactions === true,
   });
@@ -85,16 +85,32 @@ async function listOutputs(runtime, args, origin) {
       ...(includeCustomInstructions && row.customInstructions != null
         ? { customInstructions: decoder.decode(row.customInstructions) } : {}),
       spendable: row.spendable,
+      ...(includeLabels && row.labels ? { labels: row.labels } : {}),
       ...(includeTags ? { tags: row.tags.map((tag) => decoder.decode(tag)) } : {}),
     })),
   };
 }
 
-function paymentDescription(value) {
-  // BRC-100 counts characters. Reject unpaired surrogates before encoding.
-  if (typeof value !== 'string' || value.length > 4000 || /[\uD800-\uDFFF]/u.test(value)) return false;
-  const length = Array.from(value).length;
-  return length >= 5 && length <= 2000;
+function actionLabels(labels) {
+  try {
+    return checkActionLabels(labels);
+  } catch (error) {
+    throw failure(error.status === 'permission-denied' ? 1 : 6, error.message);
+  }
+}
+
+const actionFlags = new Set(['includeLabels', 'includeInputs', 'includeInputSourceLockingScripts',
+  'includeInputUnlockingScripts', 'includeOutputs', 'includeOutputLockingScripts', 'seekPermission']);
+
+async function listActions(runtime, args, origin) {
+  const { labels, labelQueryMode = 'any', limit = 10, offset = 0, ...flags } = args;
+  if (Object.keys(flags).some(key => !actionFlags.has(key))) throw unsupported('Unknown history option.');
+  if (!['any', 'all'].includes(labelQueryMode) || !Number.isInteger(limit) || limit < 1 || limit > 10000 ||
+      !Number.isInteger(offset) || offset < 0 || offset > 0xffffffff ||
+      Object.values(flags).some(flag => typeof flag !== 'boolean')) {
+    throw invalid('Invalid BRC-100 history query.');
+  }
+  return runtime.listActions({ origin, labels: actionLabels(labels), labelQueryMode, limit, offset, ...flags });
 }
 
 function callerFunding(inputs, inputBEEF) {
@@ -132,7 +148,7 @@ function callerFunding(inputs, inputBEEF) {
     points.add(point);
     return {
       txid: Uint8Array.from(reverseHex(txid).match(/../g), (byte) => parseInt(byte, 16)),
-      vout, sequence: sequenceNumber,
+      vout, sequence: sequenceNumber, inputDescription,
       unlockingSize: supplied ? unlockingScript.length / 2 : unlockingScriptLength,
       ...(supplied ? { unlockingScript: Uint8Array.from(unlockingScript.match(/../g) ?? [], (byte) => parseInt(byte, 16)) } : {}),
     };
@@ -148,8 +164,8 @@ function paymentRequest(args, network) {
     throw invalid('Invalid BRC-100 createAction arguments.');
   }
   if (Object.keys(args).some((key) => !fields.includes(key)) ||
-      labels.length || lockTime !== 0) {
-    throw unsupported('Labels, nonzero lock time and additional createAction fields are unavailable.');
+      lockTime !== 0) {
+    throw unsupported('Nonzero lock time and additional createAction fields are unavailable.');
   }
   if (outputs.length < 1 || outputs.length > limits.buildRecipients) {
     throw invalid('Provide a supported number of payment outputs.');
@@ -184,7 +200,7 @@ function paymentRequest(args, network) {
   });
   const funding = callerFunding(inputs, inputBEEF);
   return {
-    description, recipients, version, callerFunding: funding,
+    description, recipients, version, callerFunding: funding, labels: actionLabels(labels),
     randomizeOutputs: options.randomizeOutputs ?? true,
     defer: options.signAndProcess === false || Boolean(funding?.inputs.some((input) => input.unlockingScript === undefined)),
     returnTXIDOnly: options.returnTXIDOnly === true,
@@ -202,7 +218,6 @@ function importRequest(args) {
       !Array.isArray(labels) || typeof seekPermission !== 'boolean') {
     throw invalid('Invalid BRC-100 internalizeAction arguments.');
   }
-  if (labels.length) throw unsupported('Transaction labels are unavailable.');
   if (!seekPermission) throw failure(1, 'Importing a transaction requires wallet approval.');
 
   const specs = outputs.map((output) => {
@@ -237,7 +252,7 @@ function importRequest(args) {
     }
     throw invalid('Supply the remittance matching the output protocol.');
   });
-  return { atomicBeef: Uint8Array.from(tx), outputs: specs, description };
+  return { atomicBeef: Uint8Array.from(tx), outputs: specs, description, labels: actionLabels(labels) };
 }
 
 function draftReference(reference) {
@@ -338,6 +353,8 @@ export async function handleBrc100(request, origin, { version, getAuthorizedWall
     case 'abortAction':
       if (Object.keys(args).length !== 1) throw invalid('A reference is required to abort the prepared payment.');
       return abortPayment(runtime, origin, draftReference(args.reference));
+    case 'listActions':
+      return listActions(runtime, args, origin);
     case 'listOutputs':
       return listOutputs(runtime, args, origin);
   }

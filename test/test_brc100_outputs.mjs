@@ -131,6 +131,66 @@ await assert.rejects(queryEvidence({ ...evidenceChain, async getInputBeef() {
   return inputBeef;
 } }), { status: 'invalid-transition' });
 
+// Synthetic persisted records independently distinguish selection, projection, and authorization.
+const storedActions = Array.from({ length: 11 }, (_, index) => ({
+  origin, id: Buffer.from([index, ...new Uint8Array(31)]).toString('hex'),
+  satoshis: 100 + index, isOutgoing: index % 2 === 0, description: 'Test action ' + index,
+  labels: index % 2 === 0 ? ['sale', 'fruit'] : ['fruit'],
+  version: 2, lockTime: 500 + index, inputs: [], outputs: [], trackedIndices: [],
+}));
+const historyStore = new MemoryCasStore(wallet.emptyWalletState(), { brc100ActionsV1: storedActions });
+const actions = (args, approval) => handleBrc100({ method: 'listActions', args }, origin, {
+  ...context, getAuthorizedWallet: () => new WalletRuntime({ store: historyStore, keys: {}, chain: {}, approval }),
+});
+const corrupt = new WalletRuntime({
+  store: new MemoryCasStore(wallet.emptyWalletState(), {
+    brc100ActionsV1: [{ ...storedActions[0], description: 'bad' }],
+  }),
+  keys: {}, chain: {},
+});
+await assert.rejects(corrupt.listActions({ origin, labels: [] }), { status: 'invalid-format' });
+const first = await actions({ labels: [] });
+assert.equal(first.totalActions, 11);
+assert.equal(first.actions.length, 10);
+assert.deepEqual(first.actions[1], {
+  txid: '00'.repeat(31) + '01', satoshis: 101, description: 'Test action 1',
+  isOutgoing: false, version: 2, lockTime: 501, status: 'unproven',
+});
+const last = await actions({ labels: [], offset: 10, includeLabels: true });
+assert.equal(last.actions.length, 1);
+assert.equal(last.actions[0].lockTime, 510);
+assert.deepEqual(last.actions[0].labels, ['sale', 'fruit']);
+assert.equal((await actions({ labels: ['sale', 'fruit'] })).totalActions, 11);
+assert.equal((await actions({ labels: ['sale', 'fruit'], labelQueryMode: 'all' })).totalActions, 6);
+assert.equal((await actions({ labels: ['missing'] })).totalActions, 0);
+for (const args of [{}, { labels: [''] }, { labels: [' leading'] }, { labels: ['a'.repeat(301)] },
+  { labels: [], offset: -1 }, { labels: [], limit: 10001 }, { labels: [], includeInputs: 1 }]) {
+  await assert.rejects(actions(args), { code: 6 });
+}
+await assert.rejects(actions({ labels: ['p reserved'] }), { code: 1 });
+const restricted = { authorize: req => req.labels.includes('sale') ? 'denied' : 'authorized' };
+await assert.rejects(actions({ labels: ['fruit'], includeLabels: true }, restricted), { status: 'permission-denied' });
+assert.equal((await actions({ labels: ['fruit'] }, restricted)).totalActions, 11);
+let historyReads = 0;
+await assert.rejects(actions({ labels: [], seekPermission: false }, { authorize(req) {
+  assert.equal(req.seekPermission, false);
+  assert.equal(req.action, 'listActions');
+  historyReads++;
+  return 'denied';
+} }), { status: 'permission-denied' });
+assert.equal(historyReads, 1);
+
+// Larger than a single bridge packet, with the filtered page crossing a chunk boundary.
+const longLabels = Array.from({ length: 24 }, (_, i) => ('label' + i).padEnd(295, 'x'));
+const large = new MemoryCasStore(wallet.emptyWalletState(), {
+  brc100ActionsV1: storedActions.map(row => ({ ...row, labels: row.labels.concat(longLabels) })),
+});
+const across = await new WalletRuntime({ store: large, keys: {}, chain: {} }).listActions({
+  origin, labels: ['sale'], offset: 2, limit: 2,
+});
+assert.equal(across.totalActions, 6);
+assert.deepEqual(across.actions.map(a => a.lockTime), [504, 506]);
+
 // BRC-42 application requests must never acquire a signing scalar.
 assert.deepEqual(await call('getPublicKey', { identityKey: true }), { publicKey: identity });
 for (const method of ['getPrivateKey', 'brc42DerivePrivate', 'brc43Derive', 'ecdsaSign', 'createSignature']) {
@@ -155,4 +215,4 @@ for (const invalid of ['é'.repeat(4), '😀'.repeat(2001), 'aaaa\ud800']) {
   await assert.rejects(payment('merchant payment', invalid), { code: 6 });
 }
 assert.equal(calls, 2);
-console.log('BRC100_OUTPUTS_OK wire_order=ok tags=ok pagination=ok spent_excluded=ok');
+console.log('BRC100_OUTPUTS_OK history=ok labels=ok wire_order=ok tags=ok pagination=ok spent_excluded=ok');

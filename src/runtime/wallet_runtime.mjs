@@ -45,7 +45,8 @@ function signerOutputPlan(outputs) {
   return outputs.map(({ script, satoshis }) => ({ lockingScript: script, satoshis }));
 }
 
-function parseRawTxOutputs(rawTx) {
+// Decode presentation fields only from transactions already built or verified by Bend.
+function transactionDetails(rawTx) {
   const dv = new DataView(rawTx.buffer, rawTx.byteOffset, rawTx.byteLength);
   let pos = 4;
   const varint = () => {
@@ -56,10 +57,16 @@ function parseRawTxOutputs(rawTx) {
     throw new WalletError('invalid-format', 'unsupported 64-bit varint in tx');
   };
   const vin = varint();
+  const inputs = [];
   for (let i = 0; i < vin; ++i) {
+    const txid = rawTx.slice(pos, pos + 32);
+    const vout = dv.getUint32(pos + 32, true);
     pos += 36;
     const slen = varint();
-    pos += slen + 4;
+    const unlockingScript = rawTx.subarray(pos, pos + slen);
+    pos += slen;
+    inputs.push({ txid, vout, unlockingScript, sequenceNumber: dv.getUint32(pos, true) });
+    pos += 4;
   }
   const vout = varint();
   const outs = [];
@@ -71,7 +78,153 @@ function parseRawTxOutputs(rawTx) {
     pos += slen;
     outs.push({ index: i, satoshis, script });
   }
-  return outs;
+  return { inputs, outputs: outs, version: dv.getUint32(0, true), lockTime: dv.getUint32(pos, true) };
+}
+
+function parseRawTxOutputs(rawTx) {
+  return transactionDetails(rawTx).outputs;
+}
+
+const ACTION_HISTORY = 'brc100ActionsV1';
+const HISTORY_FIELDS = new Set(['includeLabels', 'includeInputs', 'includeInputSourceLockingScripts',
+  'includeInputUnlockingScripts', 'includeOutputs', 'includeOutputLockingScripts']);
+const displayTxid = bytes => toHex(bytes.slice().reverse());
+const decodeText = bytes => new TextDecoder().decode(bytes);
+
+export function validActionDescription(value) {
+  if (typeof value !== 'string' || value.length > 4000 || /[\uD800-\uDFFF]/u.test(value)) return false;
+  const length = Array.from(value).length;
+  return length >= 5 && length <= 2000;
+}
+
+export function checkActionLabels(labels) {
+  if (!Array.isArray(labels) || labels.length > 10000) throw new WalletError('bad-argument', 'invalid action labels');
+  // Leave room for one query and one result record within the packed bridge budget.
+  let bytes = 0;
+  for (const name of labels) {
+    if (typeof name !== 'string' || !name.length || name.length > 300 || name !== name.trim() ||
+        /[\u0000-\u001f\u007f-\u009f\uD800-\uDFFF]/u.test(name) || encodeReference(name).length > 300) {
+      throw new WalletError('bad-argument', 'invalid action label');
+    }
+    bytes += encodeReference(name).length + 2;
+    if (bytes > 32000) throw new WalletError('resource-limit', 'action labels exceed the packed query budget');
+    if (/^(admin|p )/i.test(name)) throw new WalletError('permission-denied', 'reserved action label');
+  }
+  return [...labels];
+}
+
+// Keep application metadata separate even if two origins present the same transaction.
+function actionHistory(metadata, origin) {
+  return new Map((metadata?.[ACTION_HISTORY] ?? []).filter(row => row.origin === origin).map(row => [row.id, row]));
+}
+
+function storeAction(metadata, { origin, description, labels, id, rawTx, satoshis, sources,
+  outputDescriptions, trackedIndices, isOutgoing }) {
+  const { inputs, outputs, version, lockTime } = transactionDetails(rawTx);
+  const record = {
+    origin, description, labels, id, satoshis: Number(satoshis), version, lockTime, isOutgoing, trackedIndices,
+    inputs: inputs.map(({ txid, vout, sequenceNumber, unlockingScript }, index) => {
+      const source = sources?.[index];
+      return {
+        sourceOutpoint: displayTxid(txid) + '.' + vout, unlockingScript: toHex(unlockingScript), sequenceNumber,
+        ...(source && {
+          sourceSatoshis: Number(source.satoshis), sourceLockingScript: toHex(source.lockingScript),
+          inputDescription: source.inputDescription ?? (isOutgoing ? 'Wallet funding input' : description),
+        }),
+      };
+    }),
+    outputs: outputs.map(({ index, satoshis, script }) => ({
+      outputIndex: index, satoshis: Number(satoshis), lockingScript: toHex(script),
+      outputDescription: outputDescriptions?.[index] ?? description,
+    })),
+  };
+  const rows = [...(metadata?.[ACTION_HISTORY] ?? [])];
+  const index = rows.findIndex(row => row.origin === origin && row.id === id);
+  if (index < 0) {
+    rows.push(record);
+  } else {
+    // An additional internalization of the same transaction cannot rewrite its direction,
+    // lose previously selected outputs or move it to a different history page.
+    const prior = rows[index];
+    const indices = [...new Set([...prior.trackedIndices, ...trackedIndices])];
+    const merged = {
+      ...prior, trackedIndices: indices, labels: checkActionLabels([...new Set([...prior.labels, ...labels])]),
+    };
+    if (!prior.isOutgoing) {
+      merged.satoshis = indices.reduce((sum, i) => sum + record.outputs[i].satoshis, 0);
+      if (sources) merged.inputs = record.inputs;
+    }
+    rows[index] = merged;
+  }
+  return { ...metadata, [ACTION_HISTORY]: rows };
+}
+
+// Preserve the Bend query's filtered offset and total across transport-sized chunks.
+// Even after filling the page we need each remaining chunk's match count.
+function selectActions(rows, options) {
+  const selected = [];
+  let total = 0;
+  function visit(chunk) {
+    const result = wallet.listActions({
+      ...options, rows: chunk, offset: Math.max(0, options.offset - total),
+      limit: Math.max(1, options.limit - selected.length),
+    });
+    if (result.status === 'resource-limit' && chunk.length > 1) {
+      const middle = Math.floor(chunk.length / 2);
+      visit(chunk.slice(0, middle));
+      visit(chunk.slice(middle));
+      return;
+    }
+    const page = unwrap(result, 'listActions');
+    total += page.total;
+    if (selected.length < options.limit) selected.push(...page.rows);
+  }
+  visit(rows);
+  return { rows: selected, total };
+}
+
+function projectAction(record, txid, tracked, noSend, options) {
+  const { description, satoshis, isOutgoing, labels, version, lockTime } = record;
+  if (!validActionDescription(description)) throw new WalletError('invalid-format', 'invalid stored action description');
+  const owned = new Set(record.trackedIndices);
+  const outputAt = index => owned.has(index) ? tracked.get(outpointKey(txid, index)) : undefined;
+  const confirmed = record.outputs.some(row => outputAt(row.outputIndex)?.confirmation);
+  const result = {
+    txid: displayTxid(txid), description, satoshis, isOutgoing, version, lockTime,
+    status: confirmed ? 'completed' : noSend.has(record.id) ? 'nosend' : 'unproven',
+  };
+  if (options.includeLabels) result.labels = [...labels];
+  if (options.includeInputs) {
+    result.inputs = record.inputs.map(({ sourceLockingScript, unlockingScript, ...row }) => {
+      if (row.sourceSatoshis == null) throw new WalletError('missing-dependency', 'history lacks funding source details');
+      if (!validActionDescription(row.inputDescription)) throw new WalletError('invalid-format', 'invalid stored input description');
+      return {
+        sourceOutpoint: row.sourceOutpoint, sourceSatoshis: row.sourceSatoshis,
+        inputDescription: row.inputDescription, sequenceNumber: row.sequenceNumber,
+        ...(options.includeInputSourceLockingScripts && { sourceLockingScript }),
+        ...(options.includeInputUnlockingScripts && { unlockingScript }),
+      };
+    });
+  }
+  if (options.includeOutputs) {
+    result.outputs = record.outputs.map(({ lockingScript, ...row }) => {
+      if (!validActionDescription(row.outputDescription)) throw new WalletError('invalid-format', 'invalid stored output description');
+      const trackedOutput = outputAt(row.outputIndex);
+      return {
+        outputIndex: row.outputIndex, satoshis: row.satoshis, outputDescription: row.outputDescription,
+        ...(options.includeOutputLockingScripts && { lockingScript }),
+        spendable: outputSpendable(trackedOutput, noSend),
+        basket: trackedOutput?.basket ? decodeText(trackedOutput.basket) : '',
+        tags: trackedOutput?.tags.map(decodeText) ?? [],
+        ...(trackedOutput?.customInstructions && { customInstructions: decodeText(trackedOutput.customInstructions) }),
+      };
+    });
+  }
+  return result;
+}
+
+function outputSpendable(row, noSend) {
+  return row?.status === 'unspent' && !row.chainSpend && !reclaimAwaitingProof(row) && !noSend.has(toHex(row.txid));
 }
 
 export class CasConflictError extends Error {
@@ -681,6 +834,7 @@ export class WalletRuntime {
     if (amount !== null) {
       await this._requireApproval({
         origin, action: 'createPayment', satoshis: amount,
+        ...(payment?.labels?.length && { labels: payment.labels }),
         ...((reviewPayment || payment) ? { reference } : {}),
       });
     }
@@ -816,18 +970,24 @@ export class WalletRuntime {
       if (!pending) throw new WalletError('runtime-failed', 'the wallet did not store the prepared transaction');
       draftTx = pending.rawTx;
     }
+    const history = payment?.description && {
+      origin, description: payment.description, labels: payment.labels ?? [], amount: amount.toString(),
+      outputDescriptions: payment.recipients?.map(row => row.outputDescription) ?? [payment.outputDescription],
+      trackedIndices: tracked.map(row => row.outputIndex),
+    };
+    if (changeOutputIndex !== null && history) history.outputDescriptions[changeOutputIndex] = 'Wallet change';
     if (payment?.defer) {
       const atomicBeef = this._addressPaymentBeef(draftTx, inputBeef);
       const record = {
-        origin, address: payment.address, description: payment.description,
+        origin, address: payment.address, description: payment.description, history,
         outputDescription: payment.outputDescription, amount: amount.toString(),
         ...(payment.recipients ? { outputs: payment.recipients.map(this._paymentOutputPreview) } : {}),
         fee: built.fee.toString(), inputBeefHex: toHex(inputBeef), changeOutputIndex,
         changeIndex: changeOutputIndex === null ? null : changeIndex,
         ...(required ? {
           callerSatoshis: callerSatoshis.toString(),
-          callerInputs: required.sources.map(({ unlockingSize, sequence, unlockingScript }) =>
-            ({ unlockingSize, sequence, ...(unlockingScript === undefined ? {} : { supplied: true }) })),
+          callerInputs: required.sources.map(({ unlockingSize, sequence, unlockingScript, inputDescription }) =>
+            ({ unlockingSize, sequence, inputDescription, ...(unlockingScript === undefined ? {} : { supplied: true }) })),
         } : {}),
       };
       const records = { ...nextMeta1?.[PENDING_SENDS], [ref]: record };
@@ -837,7 +997,7 @@ export class WalletRuntime {
 
     await this.store.commitCas(snap1.version, created.nextStateBytes, [], nextMeta1);
     const { signed, signedTxidHex, atomicBeef } = await this._completeSpend({
-      ref, draftTx, selected, inputBeef, spv, indexer, recipientLock,
+      ref, draftTx, selected, inputBeef, spv, indexer, recipientLock, history,
       recipientSatoshis: recipientLock ? amount ?? built.outputTotal : null,
       inputTotal: built.inputTotal,
       expectedOutputs: distribution || payment?.recipients ? signerOutputPlan(draftOutputs) : null,
@@ -875,7 +1035,7 @@ export class WalletRuntime {
   async _completeSpend({
     ref, draftTx, selected, inputBeef, spv, indexer, recipientLock, recipientSatoshis,
     inputTotal, expectedOutputs, tracked, approvedFee, includeAtomicBeef, noSend, autoBroadcast,
-    preserveDraft = false, callerSpends = [],
+    preserveDraft = false, callerSpends = [], history,
   }) {
     let snap2;
     let signed;
@@ -941,6 +1101,12 @@ export class WalletRuntime {
       nextMeta2 = { ...nextMeta2, [PENDING_SENDS]: records };
     }
 
+    if (history) {
+      nextMeta2 = storeAction(nextMeta2, {
+        ...history, id: signedTxidHex, rawTx: signed.signedTx, sources: selected,
+        satoshis: history.amount, isOutgoing: true,
+      });
+    }
     const outboxEntries = signed.events
       .filter((e) => e.kind === 'broadcast')
       .map((e) => ({
@@ -963,8 +1129,9 @@ export class WalletRuntime {
   }
 
   async prepareSendToAddress({ reference, address, amountSatoshis, origin, peer, version, reviewPayment, description, outputDescription, callerFunding }) {
-    if (!reference || typeof reviewPayment !== 'function') {
-      throw new WalletError('bad-argument', 'a reference and review are required to prepare a payment');
+    if (!reference || typeof reviewPayment !== 'function' || !validActionDescription(description) ||
+        !validActionDescription(outputDescription) || callerFunding?.inputs.some(row => !validActionDescription(row.inputDescription))) {
+      throw new WalletError('bad-argument', 'a reference, review and valid descriptions are required to prepare a payment');
     }
     const parsed = p2pkhAddressToLockingScript(address, { network: this.network });
     return this._executeSpend({
@@ -977,11 +1144,16 @@ export class WalletRuntime {
     return { destination: address ?? toHex(lockingScript), satoshis: satoshis.toString(), outputDescription };
   }
 
-  async createPayment({ reference, recipients, callerFunding, description, origin, peer, version, reviewPayment,
+  async createPayment({ reference, recipients, callerFunding, description, labels = [], origin, peer, version, reviewPayment,
     randomizeOutputs = false, defer = false, includeAtomicBeef = true }) {
     if (!reference || typeof reviewPayment !== 'function' || !recipients?.length ||
         (!defer && callerFunding?.inputs.some((input) => input.unlockingScript === undefined))) {
       throw new WalletError('bad-argument', 'payment requires outputs, review and a reference, with supplied scripts for immediate signing');
+    }
+    labels = checkActionLabels(labels);
+    if (!validActionDescription(description) || !recipients.every(row => validActionDescription(row.outputDescription)) ||
+        callerFunding?.inputs.some(row => !validActionDescription(row.inputDescription))) {
+      throw new WalletError('bad-argument', 'invalid action description');
     }
     const ordered = [...recipients];
     if (randomizeOutputs && ordered.length > 1) {
@@ -994,7 +1166,7 @@ export class WalletRuntime {
     }
     return this._executeSpend({
       reference, origin, peer, version, autoBroadcast: false, includeAtomicBeef,
-      payment: { recipients: ordered, callerFunding, description, defer },
+      payment: { recipients: ordered, callerFunding, description, labels, defer },
       reviewPayment: (quote) => reviewPayment({
         ...quote, description, outputs: ordered.map(this._paymentOutputPreview),
         satoshis: ordered.reduce((total, output) => total + output.satoshis, 0n),
@@ -1022,7 +1194,7 @@ export class WalletRuntime {
     const { record, draft, state, refBytes } = this._preparedSend(snapshot, reference, origin);
     const amount = BigInt(record.amount);
     const fee = BigInt(record.fee);
-    await this._requireApproval({ origin, action: 'createPayment', satoshis: amount, reference });
+    await this._requireApproval({ origin, action: 'createPayment', satoshis: amount, reference, labels: record.history?.labels });
     const recipientLock = record.address ? p2pkhAddressToLockingScript(record.address, { network: this.network }).lockingScript : null;
     const registry = readRegistryFromMetadata(snapshot.metadata, this._registryDefaults());
     const { outpoints } = unwrap(consumer.txInputOutpoints(draft.rawTx), 'read prepared payment inputs');
@@ -1044,7 +1216,7 @@ export class WalletRuntime {
       : [];
     const byOutpoint = new Map(state.outputs.map((row) => [outpointKey(row.txid, row.vout), row]));
     const selected = outpoints.map((input, index) => {
-      if (index < callerInputs.length) return { ...input, ...callerOutputs[index], caller: true };
+      if (index < callerInputs.length) return { ...input, ...callerOutputs[index], caller: true, inputDescription: callerInputs[index].inputDescription };
       const row = byOutpoint.get(outpointKey(input.txid, input.vout));
       if (row?.status !== 'reserved' || !bytesEq(row.reservedBy, refBytes) || row.chainSpend) {
         throw new WalletError('outpoint-not-spendable', 'prepared input is unavailable');
@@ -1077,7 +1249,7 @@ export class WalletRuntime {
       ref: reference, draftTx: draft.rawTx, selected, inputBeef, spv, indexer,
       recipientLock, recipientSatoshis: amount, inputTotal: selected.reduce((total, row) => total + row.satoshis, 0n),
       expectedOutputs: record.outputs ? signerOutputPlan(parseRawTxOutputs(draft.rawTx)) : null,
-      tracked, approvedFee: fee, includeAtomicBeef, preserveDraft: true, callerSpends,
+      tracked, approvedFee: fee, includeAtomicBeef, preserveDraft: true, callerSpends, history: record.history,
     });
     return { txidHex: signedTxidHex, signedTx: signed.signedTx, ...(atomicBeef ? { atomicBeef } : {}) };
   }
@@ -1331,8 +1503,13 @@ export class WalletRuntime {
     });
   }
 
-  async internalizeAction({ atomicBeef, outputs, origin = this.defaultOrigin, reference, reviewImport }) {
-    await this._requireApproval({ origin, action: 'internalize', ...(reference ? { reference } : {}) });
+  async internalizeAction({ atomicBeef, outputs, origin = this.defaultOrigin, reference, reviewImport, description, labels = [] }) {
+    labels = checkActionLabels(labels);
+    if ((description !== undefined || labels.length) && !validActionDescription(description)) {
+      throw new WalletError('bad-argument', 'invalid imported action description');
+    }
+    const request = { origin, action: 'internalize', ...(reference ? { reference } : {}), ...(labels.length && { labels }) };
+    await this._requireApproval(request);
 
     const verify = async () => {
       const snap = await this.store.load();
@@ -1388,9 +1565,23 @@ export class WalletRuntime {
       }
     }
 
-    const nextMeta = payments.length ? writeRegistryToMetadata(snap.metadata, registry) : snap.metadata;
+    let nextMeta = payments.length ? writeRegistryToMetadata(snap.metadata, registry) : snap.metadata;
     const stateBytes = this._observeInternalized(verified.nextStateBytes, atomicBeef, spv);
-    if (reviewImport) await this._requireApproval({ origin, action: 'internalize', reference });
+    if (description !== undefined) {
+      if (!wallet.atomicSubject) throw new WalletError('missing-dependency', 'action history requires a current wallet core');
+      const { rawTx } = unwrap(wallet.atomicSubject(atomicBeef), 'read imported transaction');
+      const { beef } = unwrap(consumer.decodeAtomicBeef(atomicBeef), 'read imported ancestry');
+      const { outpoints } = unwrap(consumer.txInputOutpoints(rawTx), 'imported transaction inputs');
+      // A mined subject may have no input ancestry. Do not manufacture source amounts.
+      const sources = consumer.beefSourceOutputs(beef, outpoints);
+      const trackedIndices = [...new Set(outputs.map(row => row.outputIndex))];
+      nextMeta = storeAction(nextMeta, {
+        origin, description, labels, id: txidHex, isOutgoing: false, rawTx, trackedIndices,
+        satoshis: trackedIndices.reduce((sum, i) => sum + byIndex.get(i).satoshis, 0n),
+        sources: sources.status === 'ok' ? sources.outputs : undefined,
+      });
+    }
+    if (reviewImport) await this._requireApproval(request);
     await this.store.commitCas(snap.version, stateBytes, [], nextMeta);
     this.chain.rememberAtomicBeef?.(txidHex, atomicBeef);
     return { txid: verified.txid, txidHex, events: verified.events };
@@ -1887,6 +2078,33 @@ export class WalletRuntime {
     return aborted.nextState;
   }
 
+  async listActions({ labels, origin = this.defaultOrigin, labelQueryMode = 'any', limit = 10, offset = 0,
+    seekPermission = true, ...fields } = {}) {
+    labels = checkActionLabels(labels);
+    if (!['any', 'all'].includes(labelQueryMode) || !Number.isInteger(limit) || limit < 1 || limit > 10000 ||
+        !Number.isInteger(offset) || offset < 0 || offset > 0xffffffff || typeof seekPermission !== 'boolean' ||
+        Object.entries(fields).some(([key, value]) => !HISTORY_FIELDS.has(key) || typeof value !== 'boolean')) {
+      throw new WalletError('bad-argument', 'invalid history query');
+    }
+    if (!wallet.listActions) throw new WalletError('missing-dependency', 'action history requires a current wallet core');
+    const request = { origin, action: 'listActions', labels, seekPermission, ...fields };
+    const permission = await this._requireApproval(request);
+    const snap = await this.refreshChainEvidence();
+    const history = actionHistory(snap.metadata, origin);
+    const rows = Array.from(history.values(), row => ({
+      txid: hexToBytes(row.id), satoshis: BigInt(row.satoshis), labels: row.labels,
+    }));
+    const page = selectActions(rows, { labels, labelQueryMode, limit, offset, permission });
+    const state = wallet.decodeWalletState(snap.stateBytes);
+    const tracked = new Map(state.outputs.map(row => [outpointKey(row.txid, row.vout), row]));
+    const noSend = new Set(state.noSendTxids.map(toHex));
+    const actions = page.rows.map(({ txid }) => projectAction(history.get(toHex(txid)), txid, tracked, noSend, fields));
+    // A matching transaction can have labels beyond the query. Check their disclosure separately.
+    const disclosed = fields.includeLabels ? actions.flatMap(row => row.labels) : [];
+    await this._requireApproval({ ...request, labels: [...new Set([...labels, ...disclosed])] });
+    return { totalActions: page.total, actions };
+  }
+
   async _outputPageBeef(rows) {
     if (!wallet.pageBeef || !this.chain.getInputBeef || !this.chain.getSpvOptions) {
       throw new WalletError('missing-dependency', 'output listings need a current core and funding evidence');
@@ -1908,7 +2126,7 @@ export class WalletRuntime {
     tagMode = 'any',
     limit = 10,
     offset = 0,
-    includeDetails = false, includeEntireTransactions = false,
+    includeDetails = false, includeEntireTransactions = false, includeLabels = false, seekPermission = true,
     origin = this.defaultOrigin,
   } = {}) {
     if (!Number.isInteger(offset) || offset < -4294967296 || offset > 4294967295 ||
@@ -1919,7 +2137,7 @@ export class WalletRuntime {
     if (offset < 0 && wallet.encodeListOutputsQuery({ offset: -1 })[1] !== 2) {
       throw new WalletError('unsupported', 'installed core lacks newest-first output queries');
     }
-    const request = { origin, action: 'listOutputs', basket, includeEntireTransactions };
+    const request = { origin, action: 'listOutputs', basket, includeEntireTransactions, includeLabels, seekPermission };
     const permission = await this.approval.authorize(request);
     const snap = permission === 'authorized' ? await this.refreshChainEvidence() : await this.store.load();
     const st = wallet.decodeWalletState(snap.stateBytes);
@@ -1930,7 +2148,7 @@ export class WalletRuntime {
       basket: o.basket ?? new Uint8Array(0),
       tags: o.tags,
       satoshis: o.satoshis,
-      spendable: o.status === 'unspent' && !o.chainSpend && !reclaimAwaitingProof(o) && !noSend.has(toHex(o.txid)),
+      spendable: outputSpendable(o, noSend),
       createdAt: BigInt(idx + 1),
     }));
     const listed = unwrap(wallet.listOutputs({
@@ -1945,9 +2163,22 @@ export class WalletRuntime {
         throw new WalletError('invalid-transition', 'wallet changed while assembling output evidence');
       }
     }
+    if (includeLabels) {
+      const history = actionHistory(snap.metadata, origin);
+      result.rows = listed.rows.map(row => {
+        const action = history.get(toHex(row.txid));
+        return action ? { ...row, labels: [...action.labels] } : row;
+      });
+      const labels = [...new Set(result.rows.flatMap(row => row.labels ?? []))];
+      await this._requireApproval({ origin, action: 'listActions', labels, includeLabels, seekPermission });
+      await this._requireApproval(request);
+      if ((await this.store.load()).version !== snap.version) {
+        throw new WalletError('invalid-transition', 'wallet changed while authorizing output labels');
+      }
+    }
     if (!includeDetails) return result;
     const byPoint = new Map(st.outputs.map((row) => [outpointKey(row.txid, row.vout), row]));
-    const detailed = listed.rows.map((row) => {
+    const detailed = result.rows.map((row) => {
       const { lockingScript, customInstructions } = byPoint.get(outpointKey(row.txid, row.vout));
       return { ...row, lockingScript, customInstructions };
     });

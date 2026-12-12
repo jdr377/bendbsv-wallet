@@ -69,10 +69,12 @@ function walletWithKey(key) {
     });
     runtime.approval = {
       async authorize({ action, origin, basket, reference }) {
-        if (origin === popup && ['listOutputs', 'abortAction', 'createReceiveAddress', 'internalize'].includes(action)) {
+        if (origin === popup && ['listOutputs', 'listActions', 'abortAction', 'createReceiveAddress', 'internalize'].includes(action)) {
           return await privateSession() ? 'authorized' : 'denied';
         }
         if (!await isAuthorized(origin)) return 'denied';
+        // The runtime restricts application history to the authenticated origin.
+        if (action === 'listActions') return 'authorized';
         if (action === 'listOutputs' && basket !== 'internal-vault') return 'authorized';
         if (action === 'abortAction' && reference) return 'authorized';
         if (action === 'internalize' && payments.hasReference(reference, origin, 'import')) return 'authorized';

@@ -773,7 +773,10 @@ export declare function createCompositePeer(options: {
 
 export interface ApprovalRequest {
   origin: string;
-  action: 'listOutputs' | 'createPayment' | 'createReceiveAddress' | 'abortAction' | 'internalize' | 'signMessage' | 'encryptMessage';
+  labels?: string[];
+  seekPermission?: boolean;
+  includeLabels?: boolean;
+  action: 'listOutputs' | 'listActions' | 'createPayment' | 'createReceiveAddress' | 'abortAction' | 'internalize' | 'signMessage' | 'encryptMessage';
   basket?: string | null;
   satoshis?: bigint;
   reference?: string;
@@ -849,7 +852,7 @@ export interface ProtectedGraphDelivery {
 export type ProtectedPaymentReport = ProtectedPaymentTransition | { reference: string; error: string };
 
 export interface CallerPaymentFunding {
-  inputs: Array<{ txid: Uint8Array; vout: number; unlockingSize: number; sequence: number; unlockingScript?: Uint8Array }>;
+  inputs: Array<{ txid: Uint8Array; vout: number; inputDescription: string; unlockingSize: number; sequence: number; unlockingScript?: Uint8Array }>;
   beef: Uint8Array;
 }
 
@@ -944,7 +947,7 @@ export declare class WalletRuntime {
     reviewPayment: (draft: { fee: bigint; change: bigint; callerSatoshis?: bigint }) => boolean | Promise<boolean>;
   }): Promise<{ reference: string; atomicBeef: Uint8Array }>;
   createPayment(options: {
-    reference: string; origin: string; description: string;
+    reference: string; origin: string; description: string; labels?: string[];
     recipients: Array<{ lockingScript: Uint8Array; satoshis: bigint; outputDescription: string; address?: string | null }>;
     callerFunding?: CallerPaymentFunding;
     peer?: WalletNetworkPeer | null; version?: number; randomizeOutputs?: boolean; includeAtomicBeef?: boolean; defer?: boolean;
@@ -1068,6 +1071,8 @@ export declare class WalletRuntime {
     origin?: string;
   }): Promise<{ txid: Uint8Array; txidHex: string; events: AdapterEvent[] }>;
   internalizeAction(options: {
+    description?: string;
+    labels?: string[];
     atomicBeef: Uint8Array;
     outputs: Array<
       { outputIndex: number; protocol: 'wallet-payment'; derivationPrefix: string; derivationSuffix: string; senderIdentityKey: Uint8Array } |
@@ -1122,6 +1127,31 @@ export declare class WalletRuntime {
     balanceSatoshis: bigint;
   }>;
   abortPendingAction(reference: string, origin?: string): Promise<WalletState>;
+  listActions(options: {
+    labels: string[];
+    labelQueryMode?: 'any' | 'all';
+    origin?: string;
+    limit?: number;
+    offset?: number;
+    seekPermission?: boolean;
+    includeLabels?: boolean;
+    includeInputs?: boolean;
+    includeInputSourceLockingScripts?: boolean;
+    includeInputUnlockingScripts?: boolean;
+    includeOutputs?: boolean;
+    includeOutputLockingScripts?: boolean;
+  }): Promise<{ totalActions: number; actions: Array<{
+    txid: string; satoshis: number; status: 'completed' | 'unproven' | 'nosend'; isOutgoing: boolean;
+    description: string; version: number; lockTime: number; labels?: string[];
+    inputs?: Array<{
+      sourceOutpoint: string; sourceSatoshis: number; sourceLockingScript?: string;
+      unlockingScript?: string; inputDescription: string; sequenceNumber: number;
+    }>;
+    outputs?: Array<{
+      outputIndex: number; satoshis: number; lockingScript?: string; spendable: boolean;
+      outputDescription: string; basket: string; tags: string[]; customInstructions?: string;
+    }>;
+  }> }>;
   listOutputs(options?: {
     basket?: string | null;
     tags?: string[];
@@ -1130,6 +1160,8 @@ export declare class WalletRuntime {
     offset?: number;
     includeDetails?: boolean;
     includeEntireTransactions?: boolean;
+    includeLabels?: boolean;
+    seekPermission?: boolean;
     origin?: string;
   }): Promise<{ total: number; satoshis: bigint; rows: Array<Record<string, unknown>>; BEEF?: Uint8Array }>;
   reconcileChainSpends(indexer?: ChainIndexer): Promise<SpendReconciliationReport>;

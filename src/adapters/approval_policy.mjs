@@ -13,7 +13,7 @@ export function createApprovalPolicy({
   return {
     async authorize(req) {
       if (!req || !allowed.has(req.origin)) {
-        if (typeof onPrompt === 'function') {
+        if (req.seekPermission !== false && typeof onPrompt === 'function') {
           return await onPrompt(req);
         }
         return 'denied';

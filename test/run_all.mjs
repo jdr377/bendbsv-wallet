@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { handleBrc100 } from '../extension/brc100.mjs';
 import * as walletCore from '@bendbsv/core/wallet';
 import {
   WalletError,
@@ -214,6 +215,101 @@ function createFakeIndexedDB() {
   }
 }
 
+// BRC-100 application history uses authenticated origins and durable CAS data.
+// The fixture signs locally and never broadcasts. Reopen before signing and listing.
+{
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bendbsv-wallet-history-'));
+  try {
+    const origin = 'https://app.example';
+    const other = 'https://unrelated.example';
+    const chain = makeChain();
+    const reopen = (name, sender) => createNodeDesktopWallet({
+      dataDir: tmpDir, walletFile: name + '.json', identityPriv: sender ? ALICE_ID_PRIV : BOB_ID_PRIV,
+      ...(sender && { initialState: makeAliceInitState(), fundingPriv: ALICE_FUND_PRIV }),
+      chain, allowedOrigins: [origin, other], entropy: deterministicEntropy('bc'.repeat(16)),
+    }).runtime;
+    const call = (runtime, method, args, site = origin) => handleBrc100({ method, args }, site, {
+      getAuthorizedWallet: () => runtime,
+      createPayment: (wallet, origin, payment) => wallet.createPayment({
+        ...payment, origin, reference: 'offline history test', reviewPayment: () => true,
+      }),
+      importAction: (wallet, origin, action) => wallet.internalizeAction({
+        ...action, origin, reviewImport: () => true,
+      }),
+    });
+    const labels = ['shopping', 'fruit'];
+    const options = { labels: [], includeInputs: true, includeOutputs: true, includeLabels: true };
+    const all = { ...options, includeInputSourceLockingScripts: true,
+      includeInputUnlockingScripts: true, includeOutputLockingScripts: true };
+    const payment = {
+      description: 'Buy apples', labels, version: 2,
+      outputs: [{ outputDescription: 'Three apples', lockingScript: toHex(PARENT_SCRIPT), satoshis: 1234 }],
+    };
+    for (const defer of [false, true]) {
+      const sender = () => reopen('sender-' + defer, true);
+      const result = await call(sender(), 'createAction', { ...payment, options: { signAndProcess: !defer } });
+      if (defer) {
+        assert.deepEqual(await call(sender(), 'listActions', options), { totalActions: 0, actions: [] });
+        await assert.rejects(sender().signPreparedSend({ reference: result.reference, origin: other,
+          reviewPayment: () => true }), { status: 'unknown-reference' });
+      }
+      const signed = defer ? await sender().signPreparedSend({
+        reference: result.reference, origin, reviewPayment: () => true,
+      }) : result;
+      const txid = Buffer.from(signed.txidHex, 'hex').reverse().toString('hex');
+      const history = await call(sender(), 'listActions', all);
+      assert.equal(history.totalActions, 1);
+      const [action] = history.actions;
+      assert.equal(action.txid, txid);
+      assert.equal(action.isOutgoing, true);
+      assert.equal(action.satoshis, 1234);
+      assert.equal(action.description, payment.description);
+      assert.equal(action.version, 2);
+      assert.equal(action.lockTime, 0);
+      assert.deepEqual(action.labels, labels);
+      assert.equal(action.inputs[0].sourceOutpoint, toHex(PARENT_TXID.slice().reverse()) + '.0');
+      assert.equal(action.inputs[0].sourceSatoshis, 5000);
+      assert.equal(action.inputs[0].sourceLockingScript, toHex(PARENT_SCRIPT));
+      assert.equal(action.inputs[0].sequenceNumber, 0xffffffff);
+      assert.ok(action.inputs[0].unlockingScript.length > 0);
+      assert.equal(action.outputs[0].outputDescription, 'Three apples');
+      assert.equal(action.outputs[0].lockingScript, toHex(PARENT_SCRIPT));
+      assert.equal(action.outputs[1].basket, 'change');
+      assert.equal(action.outputs[1].spendable, true);
+      const [partial] = (await call(sender(), 'listActions', options)).actions;
+      assert.equal(Object.hasOwn(partial.inputs[0], 'sourceLockingScript'), false);
+      assert.equal(Object.hasOwn(partial.inputs[0], 'unlockingScript'), false);
+      assert.equal(Object.hasOwn(partial.outputs[0], 'lockingScript'), false);
+      assert.deepEqual(await call(sender(), 'listActions', all, other), { totalActions: 0, actions: [] });
+      const outputQuery = { basket: 'change', includeLabels: true };
+      assert.deepEqual((await call(sender(), 'listOutputs', outputQuery)).outputs[0].labels, labels);
+      assert.equal((await call(sender(), 'listOutputs', outputQuery, other)).outputs[0].labels, undefined);
+
+      const receiver = () => reopen('receiver-' + defer, false);
+      await call(receiver(), 'internalizeAction', {
+        tx: Array.from(signed.atomicBeef), description: 'Apples receipt', labels: ['receipt'],
+        outputs: [{ outputIndex: 0, protocol: 'basket insertion',
+          insertionRemittance: { basket: 'receipts', tags: ['fresh'], customInstructions: 'keep cool' } }],
+      });
+      const [incoming] = (await call(receiver(), 'listActions', all)).actions;
+      assert.equal(incoming.txid, txid);
+      assert.equal(incoming.isOutgoing, false);
+      assert.equal(incoming.satoshis, 1234);
+      assert.equal(incoming.description, 'Apples receipt');
+      assert.deepEqual(incoming.labels, ['receipt']);
+      assert.equal(incoming.inputs[0].sourceSatoshis, 5000);
+      assert.equal(incoming.outputs[0].basket, 'receipts');
+      assert.deepEqual(incoming.outputs[0].tags, ['fresh']);
+      assert.equal(incoming.outputs[0].customInstructions, 'keep cool');
+      assert.deepEqual((await call(receiver(), 'listOutputs', {
+        basket: 'receipts', includeLabels: true, includeTags: true,
+      })).outputs[0].labels, ['receipt']);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 /* === TEST 2: Browser Extension Recipe (IndexedDB CAS + Originator Approvals) === */
 {
   const fakeIdb = createFakeIndexedDB();
@@ -372,4 +468,4 @@ function createFakeIndexedDB() {
   assert.equal(posted[0].body.rawTx, '0102');
 }
 
-console.log('WALLET_KIT_JS_OK recipes=3/3 arc_http=ok negative_controls=ok');
+console.log('WALLET_KIT_JS_OK brc100_history_restart=ok recipes=3/3 arc_http=ok negative_controls=ok');

@@ -22,7 +22,8 @@ The popup shows a recovery phrase when creating a wallet. The encrypted backup l
 | `isAuthenticated`, `waitForAuthentication` | Unlocked wallet and explicit site grant |
 | `getNetwork`, `getHeight`, `getHeaderForHeight` | Mainnet and locally Bend-verified headers. Sync from the popup to make heights available. |
 | `getPublicKey` | Identity-key requests |
-| `listOutputs` | Spendable basket outputs, tag filters, pagination and optional tags, locking scripts and custom instructions |
+| `listOutputs` | Spendable basket outputs, tag filters, pagination and optional tags, labels, locking scripts, custom instructions or aggregate BEEF |
+| `listActions` | Signed and imported application transactions from this origin, filtered by labels, with optional input, output and script details |
 | `createAction` | One or more script outputs, funded by the wallet, caller inputs or both. Sign after approval or reserve a draft with `signAndProcess: false`. |
 | `signAction` | Review and sign a prepared draft. Supply scripts for any deferred caller inputs. |
 | `abortAction` | Release a prepared draft owned by the requesting site. |
@@ -31,6 +32,10 @@ The popup shows a recovery phrase when creating a wallet. The encrypted backup l
 ## Make a payment
 
 Use **Show receive address** and **Sync wallet** in the popup to fund the extension's wallet. Sync the verified header store through the required funding proof heights. With the wallet unlocked, polling continues about once per minute and resumes after unlocking following a browser restart.
+
+The wallet stores descriptions and labels with the signed transaction or verified import. A prepared draft enters history only after signing. Reopen the same wallet and call `listActions({ labels: [], includeLabels: true })` to see the first ten actions in storage order. Use `offset` for subsequent pages. Multiple labels match any by default. Set `labelQueryMode: 'all'` to require all of them.
+
+History is scoped to the connected site. Existing wallets have no backfilled descriptions or labels for earlier payments. Labels must be trimmed, use 1–300 UTF-8 bytes each and fit the local 32,000-byte packed label budget. The wallet reserves prefixes `admin` and `p `. Set `includeInputs` or `includeOutputs` before asking for their respective scripts. If a mined import has no funding records, input details are unavailable and an input query fails. A transaction remains unproven until the wallet has a confirmed tracked output. Wallet-generated change and funding inputs have wallet descriptions. For imports without per-input or per-output descriptions, the wallet uses the import description.
 
 A connected dApp can call `createAction` with a description and outputs with their locking scripts, amounts and descriptions. The review shows each recipient address or script, including zero-satoshi data outputs. Open the popup to approve the exact payment. The dApp receives the display-order TXID and Atomic BEEF after the wallet signs and durably queues it. The result represents a queued transaction. The wallet submits the signed bytes through the hosted peer and retries transient failures. Closing or navigating the dApp before approval cancels the request.
 

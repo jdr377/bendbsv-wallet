@@ -127,6 +127,7 @@ export function createPaymentRequests({ peer, getAuthorizedWallet, onQueued }) {
       return run(runtime, origin, reference, 'import', signal, async (review) => {
         await runtime.internalizeAction({
           atomicBeef: action.atomicBeef, outputs: action.outputs, origin, reference,
+          description: action.description, labels: action.labels,
           reviewImport: ({ txidHex, outputs }) => review({
             description: action.description, txid: reverseHex(txidHex),
             outputs: outputs.map((row) => ({ ...row, satoshis: row.satoshis.toString() })),
