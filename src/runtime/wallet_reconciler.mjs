@@ -9,6 +9,13 @@ const VALID_STATUSES = new Set([
   'unsigned', 'nosend', 'nonfinal', 'sending', 'unproven', 'completed', 'failed',
 ]);
 
+const BROADCAST_FAILURES = new Set(['double-spent', 'invalid', 'rejected']);
+
+// A broadcaster can stop delivery attempts, but only verified inclusion decides mining.
+function failedByBroadcaster(rec) {
+  return rec.status === 'failed' && BROADCAST_FAILURES.has(rec.failureReason);
+}
+
 const NON_ABORTABLE_STATUSES = new Set(['sending', 'unproven', 'completed']);
 const MAX_TIMER_MS = 0x7fffffff;
 const PRUNE_AGE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -956,6 +963,8 @@ export class WalletReconciler {
 
     const prevStatus = rec.status;
     rec.status = 'completed';
+    rec.failureReason = null;
+    rec.competingTxs = [];
     rec.blockHeight = blockHeight;
     rec.blockHashHex = bytesToHex(spvAnchor.anchor.id);
     rec.bumpBytes = bumpBytes.slice();
@@ -979,7 +988,7 @@ export class WalletReconciler {
       if (!rec) {
         throw new WalletError('unknown-reference', `no tracked action for txid ${txidHex}`);
       }
-      if (rec.status === 'failed') {
+      if (rec.status === 'failed' && !failedByBroadcaster(rec)) {
         throw new WalletError('invalid-transition', `cannot promote failed action ${txidHex}`);
       }
       const res = await this._tryPromoteWithBumpLocked(rec, bumpBytes);
@@ -987,7 +996,7 @@ export class WalletReconciler {
     });
   }
 
-  async _broadcastPendingLocked(peerErrors) {
+  async _broadcastPendingLocked(peerErrors, promoted) {
     await this._syncFromWalletOutboxLocked();
     if (!this.peer.broadcaster) {
       return { attempted: 0, accepted: 0, failed: [] };
@@ -1044,11 +1053,19 @@ export class WalletReconciler {
           detail: rec.lastBroadcastStatus,
         });
         if (res.merklePathBytes instanceof Uint8Array && res.merklePathBytes.length > 0) {
-          await this._tryPromoteWithBumpLocked(rec, res.merklePathBytes);
+          const proof = await this._tryPromoteWithBumpLocked(rec, res.merklePathBytes);
+          if (proof.promoted) promoted?.push(rec.txidHex);
         }
-      } else if (res.status === 'double-spent' || res.status === 'invalid' || res.status === 'rejected') {
+      } else if (BROADCAST_FAILURES.has(res.status)) {
         if (rec.outboxId !== null) {
           await this.runtime.store.markDelivered(rec.outboxId);
+        }
+        if (res.merklePathBytes instanceof Uint8Array && res.merklePathBytes.length > 0) {
+          const proof = await this._tryPromoteWithBumpLocked(rec, res.merklePathBytes);
+          if (proof.promoted) {
+            promoted?.push(rec.txidHex);
+            continue;
+          }
         }
         const prev = rec.status;
         rec.status = 'failed';
@@ -1167,7 +1184,7 @@ export class WalletReconciler {
       const peerErrors = [];
 
       if (broadcast && this.peer.broadcaster) {
-        const br = await this._broadcastPendingLocked(peerErrors);
+        const br = await this._broadcastPendingLocked(peerErrors, promoted);
         broadcastAttempted = br.attempted;
         broadcastAccepted = br.accepted;
         failed.push(...br.failed);
@@ -1175,7 +1192,7 @@ export class WalletReconciler {
 
       if (pollProofs) {
         for (const rec of this._actions.values()) {
-          if (rec.status !== 'unproven') continue;
+          if (rec.status !== 'unproven' && !failedByBroadcaster(rec)) continue;
 
           // 1. Cryptographic ProofSource + Bend SPV ALWAYS takes precedence over untrusted broadcaster gossip
           //    (a miner may have mined the tx even if a specific broadcaster/Arcade node rejected or forgot it).
@@ -1229,7 +1246,7 @@ export class WalletReconciler {
                 proofsRejected.push({ txidHex: rec.txidHex, reason: pr.reason ?? 'invalid-receipt' });
                 continue;
               }
-              if (st.status === 'double-spent' || st.status === 'invalid' || st.status === 'rejected') {
+              if (rec.status !== 'failed' && BROADCAST_FAILURES.has(st.status)) {
                 const prev = rec.status;
                 rec.status = 'failed';
                 rec.failureReason = st.status;
@@ -1260,7 +1277,8 @@ export class WalletReconciler {
         promoted,
         proofsRejected,
         downgraded,
-        failed,
+        // A proof can override an earlier rejection in this same poll.
+        failed: failed.filter((id) => this._actions.get(id)?.status === 'failed'),
         ...(peerErrors.length ? { peerErrors } : {}),
       };
     });

@@ -50,7 +50,7 @@ function extractPrivateKeyFromXprv(xprv) {
  *
  * - 'brc75-v1':  priv = SHA-256(BIP39_seed(mnemonic, passphrase)) via @bendbsv/core brc75KeyFromMnemonic.
  * - 'brc157-v1': priv = BIP32_master(BIP39_seed(mnemonic, passphrase)).derive("m/0'/<profileIndex>'").privKey
- *                via @bendbsv/core seedFromMnemonic + hdMaster + hdDeriveChild (BRC-157 §Root key derivation).
+ *                via @bendbsv/core brc157SeedFromMnemonic + hdMaster + hdDeriveChild (BRC-157 §Root key derivation).
  */
 export function deriveRootKeyFromMnemonic({
   mnemonic,
@@ -77,9 +77,12 @@ export function deriveRootKeyFromMnemonic({
       'brc75KeyFromMnemonic',
     ).privateKey;
   } else if (keyScheme === KEY_SCHEMES.BRC157_V1) {
+    if (typeof consumer.brc157SeedFromMnemonic !== 'function') {
+      throw new WalletError('unsupported', 'BRC-157 import requires a core build with brc157SeedFromMnemonic');
+    }
     const seed = unwrap(
-      consumer.seedFromMnemonic(normalizedMnemonic, passphrase),
-      'seedFromMnemonic',
+      consumer.brc157SeedFromMnemonic(normalizedMnemonic, passphrase),
+      'brc157SeedFromMnemonic',
     ).seed;
     const masterXprv = unwrap(consumer.hdMaster(seed), 'hdMaster').xprv;
     const level0 = unwrap(consumer.hdDeriveChild(masterXprv, HARDENED_OFFSET + 0), "hdDeriveChild(0')").key;
@@ -119,6 +122,9 @@ export function generateMnemonicWallet({
     throw new WalletError('unsupported', `unsupported keyScheme '${keyScheme}'`);
   }
   const targetLen = entropyLength ?? (keyScheme === KEY_SCHEMES.BRC157_V1 ? 32 : 16);
+  if (keyScheme === KEY_SCHEMES.BRC157_V1 && targetLen !== 32) {
+    throw new WalletError('bad-argument', 'new BRC-157 wallets require 32 bytes of entropy');
+  }
   if (![16, 20, 24, 28, 32].includes(targetLen)) {
     throw new WalletError('bad-argument', `invalid BIP-39 entropyLength ${targetLen}`);
   }

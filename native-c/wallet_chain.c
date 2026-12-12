@@ -38,19 +38,23 @@ static bool retain_height(bendbsv_canonical_header headers[BENDBSV_MAX_HEADERS],
     return true;
 }
 
-bool wallet_reconcile(wallet_actions *wallet, wallet_snapshot *s) {
-    wallet_output outputs[MAX_OUTPUTS];
-    size_t count;
-    if (!wallet_outputs(slice(s->state, s->state_len), outputs, MAX_OUTPUTS, &count, NULL, (bytes){0})) return false;
-    if (s->state[3] == 1) return true;
-    uint64_t tip;
-    uint8_t id[32];
-    if (!wallet->tip(wallet->context, &tip, id)) return false;
+/* Chain.reconcile changes output observations independently. Give Bend a WST
+ * containing only these rows, keeping the original drafts and held IDs once. */
+static bool reconcile_rows(wallet_actions *wallet, const wallet_output *outputs,
+                           size_t count, uint64_t tip, writer *result) {
     bendbsv_canonical_header headers[BENDBSV_MAX_HEADERS];
     size_t heights = 0;
+    bool observed = false;
     for (size_t i = 0; i < count; ++i) {
+        observed |= outputs[i].funding_observed || outputs[i].spending_observed;
         if (!retain_height(headers, &heights, tip, outputs[i].funding, 0) ||
             !retain_height(headers, &heights, tip, outputs[i].spending, 32)) return false;
+    }
+    /* A batch with no observations is WST1 and cannot change. Heights
+     * alone are insufficient here: observations above tip must detach. */
+    if (!observed) {
+        for (size_t i = 0; i < count; ++i) put(result, outputs[i].encoded);
+        return !result->bad;
     }
     qsort(headers, heights, sizeof *headers, header_order);
     for (size_t i = 0; i < heights; ++i) {
@@ -60,12 +64,49 @@ bool wallet_reconcile(wallet_actions *wallet, wallet_snapshot *s) {
             bendbsv_session_hash(wallet->engine, BENDBSV_HASH_HASH256, header->header, 80,
                 header->id, sizeof header->id, &len) != BENDBSV_OK || len != 32) return false;
     }
-    uint8_t next[BENDBSV_MAX_REPLY_BYTES];
+    uint8_t batch[BENDBSV_MAX_REPLY_BYTES], next[BENDBSV_MAX_REPLY_BYTES];
+    writer w = {.p = batch, .cap = sizeof batch};
+    put(&w, slice("WST", 3));
+    le(&w, 2, 1);
+    le(&w, 0, 4); /* no drafts or released transactions */
+    le(&w, count, 2);
+    size_t prefix = w.n;
+    for (size_t i = 0; i < count; ++i) put(&w, outputs[i].encoded);
+    le(&w, 0, 2); /* no held IDs */
     size_t len;
-    if (bendbsv_session_wallet_reconcile_chain(wallet->engine, s->state, s->state_len, tip,
+    if (w.bad || bendbsv_session_wallet_reconcile_chain(wallet->engine, batch, w.n, tip,
             headers, heights, next, sizeof next, &len) != BENDBSV_OK ||
-        !same_tip(wallet, tip, id)) return false;
-    bytes state = slice(next, len);
+        len < prefix + 2 || memcmp(next, batch, 3) || (next[3] != 1 && next[3] != 2) ||
+        memcmp(next + 4, batch + 4, prefix - 4) || next[len - 2] || next[len - 1]) return false;
+    if (next[3] == 2) result->p[3] = 2;
+    put(result, slice(next + prefix, len - prefix - 2));
+    return !result->bad;
+}
+
+bool wallet_reconcile(wallet_actions *wallet, wallet_snapshot *s) {
+    wallet_output outputs[MAX_OUTPUTS];
+    size_t count;
+    if (!wallet_outputs(slice(s->state, s->state_len), outputs, MAX_OUTPUTS, &count, NULL, (bytes){0})) return false;
+    if (s->state[3] == 1 || !count) return true;
+    uint64_t tip;
+    uint8_t id[32];
+    if (!wallet->tip(wallet->context, &tip, id)) return false;
+
+    uint8_t next[BENDBSV_MAX_REPLY_BYTES];
+    writer result = {.p = next, .cap = sizeof next};
+    put(&result, slice(s->state, (size_t)(outputs[0].encoded.p - s->state)));
+    next[3] = 1; /* upgraded if any batch retains observations */
+    /* Each output can cite both a funding height and a spending height. */
+    const size_t limit = BENDBSV_MAX_HEADERS / 2;
+    for (size_t i = 0; i < count; i += limit) {
+        size_t n = count - i < limit ? count - i : limit;
+        if (!reconcile_rows(wallet, outputs + i, n, tip, &result)) return false;
+    }
+    bytes last = outputs[count - 1].encoded;
+    const uint8_t *suffix = last.p + last.n;
+    put(&result, slice(suffix, (size_t)(s->state + s->state_len - suffix)));
+    if (result.bad || !same_tip(wallet, tip, id)) return false;
+    bytes state = slice(next, result.n);
     return same(state, slice(s->state, s->state_len)) || wallet_snapshot_state(s, state);
 }
 

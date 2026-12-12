@@ -8,6 +8,7 @@ enum { RECORD_FUNDING = 1, RECORD_PENDING = 2, RECORD_OUTBOX = 3, RECORD_DELIVER
 
 typedef struct {
     bytes point, script, basket, tags, instructions, funding, spending;
+    bytes encoded; /* Complete WST row, borrowed from the input state. */
     uint64_t satoshis;
     bool available, held;
     /* Additive operator projection fields (lane 2): local_status is the

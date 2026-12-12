@@ -13,7 +13,7 @@
  * firing after the widget is destroyed (or after set_client disconnects)
  * drops its payload instead of touching dead widgets.
  */
-#include "bw_views.h"
+#include "bw_snapshot_views.h"
 
 #include <inttypes.h>
 #include <string.h>
@@ -92,6 +92,7 @@ struct bw_conn_state {
     gboolean dialog_open;
     gboolean building_reviews;
     gboolean has_snapshot;
+    gint64 last_snapshot_ms;
 
     GtkWidget *status_label;
     GtkWidget *snapshot_error_label;
@@ -1324,27 +1325,35 @@ static void prune_decided_origins(bw_conn_state *state) {
     g_list_free(keys);
 }
 
-static void on_snapshot(bw_client *client, gboolean ok, const gchar *code, const gchar *message,
-                        const bw_snapshot *snapshot, gpointer user) {
-    bw_op_ctx *ctx = (bw_op_ctx *)user;
-    bw_conn_state *state = ctx_state(ctx);
-    guint i;
-    (void)client;
-    if (state == NULL) {
-        bw_snapshot_free((bw_snapshot *)snapshot);
-        ctx_free(ctx);
-        return;
-    }
-    state->snapshot_inflight = FALSE;
-    if (!ok || snapshot == NULL) {
-        gchar *error = format_request_error("Snapshot", code, message);
-        set_snapshot_error(state, error); /* last good sections stay rendered */
-        g_free(error);
-        bw_snapshot_free((bw_snapshot *)snapshot);
-        ctx_free(ctx);
-        return;
-    }
+static void start_outbox_fetch(bw_conn_state *state);
 
+/* A periodic poll must not restart a long page fetch on every tick. */
+static gboolean same_grants_page(const bw_conn_state *state, const bw_snapshot *snapshot) {
+    if (!snapshot->grants_truncated || state->grants_total != snapshot->grants_total ||
+        state->grants == NULL || snapshot->grants == NULL ||
+        state->grants->len != snapshot->grants->len)
+        return FALSE;
+    for (guint i = 0; i < state->grants->len; i++)
+        if (g_strcmp0(g_ptr_array_index(state->grants, i),
+                      g_ptr_array_index(snapshot->grants, i)) != 0)
+            return FALSE;
+    return TRUE;
+}
+
+void bw_connections_view_apply_snapshot(GtkWidget *view, const bw_snapshot *snapshot,
+                                        gboolean refresh_outbox) {
+    bw_conn_state *state = state_of(view);
+    guint i;
+    if (state == NULL || snapshot == NULL ||
+        (state->has_snapshot && snapshot->generated_at_ms < state->last_snapshot_ms))
+        return;
+    state->last_snapshot_ms = snapshot->generated_at_ms;
+    if (state->grants_inflight && !same_grants_page(state, snapshot)) {
+        GCancellable *previous = g_steal_pointer(&state->grants_cancel);
+        state->grants_inflight = FALSE;
+        cancel_cancellable(previous);
+        g_clear_object(&previous);
+    }
     if (state->pending != NULL)
         bw_conn_ptr_array_free_full(state->pending, (GDestroyNotify)bw_pending_origin_free);
     state->pending = g_ptr_array_new() /* plain; freed via bw_conn_ptr_array_free_full */;
@@ -1388,6 +1397,31 @@ static void on_snapshot(bw_client *client, gboolean ok, const gchar *code, const
     /* Paged grants: fetch the remaining pages into the same section
      * instead of leaving the first page looking complete. */
     start_grants_fetch(state);
+    if (refresh_outbox)
+        start_outbox_fetch(state);
+}
+
+static void on_snapshot(bw_client *client, gboolean ok, const gchar *code, const gchar *message,
+                        const bw_snapshot *snapshot, gpointer user) {
+    bw_op_ctx *ctx = (bw_op_ctx *)user;
+    bw_conn_state *state = ctx_state(ctx);
+    (void)client;
+    if (state == NULL) {
+        bw_snapshot_free((bw_snapshot *)snapshot);
+        ctx_free(ctx);
+        return;
+    }
+    state->snapshot_inflight = FALSE;
+    if (!ok || snapshot == NULL) {
+        gchar *error = format_request_error("Snapshot", code, message);
+        set_snapshot_error(state, error); /* last good sections stay rendered */
+        g_free(error);
+        bw_snapshot_free((bw_snapshot *)snapshot);
+        ctx_free(ctx);
+        return;
+    }
+
+    bw_connections_view_apply_snapshot(state->root, snapshot, FALSE);
 
     bw_snapshot_free((bw_snapshot *)snapshot);
     ctx_free(ctx);
@@ -1403,7 +1437,7 @@ static void on_grants_page(bw_client *client, gboolean ok, const gchar *code, co
     (void)client;
     (void)code;
     (void)message;
-    if (state == NULL) {
+    if (state == NULL || ctx->cancellable != state->grants_cancel) {
         bw_grants_page_free((bw_grants_page *)page);
         ctx_free(ctx);
         return;
@@ -1484,7 +1518,6 @@ static void start_snapshot_fetch(bw_conn_state *state) {
 
 /* ---- outbox fetch (history has no kind filter; scan bounded pages) ---- */
 
-static void start_outbox_fetch(bw_conn_state *state);
 
 static void on_history_page(bw_client *client, gboolean ok, const gchar *code, const gchar *message,
                             const bw_history_page *page, gpointer user) {

@@ -17,8 +17,14 @@ wallet_shell: wallet_shell.c
 header_archive: header_archive.c
 	$(CC) $(CFLAGS) $(BENDBSV_CFLAGS) header_archive.c $(BENDBSV_LIBS) -o header_archive
 
-wallet_endpoint: wallet_endpoint.c wallet_http.c wallet_actions.c wallet_spend.c wallet_state.c wallet_outbox.c wallet_chain.c wallet_operator.c wallet_http.h wallet_actions.h wallet_state.h wallet_action_impl.h wallet_bytes.h wallet_outbox.h wallet_chain.h wallet_operator.h
-	$(CC) $(CFLAGS) $(BENDBSV_CFLAGS) wallet_endpoint.c wallet_http.c wallet_actions.c wallet_spend.c wallet_state.c wallet_outbox.c wallet_chain.c wallet_operator.c $(BENDBSV_LIBS) -o wallet_endpoint
+WALLET_SOURCES = wallet_http.c wallet_actions.c wallet_spend.c wallet_state.c wallet_outbox.c wallet_chain.c wallet_operator.c
+WALLET_HEADERS = wallet_http.h wallet_actions.h wallet_state.h wallet_action_impl.h wallet_bytes.h wallet_outbox.h wallet_chain.h wallet_operator.h
+
+wallet_endpoint: wallet_endpoint.c $(WALLET_SOURCES) $(WALLET_HEADERS)
+	$(CC) $(CFLAGS) $(BENDBSV_CFLAGS) wallet_endpoint.c $(WALLET_SOURCES) $(BENDBSV_LIBS) -o wallet_endpoint
+
+test_reconcile: test_reconcile.c $(WALLET_SOURCES) $(WALLET_HEADERS)
+	$(CC) $(CFLAGS) $(BENDBSV_CFLAGS) test_reconcile.c $(WALLET_SOURCES) $(BENDBSV_LIBS) -o $@
 
 clean:
-	rm -f wallet_shell header_archive wallet_endpoint
+	rm -f wallet_shell header_archive wallet_endpoint test_reconcile

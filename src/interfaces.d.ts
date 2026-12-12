@@ -570,6 +570,7 @@ export declare function deriveRootKeyFromMnemonic(options: {
 export declare function generateMnemonicWallet(options?: {
   keyScheme?: RootKeyScheme;
   entropy?: EntropyProvider | null;
+  /** New brc157-v1 wallets require 32 bytes. Shorter lengths are for brc75-v1. */
   entropyLength?: 16 | 20 | 24 | 28 | 32 | null;
   passphrase?: string;
   profileIndex?: number;

@@ -4,6 +4,7 @@ vendor/
 .agent-wallet/
 native-c/wallet_shell
 native-c/header_archive
+native-c/test_reconcile
 native-c/build/
 *.o
 *.tgz

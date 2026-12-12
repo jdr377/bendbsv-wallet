@@ -7,7 +7,7 @@
  * a real zero renders as "0". Failed, stale-instance, or older snapshots
  * never overwrite the last good values for the bound instance.
  */
-#include "bw_views.h"
+#include "bw_snapshot_views.h"
 
 #include <string.h>
 
@@ -385,6 +385,25 @@ static void build_last_good(const bw_snapshot *snapshot, BwOverviewLastGood *out
 /* Snapshot / refresh completion                                       */
 /* ------------------------------------------------------------------ */
 
+void bw_overview_view_apply_snapshot(GtkWidget *view, const bw_snapshot *snapshot) {
+    BwOverviewState *state = g_object_get_data(G_OBJECT(view), "bw-overview-state");
+    if (state == NULL || snapshot == NULL)
+        return;
+    if (bw_overview_is_stale_snapshot(state->last_good.has, state->last_good.instance_id,
+                                             state->last_good.generated_at_ms,
+                                             snapshot->instance_id, snapshot->generated_at_ms)) {
+        set_status_text(state, "Stale response ignored — different or older wallet instance; "
+                               "keeping the last good data.");
+    } else {
+        BwOverviewLastGood fresh;
+        build_last_good(snapshot, &fresh);
+        last_good_clear(&state->last_good);
+        state->last_good = fresh;
+        apply_last_good(state);
+        set_status_text(state, NULL);
+    }
+}
+
 static void overview_snapshot_cb(bw_client *client, gboolean ok, const gchar *code,
                                  const gchar *message, const bw_snapshot *snapshot, gpointer user) {
     (void)client;
@@ -437,18 +456,8 @@ static void overview_snapshot_cb(bw_client *client, gboolean ok, const gchar *co
         } else {
             set_status_text(state, "Refresh failed: bad_response — wallet returned no snapshot");
         }
-    } else if (bw_overview_is_stale_snapshot(state->last_good.has, state->last_good.instance_id,
-                                             state->last_good.generated_at_ms,
-                                             snapshot->instance_id, snapshot->generated_at_ms)) {
-        set_status_text(state, "Stale response ignored — different or older wallet instance; "
-                               "keeping the last good data.");
     } else {
-        BwOverviewLastGood fresh;
-        build_last_good(snapshot, &fresh);
-        last_good_clear(&state->last_good);
-        state->last_good = fresh;
-        apply_last_good(state);
-        set_status_text(state, NULL);
+        bw_overview_view_apply_snapshot(view, snapshot);
     }
 
     if (snapshot != NULL)

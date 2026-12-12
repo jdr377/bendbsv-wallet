@@ -511,6 +511,10 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
   const aborted = await reconciler.abortAction('unsigned-ref-1');
   assert.equal(aborted.status, 'failed');
   assert.equal(aborted.failureReason, 'aborted');
+  await assert.rejects(
+    () => reconciler.verifyAndPromote(toHex(PARENT_TXID), new Uint8Array()),
+    (e) => e instanceof WalletError && e.status === 'invalid-transition',
+  );
   assert.equal(await runtime.getBalance('default'), 5000n); // UTXO cleanly released!
 
   // (4b) Send with autoBroadcast=false -> status is 'sending' -> abortAction MUST be refused!
@@ -752,11 +756,32 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
 
   // Verify IndexedDbReconcilerStore persisted the failed double-spend record across restart
   const recStore2 = new IndexedDbReconcilerStore({ dbName: 'w4-rec', key: 'alice', indexedDB: fakeIdb });
-  const reconciler2 = new WalletReconciler({ runtime, headerStore, store: recStore2 });
+  const mined = mineBlockAndBump({
+    prevId: ANCHOR_ID, txid: sent.txid, sibling: fromHex('aa'.repeat(32)),
+    blockHeight: 1001n, timestamp: 1763000100,
+  });
+  const reconciler2 = new WalletReconciler({
+    runtime, headerStore, store: recStore2,
+    peer: { proofSource: { async getMerklePath(txidHex) {
+      return txidHex === sent.txidHex ? { bumpBytes: mined.bumpBytes } : null;
+    } } },
+  });
   const reloaded = await reconciler2.getAction(sent.txidHex);
   assert.equal(reloaded.status, 'failed');
   assert.equal(reloaded.failureReason, 'double-spent');
   assert.deepEqual(reloaded.competingTxs, ['deadbeef'.repeat(8)]);
+  await headerStore.appendHeaders([mined.header]);
+  const forged = mined.bumpBytes.slice();
+  forged[forged.length - 1] ^= 0xff;
+  const rejected = await reconciler2.verifyAndPromote(sent.txidHex, forged);
+  assert.equal(rejected.promoted, false);
+  assert.equal(rejected.action.status, 'failed');
+  const report = await reconciler2.reconcileOnce();
+  assert.deepEqual(report.promoted, [sent.txidHex]);
+  const proved = await reconciler2.getAction(sent.txidHex);
+  assert.equal(proved.status, 'completed');
+  assert.equal(proved.failureReason, null);
+  assert.deepEqual(proved.competingTxs, []);
   reconciler2.close();
 
   // Browser entrypoint exports browser-safe reconciler classes and excludes Node FileReconcilerStore
@@ -765,6 +790,38 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
   assert.equal(typeof browserEntry.IndexedDbReconcilerStore, 'function');
   assert.equal(typeof browserEntry.buildMinedAtomicBeef, 'function');
   assert.equal('FileReconcilerStore' in browserEntry, false);
+}
+
+// An attached inclusion proof takes precedence even in the rejection response.
+{
+  const headerStore = new MemoryHeaderStore({ checkpoint: ANCHOR_CHECKPOINT });
+  const runtime = new WalletRuntime({
+    store: new MemoryCasStore(makeAliceInitState()),
+    keys: createLocalKeyProvider({ identityPriv: ALICE_ID_PRIV, fundingPriv: ALICE_FUND_PRIV }),
+    chain: makeChain(), headerStore, entropy: deterministicEntropy('45'.repeat(16)),
+  });
+  const reconciler = new WalletReconciler({
+    runtime, headerStore,
+    peer: { broadcaster: {
+      async broadcast(raw) {
+        const txid = consumer.hash256(raw).digest;
+        const mined = mineBlockAndBump({
+          prevId: ANCHOR_ID, txid, sibling: fromHex('bb'.repeat(32)),
+          blockHeight: 1001n, timestamp: 1763000100,
+        });
+        await headerStore.appendHeaders([mined.header]);
+        return { accepted: false, status: 'rejected', txidHex: toHex(txid), merklePathBytes: mined.bumpBytes };
+      },
+    } },
+  });
+  const sent = await reconciler.sendPayment({
+    reference: 'proved-rejection', recipientPub: BOB_PUB, amountSatoshis: 3000n, autoBroadcast: false,
+  });
+  const report = await reconciler.reconcileOnce();
+  assert.deepEqual(report.promoted, [sent.txidHex]);
+  assert.deepEqual(report.failed, []);
+  assert.equal((await reconciler.getAction(sent.txidHex)).status, 'completed');
+  reconciler.close();
 }
 
 /* Continuous scheduling shares the manual queue and stops stream wakeups. */

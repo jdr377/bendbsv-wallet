@@ -3,11 +3,11 @@
  * One GtkApplication window: fixture badge, top bar (connection status,
  * profile, network, Refresh), a pending-reviews banner, a view switcher,
  * and the five frozen views from bw_views.h in a GtkStack. The shell polls
- * hello/snapshot on the attached bw_client for its chrome labels only; each
- * view keeps its own requests. The shell never owns the attached client:
+ * the attached client and shares each successful snapshot with the overview
+ * and connections views. The shell never owns the attached client:
  * callers stop/free clients they created (see bw_app.h). */
 #include "bw_app.h"
-#include "bw_views.h"
+#include "bw_snapshot_views.h"
 
 #define BW_APP_STATE_KEY "bw-app-state"
 #define BW_POLL_INTERVAL_SECONDS 4
@@ -289,6 +289,10 @@ static void snapshot_cb(bw_client *client, gboolean ok, const gchar *code, const
             guint reviews = snapshot->reviews != NULL ? snapshot->reviews->len : 0;
             guint pending = snapshot->pending_origins != NULL ? snapshot->pending_origins->len : 0;
             update_banner(state, reviews, pending);
+            bw_overview_view_apply_snapshot(state->overview_view, snapshot);
+            bw_connections_view_apply_snapshot(state->connections_view, snapshot, ctx->is_refresh);
+            if (ctx->is_refresh)
+                bw_history_view_refresh(state->history_view);
             set_status_text(state, state->fixture_mode ? "Connected (fixture data)" : "Connected");
         } else {
             set_status_error(state, code, ctx->is_refresh);

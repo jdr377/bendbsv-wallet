@@ -219,6 +219,8 @@ bool wallet_outputs(bytes state, wallet_output *outputs, size_t capacity, size_t
         if (status == 1) blob(&r);
         row->funding = observed ? optional_blob(&r) : (bytes){0};
         row->spending = observed ? optional_blob(&r) : (bytes){0};
+        if (r.bad) return false;
+        row->encoded = slice(row->point.p, (size_t)(r.rest.p - row->point.p));
         row->available = status == 0 && !row->spending.p;
         row->held = false;
         row->local_status = (uint8_t)status;

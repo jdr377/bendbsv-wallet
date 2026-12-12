@@ -359,6 +359,27 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   assert.notEqual(r157p0.identityPubHex, r75.identityPubHex);
   assert.notEqual(r157p0.identityPubHex, r157p1.identityPubHex);
 
+  // BRC-157 allows shorter imports but rejects a checksum-valid zero scalar.
+  assert.throws(() => deriveRootKeyFromMnemonic({
+    mnemonic: 'abandon '.repeat(11) + 'about', keyScheme: KEY_SCHEMES.BRC157_V1,
+  }), { status: 'invalid-format' });
+  // Valid BIP-39 checksums cannot make zero or the curve order valid scalars.
+  for (const entropy of [
+    new Uint8Array(32),
+    Buffer.from('fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141', 'hex'),
+  ]) {
+    const phrase = consumer.mnemonicFromEntropy(entropy);
+    assert.equal(phrase.status, 'ok');
+    assert.throws(() => deriveRootKeyFromMnemonic({
+      mnemonic: phrase.mnemonic, keyScheme: KEY_SCHEMES.BRC157_V1,
+    }), { status: 'invalid-format' });
+  }
+  for (const entropyLength of [16, 20, 24, 28]) {
+    assert.throws(() => generateMnemonicWallet({
+      keyScheme: KEY_SCHEMES.BRC157_V1, entropyLength,
+    }), { status: 'bad-argument' });
+  }
+
   // Unknown keyScheme and non-zero brc75 profileIndex rejected
   assert.throws(
     () => deriveRootKeyFromMnemonic({ mnemonic: specMnemonic, keyScheme: 'unknown-v9' }),

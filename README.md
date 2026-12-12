@@ -24,6 +24,12 @@ npm install /path/to/bendbsv-core-2.0.0.tgz
 npm test
 ```
 
+BRC-157 requires a core package that exports `brc157SeedFromMnemonic` from
+`@bendbsv/core/consumer`. New BRC-157 wallets use 32 bytes of entropy.
+Existing shorter mnemonics can be imported when Bend validates the checksum
+and the underlying entropy. Older core builds return an unsupported error
+for this scheme.
+
 ### Live Browser Wallet Workbench (0 Bundler, 0 Third-Party Deps)
 
 Experience BendBSV running 100% client-side in your browser with real `IndexedDB` persistence, `WebCrypto` CSPRNG, live BIP-39/BRC-75 key generation, two-wallet BRC-29 payments with Atomic BEEF SPV + Script verification, companion hardware signer modal, and BRC-77/78 messaging:
