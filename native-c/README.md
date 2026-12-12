@@ -148,3 +148,17 @@ The source supplies evidence. Bend verifies each receipt against the local canon
 The read-only `audit` replays the canonical archive from the pinned Genesis header through Bendâ€™s mainnet difficulty, proof-of-work, and chainwork verifier. It checks the recorded tip and cumulative work at every retained segment boundary.
 
 `append` reads up to 2,000 consecutive 80-byte headers on stdin. `replace <common-ancestor-height>` verifies the current and competing branches from the same Bend difficulty state, then publishes only if the candidate has strictly more verified work. Both operations write BHA2 generations with atomic header and difficulty-state publication. BHA1 generations remain readable and are replayed from Genesis or the nearest qualified boundary. The paced wallet-kit downloader can call this executable with `--native-archive` and `--native-worker`.
+
+## Signer qualification
+
+Change and plain funding use the self child `2-wallet funding-1`. BRC-29 spends use the stored payment invoice and sender. Identity P2PKH outputs are ineligible, including legacy outputs. Do not fund the identity address. Keep both worker executables and profile files within the trusted wallet boundary.
+
+With BENDBSV_PREFIX exported to a freshly built core installation, run these offline synthetic tests on Linux.
+
+```sh
+make test_signer wallet_endpoint header_archive
+./test_signer "$BENDBSV_PREFIX/libexec/bendbsv-worker" "$BENDBSV_PREFIX/libexec/bendbsv-wallet-worker"
+bash test_operator_smoke.sh
+```
+
+The tests cover key selection, rejected identity use, child signature verification, public-only HTTP calls and worker descriptors. They assume trusted local executables and an uncompromised OS account.

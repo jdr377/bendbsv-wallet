@@ -185,10 +185,29 @@ static bool p2pkh(wallet_actions *wallet, const uint8_t key[32], uint8_t pub[33]
            n == 20 && bendbsv_session_p2pkh_lock_script(wallet->engine, hash, script) == BENDBSV_OK;
 }
 
+/* BRC-42 line 65. A zero tweak must never authorize a master signature. */
+static bool separate_key(const uint8_t identity[32], const uint8_t candidate[32]) {
+    unsigned diff = 0;
+    for (size_t i = 0; i < 32; ++i) diff |= identity[i] ^ candidate[i];
+    return diff != 0;
+}
+
+/* Local self invoice shared with src/adapters/signing_keys.mjs. */
+static bool funding_key(wallet_actions *wallet, const uint8_t identity[32],
+                        uint8_t funding_secret[32], uint8_t script[25]) {
+    static const uint8_t invoice[] = "2-wallet funding-1";
+    uint8_t pub[33];
+    return bendbsv_session_public_key_from_private(wallet->engine, identity, pub) == BENDBSV_OK &&
+           bendbsv_session_brc42_derive_private(wallet->engine, identity, pub, sizeof pub,
+               invoice, sizeof invoice - 1, funding_secret) == BENDBSV_OK &&
+           separate_key(identity, funding_secret) && p2pkh(wallet, funding_secret, pub, script);
+}
+
 static bool spend_key(wallet_actions *wallet, const wallet_snapshot *s, bytes point, bytes script,
-                      const uint8_t identity[32], bytes identity_script, uint8_t key[32]) {
-    if (same(script, identity_script)) {
-        memcpy(key, identity, 32);
+                      const uint8_t identity[32], const uint8_t funding_secret[32], bytes funding_script, uint8_t key[32]) {
+    if (same(script, funding_script)) {
+        if (!separate_key(identity, funding_secret)) return false;
+        memcpy(key, funding_secret, 32);
         return true;
     }
     reader remit;
@@ -212,7 +231,7 @@ static bool spend_key(wallet_actions *wallet, const wallet_snapshot *s, bytes po
             uint8_t pub[33], actual[25];
             return !w.bad && bendbsv_session_brc42_derive_private(wallet->engine, identity, sender.p,
                 sender.n, invoice, w.n, key) == BENDBSV_OK &&
-                p2pkh(wallet, key, pub, actual) && same(slice(actual, sizeof actual), script);
+                separate_key(identity, key) && p2pkh(wallet, key, pub, actual) && same(slice(actual, sizeof actual), script);
         }
         if (protocol != 1) return false;
         blob(&remit);
@@ -280,12 +299,13 @@ static bool fresh_proof(wallet_actions *wallet, bytes beef, uint8_t mode) {
 
 static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_args *args, draft_context *ctx,
                        wallet_review *review, writer *raw, bendbsv_build_tx_result *quote, const char *origin, const char **error) {
-    uint8_t identity[32], child[32], pub[33], change[25];
-    bool ready = wallet->secret(wallet->context, identity) && p2pkh(wallet, identity, pub, change);
-    if (!ready) { wallet_wipe(identity, sizeof identity); return 1; }
+    uint8_t identity[32], child[32], funding_secret[32], change[25];
+    bool ready = wallet->secret(wallet->context, identity) && funding_key(wallet, identity, funding_secret, change);
+    if (!ready) { wallet_wipe(funding_secret, sizeof funding_secret); wallet_wipe(identity, sizeof identity); return 1; }
     wallet_output rows[MAX_OUTPUTS] = {0};
     size_t count;
     if (!wallet_outputs(slice(s->state, s->state_len), rows, MAX_OUTPUTS, &count, NULL, (bytes){0})) {
+        wallet_wipe(funding_secret, sizeof funding_secret);
         wallet_wipe(identity, sizeof identity);
         return 1;
     }
@@ -293,6 +313,7 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
         for (size_t j = 0; j < count; ++j) {
             if (same(slice(args->required[i].point, 36), rows[j].point)) {
                 *error = "Caller inputs must be external to the desktop wallet.";
+                wallet_wipe(funding_secret, sizeof funding_secret);
                 wallet_wipe(identity, sizeof identity);
                 return 6;
             }
@@ -304,6 +325,7 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
         while (j < count && !same(rows[j].point, point)) ++j;
         if (j == count || !rows[j].held || !rows[j].available || !held_owner(s, slice(point.p, 32), origin)) {
             *error = "Requested held change is unavailable to this origin.";
+            wallet_wipe(funding_secret, sizeof funding_secret);
             wallet_wipe(identity, sizeof identity);
             return 6;
         }
@@ -322,6 +344,7 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
             !fresh_proof(wallet, slice(ctx->beef, ctx->beef_len), BENDBSV_BEEF) ||
             bendbsv_session_beef_source_outputs(wallet->engine, ctx->beef, ctx->beef_len,
                 points, offered_count, resolved, sizeof resolved, &len) != BENDBSV_OK) {
+            wallet_wipe(funding_secret, sizeof funding_secret);
             wallet_wipe(identity, sizeof identity);
             *error = "Caller inputs need valid canonical funding proofs.";
             return 4;
@@ -332,7 +355,7 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
             bytes script = take(&r, (size_t)read_le(&r, 4));
             set_source(&sources[i], &offered[i], amount, script);
         }
-        if (!done(&r)) { wallet_wipe(identity, sizeof identity); return 1; }
+        if (!done(&r)) { wallet_wipe(funding_secret, sizeof funding_secret); wallet_wipe(identity, sizeof identity); return 1; }
     }
     for (size_t i = 0; i < count && offered_count < BENDBSV_MAX_BUILD_SOURCES; ++i) {
         const wallet_output *row = &rows[i];
@@ -341,7 +364,7 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
             for (size_t j = 0; j < args->held_count; ++j)
                 if (same(row->point, slice(args->held_change[j], 36))) allowed = true;
         }
-        if (!allowed || !row->available || !spend_key(wallet, s, row->point, row->script, identity, slice(change, 25), child)) continue;
+        if (!allowed || !row->available || !spend_key(wallet, s, row->point, row->script, identity, funding_secret, slice(change, 25), child)) continue;
         wallet_wipe(child, sizeof child);
         bytes parent_id = slice(row->point.p, 32);
         bytes parent = wallet_record(s, RECORD_OUTBOX, parent_id);
@@ -355,6 +378,7 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
         set_source(&sources[offered_count++], candidate, row->satoshis, row->script);
     }
     wallet_wipe(child, sizeof child);
+    wallet_wipe(funding_secret, sizeof funding_secret);
     wallet_wipe(identity, sizeof identity);
     if (!offered_count) {
         *error = "Insufficient verified funds.";
@@ -442,9 +466,9 @@ static int complete_spend(wallet_actions *wallet, wallet_snapshot *s, const draf
     for (size_t i = 0; i < ctx->count; ++i) if (ctx->inputs[i].kind != SUPPLIED_INPUT) ++count;
     le(&w, publication->no_send, 1);
     le(&w, count, 2);
-    uint8_t identity[32], pub[33], identity_script[25], key[32];
+    uint8_t identity[32], funding_secret[32], pub[33], funding_script[25], key[32];
     const bool got_key = wallet->secret(wallet->context, identity) &&
-        p2pkh(wallet, identity, pub, identity_script);
+        funding_key(wallet, identity, funding_secret, funding_script);
     bool ok = true;
     reader rows = {.rest = slice(sources, src_len)};
     for (size_t i = 0; i < ctx->count && ok && !rows.bad; ++i) {
@@ -457,8 +481,8 @@ static int complete_spend(wallet_actions *wallet, wallet_snapshot *s, const draf
         }
         uint8_t digest[32], signature[72], unlocking[108], lock[25];
         size_t sig_len, unlock_len;
-        ok = !rows.bad && got_key && spend_key(wallet, s, slice(points + i * 36, 36), script, identity,
-            slice(identity_script, sizeof identity_script), key) && p2pkh(wallet, key, pub, lock) &&
+        ok = !rows.bad && got_key && spend_key(wallet, s, slice(points + i * 36, 36), script, identity, funding_secret,
+            slice(funding_script, sizeof funding_script), key) && p2pkh(wallet, key, pub, lock) &&
             bendbsv_session_sighash_digest(wallet->engine, draft.p, draft.n, (uint32_t)i, amount,
                 script.p, script.n, 0x41, digest) == BENDBSV_OK &&
             bendbsv_session_ecdsa_sign(wallet->engine, digest, key, 1, signature, sizeof signature, &sig_len) == BENDBSV_OK &&
@@ -467,6 +491,7 @@ static int complete_spend(wallet_actions *wallet, wallet_snapshot *s, const draf
         wallet_wipe(key, sizeof key);
         if (ok) put_spend(&w, i, slice(unlocking, unlock_len));
     }
+    wallet_wipe(funding_secret, sizeof funding_secret);
     wallet_wipe(identity, sizeof identity);
     if (!ok || !done(&rows)) { *error = "Desktop signing key is unavailable for an approved input."; return 1; }
     put_batch(&w, publication);
@@ -735,13 +760,13 @@ wallet_funding_status native_wallet_funding_status(wallet_actions *wallet, const
 bool native_wallet_output_signable(wallet_actions *wallet, const wallet_snapshot *s,
                                    const wallet_output *row) {
     if (wallet == NULL || s == NULL || row == NULL) return false;
-    uint8_t identity[32], pub[33], identity_script[25], child[32];
+    uint8_t identity[32], fund[32], funding_script[25], child[32];
     bool ok = wallet->secret(wallet->context, identity) &&
-              p2pkh(wallet, identity, pub, identity_script) &&
-              spend_key(wallet, s, row->point, row->script, identity,
-                        slice(identity_script, sizeof identity_script), child);
+              funding_key(wallet, identity, fund, funding_script) &&
+              spend_key(wallet, s, row->point, row->script, identity, fund,
+                        slice(funding_script, sizeof funding_script), child);
     wallet_wipe(child, sizeof child);
-    wallet_wipe(identity, sizeof identity);
+    wallet_wipe(fund, sizeof fund); wallet_wipe(identity, sizeof identity);
     return ok;
 }
 

@@ -73,12 +73,6 @@ export interface KeyProvider {
     outputs: Array<Record<string, unknown>>;
     spv: SpvOptions;
   }): unknown;
-  /**
-   * Legacy local-custody private key callback for BRC-29 internalizeAction.
-   */
-  internalizeWithPrivateKey?(
-    fn: (walletPriv: Uint8Array) => unknown,
-  ): unknown;
 }
 
 export interface ChainProvider {

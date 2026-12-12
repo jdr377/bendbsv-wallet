@@ -2,6 +2,9 @@
  * End-to-End Verification Suite for @bendbsv/wallet-kit
  * Consumes @bendbsv/core strictly as an installed package dependency.
  */
+import * as cryptoCore from '@bendbsv/core/consumer';
+import { createLocalKeyProvider } from '../index.mjs';
+import { separateKey } from '../src/adapters/signing_keys.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -35,6 +38,39 @@ const concat = (...arrs) => {
 const ALICE_FUND_PRIV = new Uint8Array(32); ALICE_FUND_PRIV[31] = 7;
 const ALICE_ID_PRIV = new Uint8Array(32); ALICE_ID_PRIV[31] = 11;
 const BOB_ID_PRIV = new Uint8Array(32); BOB_ID_PRIV[31] = 42;
+
+
+function testSignerBoundary() {
+  const root = new Uint8Array(32).fill(7);
+  const funding = '03bbd9d9ae170ebec87a4fe45d4b87a6aa5944e5544c92ca08ffd25e9d84525a36';
+  const lock = pub => cryptoCore.p2pkhLockScript(cryptoCore.hash160(pub).digest).script;
+  const draftTx = fromHex('0200000001' + '11'.repeat(32) + '0000000000ffffffff01' +
+    '8403000000000000015100000000');
+  for (const create of [createLocalKeyProvider, createCompanionSignerDevice]) {
+    assert.throws(() => create({ identityPriv: root, fundingPriv: root.slice() }), /distinct funding/);
+    const source = Buffer.from(root);
+    const signer = create({ identityPriv: source });
+    source.fill(0);
+    assert.equal(signer.internalizeWithPrivateKey, undefined);
+    if (signer.exportPrivateKey) assert.throws(() => signer.exportPrivateKey());
+    assert.equal(toHex(signer.fundingPub), funding);
+    assert.notDeepEqual(signer.fundingPub, signer.identityPub);
+    assert.deepEqual(signer.derivePublicKey({ securityLevel: 2, protocolName: 'wallet funding',
+      keyId: '1', counterparty: 'self', forSelf: true }), signer.fundingPub);
+    const request = { draftTx, inputIndex: 0, sourceSatoshis: 1000n };
+    const denied = signer.signInput({ ...request, sourceLockingScript: lock(signer.identityPub) });
+    assert.deepEqual(denied, { status: 'signer-key-mismatch' });
+    const accepted = signer.signInput({ ...request, sourceLockingScript: lock(signer.fundingPub) });
+    assert.equal(accepted.status, 'ok');
+    assert.deepEqual(Object.keys(accepted).sort(), ['status', 'unlockingScript']);
+    assert.equal(toHex(accepted.unlockingScript.slice(-33)), funding);
+    const child = cryptoCore.brc42DerivePrivate(root, signer.identityPub, '2-wallet funding-1').privateKey;
+    for (const key of [root, child]) assert(!toHex(accepted.unlockingScript).includes(toHex(key)));
+    assert(!JSON.stringify(signer).includes(JSON.stringify(Array.from(root))));
+  }
+  assert.equal(separateKey(root, root.slice()), false);
+}
+testSignerBoundary();
 
 const PARENT_TXID = fromHex('e4e6ae12ff75d25c3ce5a18eb5e6ccefaed6e8faf11efc597f01a1494e0c6ffa');
 const PARENT_RAW_TX = fromHex(
@@ -199,6 +235,18 @@ function createFakeIndexedDB() {
     assert.equal(recv.txidHex, sent.txidHex);
     assert.equal(await bob.runtime.getBalance('default'), 3000n);
 
+    // Public wallet records must contain no private signing material.
+    const receiverChild = cryptoCore.brc42DerivePrivate(BOB_ID_PRIV, sent.senderIdentityKey,
+      '2-3241645161d8-' + sent.derivationPrefix + ' ' + sent.derivationSuffix);
+    assert.equal(receiverChild.status, 'ok');
+    for (const name of ['alice', 'bob']) {
+      const record = fs.readFileSync(path.join(tmpDir, name + '.cas.json'), 'utf8');
+      const compact = JSON.stringify(JSON.parse(record));
+      for (const secret of [ALICE_ID_PRIV, ALICE_FUND_PRIV, BOB_ID_PRIV, receiverChild.privateKey]) {
+        assert(!record.includes(toHex(secret)));
+        assert(!compact.includes(JSON.stringify(Array.from(secret))));
+      }
+    }
     // Restart Bob from disk and verify balance persists!
     const bobRestarted = createNodeDesktopWallet({
       dataDir: tmpDir, walletFile: 'bob.cas.json', identityPriv: BOB_ID_PRIV, chain,

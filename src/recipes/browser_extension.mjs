@@ -26,7 +26,7 @@ export function createBrowserExtensionWallet({
 }) {
   const store = new IndexedDbCasStore({ dbName, key: walletKey, indexedDB, initialState });
   const keyProvider = keys ?? createLocalKeyProvider({
-    identityPriv, fundingPriv: fundingPriv ?? identityPriv,
+    identityPriv, fundingPriv,
   });
   const approval = createApprovalPolicy({
     allowedOrigins, deniedBaskets, maxAutoSpendSatoshis, onPrompt,

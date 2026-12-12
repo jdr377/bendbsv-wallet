@@ -272,6 +272,45 @@ try:
     # visible in snapshot, deniable, and completable by an operator grant.
     import http.client
 
+    # An approved web origin gets exactly the public SEC identity. Raw core
+    # operations and operator commands have no route through the HTTP bridge.
+    def web_request(method, payload=b""):
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=15)
+        conn.request("POST", "/" + method, body=payload, headers={
+            "Origin": "https://app.example", "Content-Type": "application/octet-stream"})
+        response = conn.getresponse()
+        body = response.read()
+        conn.close()
+        return response.status, body
+
+    status, public = web_request("getPublicKey", bytes([1, 255, 255, 255]))
+    check(status == 200 and len(public) == 34 and public[0] == 0 and public[1] in (2, 3), "public identity")
+    for method in ("exportPrivateKey", "derivePrivateKey", "brc42DerivePrivate", "brc43Derive",
+                   "createSignature", "ecdsaSign", "signMessage", "worker", "getPrivateKey"):
+        status, data = web_request(method, bytes(32))
+        check(status != 200 or data[:1] not in (b"", bytes([0])), "unexpected success for " + method)
+    status, data = web_request("getPublicKey", bytes([1, 255, 255, 255, 1]))
+    check(status != 200 or data[:1] == bytes([2]), "reject extra return flags")
+    print("PASS approved origin public-only signer boundary")
+
+    # Linux session workers receive only their private socket and /dev/null.
+    # A granted web client must never gain an inherited operator/profile FD.
+    from pathlib import Path
+    children = Path(f"/proc/{proc.pid}/task/{proc.pid}/children").read_text().split()
+    checked = set()
+    for pid in children:
+        task = Path("/proc") / pid
+        exe = (task / "exe").resolve().name
+        if exe not in ("bendbsv-worker", "bendbsv-wallet-worker"):
+            continue
+        links = {fd.name: os.readlink(fd) for fd in (task / "fd").iterdir()}
+        check(set(links) == {"0", "1", "2"}, "worker inherited extra descriptors")
+        check(links["0"].startswith("socket:[") and links["0"] == links["1"], "worker channel")
+        check(links["2"] == "/dev/null", "worker stderr")
+        checked.add(exe)
+    check(checked == {"bendbsv-worker", "bendbsv-wallet-worker"}, "missing core session worker")
+    print("PASS worker descriptor isolation", sorted(checked))
+
     def wait_auth(origin_value, sink):
         try:
             conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=15)

@@ -176,11 +176,14 @@ element('lock').onclick = () => action(element('lock'), async () => {
   element('dismiss-phrase').click();
   element('address').textContent = '';
   element('address').hidden = true;
+  element('receive-risk').hidden = true;
   element('balance').textContent = '';
 });
 element('receive').onclick = () => action(element('receive'), async () => {
-  const { address } = await call('showReceiveAddress');
+  const { address, keyId } = await call('showReceiveAddress');
+  element('child-key').textContent = keyId;
   element('address').textContent = address;
+  element('receive-risk').hidden = false;
   element('address').hidden = false;
 });
 element('sync-wallet').onclick = () => action(element('sync-wallet'), async () => {

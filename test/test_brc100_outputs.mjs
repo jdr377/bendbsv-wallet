@@ -193,7 +193,7 @@ assert.deepEqual(across.actions.map(a => a.lockTime), [504, 506]);
 
 // BRC-42 application requests must never acquire a signing scalar.
 assert.deepEqual(await call('getPublicKey', { identityKey: true }), { publicKey: identity });
-for (const method of ['getPrivateKey', 'brc42DerivePrivate', 'brc43Derive', 'ecdsaSign', 'createSignature']) {
+for (const method of ['getPrivateKey', 'exportPrivateKey', 'internalizeWithPrivateKey', 'signInput', 'signMessage', 'brc42DerivePrivate', 'brc43Derive', 'ecdsaSign', 'createSignature']) {
   await assert.rejects(call(method, { identityKey: true, wantPrivate: true }), { code: 2 });
 }
 await assert.rejects(call('getPublicKey', { identityKey: true, wantPrivate: true }), { code: 2 });

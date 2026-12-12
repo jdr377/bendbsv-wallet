@@ -822,7 +822,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
 
   const receiver = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '23') });
   const sender = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '24') });
-  const externalAddress = pubKeyToP2pkhAddress(sender.identityPub, 'mainnet');
+  const externalAddress = pubKeyToP2pkhAddress(sender.fundingPub, 'mainnet');
   const store = new MemoryCasStore();
   const chain = createPeerChainProvider({ headerStore: hdrs, peer: sim.peer });
   let spendDuringSigning = null;
@@ -1078,7 +1078,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   await headers.syncFrom(sim.peer.headerSync);
 
   const external = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '3b') });
-  const address = pubKeyToP2pkhAddress(external.identityPub, 'mainnet');
+  const address = pubKeyToP2pkhAddress(external.fundingPub, 'mainnet');
   const swept = await runtime.sweep({ address, autoBroadcast: false });
   assert.equal(swept.inputCount, 1);
   assert.equal(swept.outputSatoshis + swept.fee, consolidated.outputSatoshis);
@@ -1146,7 +1146,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
       atomicBeef: buildMinedAtomicBeef({ ...initial, bumpBytes: mined.bumpBytes }), index: receive.index,
     });
     const recipient = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '4b') });
-    const address = pubKeyToP2pkhAddress(recipient.identityPub, 'mainnet');
+    const address = pubKeyToP2pkhAddress(recipient.fundingPub, 'mainnet');
     const root = await runtime.createProtectedPayment({
       address, amountSatoshis: 600n, reference: 'finite-root', label: 'p nosend expiry seconds 300', peer: sim.peer,
     });
@@ -1530,13 +1530,13 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     const proved = sim.mineTx(funding.rawTx);
     await headers.syncFrom(sim.peer.headerSync);
     await sender.internalizeDeposit({ atomicBeef: buildMinedAtomicBeef({ ...funding, bumpBytes: proved.bumpBytes }), index: deposit.index });
-    const address = pubKeyToP2pkhAddress(recipientKeys.identityPub, 'mainnet');
+    const address = pubKeyToP2pkhAddress(recipientKeys.fundingPub, 'mainnet');
     const original = await sender.createProtectedPayment({
       address, amountSatoshis: 1500n, reference: 'offered', label: 'p nosend expiry seconds 300',
     });
     const delivery = await sender.exportProtectedGraph({ reference: original.reference });
     assert.deepEqual(delivery.roots[0].rootTx, original.signedTx);
-    const onwardAddress = pubKeyToP2pkhAddress(onwardKeys.identityPub, 'mainnet');
+    const onwardAddress = pubKeyToP2pkhAddress(onwardKeys.fundingPub, 'mainnet');
     const child = signChild(original.signedTx, recipientKeys, onwardAddress, 1200n);
     const childId = toHex(consumer.hash256(child).digest);
     const intake = { reference: 'forwarded', graph: delivery, children: [child] };
@@ -1711,7 +1711,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     const deposit = await runtime.createReceiveAddress();
     const local = buildFundingTx(0x81, [{ satoshis: 12000n, lockingScript: deposit.lockingScript }]);
     const ownBlock = sim.mineTx(local.rawTx);
-    const externalAddress = pubKeyToP2pkhAddress(external.identityPub, 'mainnet');
+    const externalAddress = pubKeyToP2pkhAddress(external.fundingPub, 'mainnet');
     const { lockingScript: externalScript } = p2pkhAddressToLockingScript(externalAddress, { network: 'mainnet' });
     const foreign = buildFundingTx(0x82, [{ satoshis: 5000n, lockingScript: externalScript }]);
     sim.mineTx(foreign.rawTx);
@@ -1721,7 +1721,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     });
     const caller = { txid: foreign.txid, vout: 0, unlockingSize: 107 };
     const callerBeef = await chain.getInputBeef(foreign.txidHex);
-    const address = pubKeyToP2pkhAddress(target.identityPub, 'mainnet');
+    const address = pubKeyToP2pkhAddress(target.fundingPub, 'mainnet');
     const opts = { address, amountSatoshis: 5500n, label: 'p nosend expiry seconds 300', peer: sim.peer,
       reference: 'mixed-root', callerInputs: [caller], callerBeef };
     await assert.rejects(runtime.prepareProtectedPayment({ ...opts, callerInputs: [caller, caller] }), { status: 'invalid-format' });
@@ -1801,7 +1801,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
       label: 'p nosend expiry seconds 300', batch: true,
     });
     const { beef } = await runtime.exportProtectedGraph({ reference: root.reference });
-    const address = pubKeyToP2pkhAddress(target.identityPub, 'mainnet');
+    const address = pubKeyToP2pkhAddress(target.fundingPub, 'mainnet');
     const { lockingScript } = p2pkhAddressToLockingScript(address, { network: 'mainnet' });
     const draftTx = concat(u32le(2), new Uint8Array([1]), consumer.hash256(root.signedTx).digest, u32le(0),
       new Uint8Array([0]), u32le(0xffffffff), new Uint8Array([1]), u64le(1200n),

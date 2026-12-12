@@ -1,7 +1,8 @@
 import * as consumer from '@bendbsv/core/consumer';
 import * as wallet from '@bendbsv/core/wallet';
 import { WalletError } from '../runtime/wallet_runtime.mjs';
-import { getAnyonePublicKey, hexToBytes } from '../runtime/derivation_registry.mjs';
+import { fundingKey, resolveSigningKey, separateKey } from './signing_keys.mjs';
+import { getAnyonePublicKey } from '../runtime/derivation_registry.mjs';
 
 function mustOk(res, label) {
   if (!res || res.status !== 'ok') throw new WalletError(res?.status ?? 'runtime-failed', label);
@@ -14,39 +15,6 @@ function bytesEq(a, b) {
   return true;
 }
 
-function resolveDeviceSigningKey(idPriv, identityPub, fundPriv, fundingPub, derivation, sourceLockingScript) {
-  if (!derivation) {
-    return { status: 'ok', priv: fundPriv, pub: fundingPub };
-  }
-  const { securityLevel, protocolName, keyId, counterparty = 'self' } = derivation;
-  if (![0, 1, 2].includes(securityLevel) || typeof protocolName !== 'string' || typeof keyId !== 'string') {
-    return { status: 'bad-argument' };
-  }
-  if (protocolName.trim().toLowerCase() === 'p nosend lifecycle') return { status: 'permission-denied' };
-  let cpPub;
-  if (counterparty === 'self') cpPub = identityPub;
-  else if (counterparty === 'anyone') cpPub = getAnyonePublicKey();
-  else if (counterparty instanceof Uint8Array && counterparty.length === 33) cpPub = counterparty;
-  else if (typeof counterparty === 'string' && counterparty.length === 66) cpPub = hexToBytes(counterparty);
-  else return { status: 'bad-argument' };
-
-  const invoice = `${securityLevel}-${protocolName.trim().toLowerCase()}-${keyId}`;
-  const dPriv = consumer.brc42DerivePrivate(idPriv, cpPub, invoice);
-  if (dPriv.status !== 'ok') return { status: dPriv.status };
-  const dPub = consumer.publicKeyFromPrivate(dPriv.privateKey);
-  if (dPub.status !== 'ok') return { status: dPub.status };
-
-  if (sourceLockingScript instanceof Uint8Array && sourceLockingScript.length > 0) {
-    const pkh = consumer.hash160(dPub.publicKey);
-    if (pkh.status !== 'ok') return { status: pkh.status };
-    const expected = consumer.p2pkhLockScript(pkh.digest);
-    if (expected.status !== 'ok') return { status: expected.status };
-    if (!bytesEq(expected.script, sourceLockingScript)) {
-      return { status: 'signer-key-mismatch' };
-    }
-  }
-  return { status: 'ok', priv: dPriv.privateKey, pub: dPub.publicKey };
-}
 
 function parseRawOutputs(rawTx) {
   const dv = new DataView(rawTx.buffer, rawTx.byteOffset, rawTx.byteLength);
@@ -85,18 +53,18 @@ function parseRawOutputs(rawTx) {
  */
 export function createCompanionSignerDevice({
   identityPriv,
-  fundingPriv = identityPriv,
+  fundingPriv,
   maxFeeSatoshis = 2000n,
   confirmSpend = null,
 }) {
-  const idPriv = identityPriv.slice();
-  const fundPriv = fundingPriv.slice();
+  const idPriv = Uint8Array.from(identityPriv);
   const identityPub = mustOk(consumer.publicKeyFromPrivate(idPriv), 'device identityPub').publicKey;
+  const fundPriv = mustOk(fundingKey(idPriv, identityPub, fundingPriv), 'distinct funding key required').privateKey;
   const fundingPub = mustOk(consumer.publicKeyFromPrivate(fundPriv), 'device fundingPub').publicKey;
 
   return {
-    identityPub,
-    fundingPub,
+    get identityPub() { return identityPub.slice(); },
+    get fundingPub() { return fundingPub.slice(); },
 
     exportPrivateKey() {
       throw new Error('private key export forbidden by companion signer boundary');
@@ -137,7 +105,7 @@ export function createCompanionSignerDevice({
         return { status: 'signer-user-rejected' };
       }
 
-      const keyRes = resolveDeviceSigningKey(idPriv, identityPub, fundPriv, fundingPub, derivation, sourceLockingScript);
+      const keyRes = resolveSigningKey(idPriv, fundPriv, fundingPub, derivation, sourceLockingScript);
       if (keyRes.status !== 'ok') return { status: keyRes.status };
 
       const dig = consumer.sighashDigest(draftTx, {
@@ -159,6 +127,7 @@ export function createCompanionSignerDevice({
       if (payload.status !== 'ok') return payload;
       const key = consumer.brc42DerivePrivate(idPriv, getAnyonePublicKey(), '2-p nosend lifecycle-1');
       if (key.status !== 'ok') return key;
+      if (!separateKey(idPriv, key.privateKey)) return { status: 'permission-denied' };
       const digest = consumer.sha256(payload.message);
       if (digest.status !== 'ok') return digest;
       return consumer.ecdsaSign(digest.digest, key.privateKey, { lowS: true });

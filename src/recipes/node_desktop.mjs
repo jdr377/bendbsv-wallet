@@ -13,7 +13,7 @@ export function createNodeDesktopWallet({
   dataDir,
   walletFile = 'wallet.cas.json',
   identityPriv,
-  fundingPriv = identityPriv,
+  fundingPriv,
   initialState = undefined,
   chain,
   allowedOrigins = ['wallet://desktop'],

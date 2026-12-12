@@ -203,7 +203,8 @@ async function manage(request) {
       await current.recovered;
       const entries = await current.runtime.listReceiveAddresses();
       const existing = entries.find(({ status }) => status === 'active');
-      return { address: existing?.address ?? (await current.runtime.createReceiveAddress()).address };
+      const { address, keyId } = existing ?? await current.runtime.createReceiveAddress();
+      return { address, keyId };
     }
     case 'discardPreparedPayment': {
       const key = await privateSession();

@@ -336,6 +336,9 @@ export class WalletRuntime {
       counterparty: 'anyone',
       forSelf: true,
     });
+    if (toHex(pubKey) === toHex(this.keys.identityPub)) {
+      throw new WalletError('permission-denied', 'identity key cannot receive indexed funds');
+    }
     const pkh = unwrap(consumer.hash160(pubKey), `hash160(${role}:${index})`).digest;
     const lockingScript = unwrap(consumer.p2pkhLockScript(pkh), `p2pkhLockScript(${role}:${index})`).script;
     const address = pubKeyToP2pkhAddress(pubKey, this.network);
@@ -352,17 +355,6 @@ export class WalletRuntime {
   _callInternalize({ state, atomicBeef, outputs, spv }) {
     if (typeof this.keys.internalizeAction === 'function') {
       return this.keys.internalizeAction({ state, atomicBeef, outputs, spv });
-    }
-    if (typeof this.keys.internalizeWithPrivateKey === 'function') {
-      return this.keys.internalizeWithPrivateKey((walletPriv) =>
-        wallet.internalizeAction({
-          state,
-          atomicBeef,
-          walletPriv,
-          outputs,
-          spv,
-        }),
-      );
     }
     throw new WalletError('unsupported', 'KeyProvider does not expose BRC-29 internalization');
   }
