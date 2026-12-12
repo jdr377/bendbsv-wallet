@@ -1129,8 +1129,9 @@ export declare class WalletRuntime {
     limit?: number;
     offset?: number;
     includeDetails?: boolean;
+    includeEntireTransactions?: boolean;
     origin?: string;
-  }): Promise<{ total: number; satoshis: bigint; rows: Array<Record<string, unknown>> }>;
+  }): Promise<{ total: number; satoshis: bigint; rows: Array<Record<string, unknown>>; BEEF?: Uint8Array }>;
   reconcileChainSpends(indexer?: ChainIndexer): Promise<SpendReconciliationReport>;
   getBalanceBreakdown(basket?: string | Uint8Array | null, origin?: string, options?: { keyControlledOnly?: boolean }): Promise<{ confirmed: bigint; pending: bigint; total: bigint }>;
   getBalance(basket?: string | null, origin?: string): Promise<bigint>;

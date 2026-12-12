@@ -55,8 +55,10 @@ async function listOutputs(runtime, args, origin) {
     throw unsupported('This output listing option is unavailable.');
   }
   const { basket, limit = 10, offset = 0, tags = [], tagQueryMode = 'any', seekPermission, includeTags, includeLabels, includeCustomInstructions, include, includeEntireTransactions } = args;
-  if (includeLabels === true || includeEntireTransactions === true || (include !== undefined && include !== 'locking scripts')) {
-    throw unsupported('This wallet returns locking scripts, tags and custom instructions with output listings.');
+  if (includeLabels === true) throw unsupported('Transaction labels are unavailable.');
+  if ((include !== undefined && !['locking scripts', 'entire transactions'].includes(include)) ||
+      (includeEntireTransactions === true && include === 'locking scripts')) {
+    throw invalid('Invalid output inclusion mode.');
   }
   if ([includeTags, includeLabels, includeCustomInstructions, includeEntireTransactions].some((flag) => flag !== undefined && typeof flag !== 'boolean')) {
     throw invalid('Invalid output-list flags.');
@@ -71,9 +73,11 @@ async function listOutputs(runtime, args, origin) {
   const result = await runtime.listOutputs({
     basket, limit, offset, tags, tagMode: tagQueryMode, origin,
     includeDetails: include === 'locking scripts' || includeCustomInstructions === true,
+    includeEntireTransactions: include === 'entire transactions' || includeEntireTransactions === true,
   });
   return {
     totalOutputs: walletNumber(result.total),
+    ...(result.BEEF ? { BEEF: Array.from(result.BEEF) } : {}),
     outputs: result.rows.map((row) => ({
       outpoint: reverseHex(bytesToHex(row.txid)) + '.' + row.vout,
       satoshis: walletNumber(row.satoshis),

@@ -1887,13 +1887,28 @@ export class WalletRuntime {
     return aborted.nextState;
   }
 
+  async _outputPageBeef(rows) {
+    if (!wallet.pageBeef || !this.chain.getInputBeef || !this.chain.getSpvOptions) {
+      throw new WalletError('missing-dependency', 'output listings need a current core and funding evidence');
+    }
+    // Each page can contain several outputs from the same transaction.
+    let aggregate;
+    for (const id of new Set(rows.map(row => toHex(row.txid)))) {
+      const evidence = await this.chain.getInputBeef(id, { allowUnconfirmed: true });
+      if (!evidence?.length) throw new WalletError('missing-dependency', 'missing output transaction evidence');
+      aggregate = aggregate ? unwrap(consumer.mergeBeef(aggregate, evidence), 'merge output transactions').beef : evidence;
+    }
+    const spv = await this.chain.getSpvOptions('beef', { beefBytes: aggregate });
+    return unwrap(wallet.pageBeef({ rows, beef: aggregate, spv }), 'verify output page').beef;
+  }
+
   async listOutputs({
     basket = null,
     tags = [],
     tagMode = 'any',
     limit = 10,
     offset = 0,
-    includeDetails = false,
+    includeDetails = false, includeEntireTransactions = false,
     origin = this.defaultOrigin,
   } = {}) {
     if (!Number.isInteger(offset) || offset < -4294967296 || offset > 4294967295 ||
@@ -1904,7 +1919,8 @@ export class WalletRuntime {
     if (offset < 0 && wallet.encodeListOutputsQuery({ offset: -1 })[1] !== 2) {
       throw new WalletError('unsupported', 'installed core lacks newest-first output queries');
     }
-    const permission = await this.approval.authorize({ origin, action: 'listOutputs', basket });
+    const request = { origin, action: 'listOutputs', basket, includeEntireTransactions };
+    const permission = await this.approval.authorize(request);
     const snap = permission === 'authorized' ? await this.refreshChainEvidence() : await this.store.load();
     const st = wallet.decodeWalletState(snap.stateBytes);
     const noSend = new Set(st.noSendTxids.map(toHex));
@@ -1920,13 +1936,22 @@ export class WalletRuntime {
     const listed = unwrap(wallet.listOutputs({
       permission, tagMode, limit, offset, basket, tags, rows,
     }), 'listOutputs');
-    if (!includeDetails) return { total: listed.total, satoshis: listed.satoshis, rows: listed.rows };
+    const result = { total: listed.total, satoshis: listed.satoshis, rows: listed.rows };
+    if (includeEntireTransactions && listed.rows.length) {
+      result.BEEF = await this._outputPageBeef(listed.rows);
+      // Fetches can outlive the connection or a spend of a selected output.
+      await this._requireApproval(request);
+      if ((await this.refreshChainEvidence()).version !== snap.version) {
+        throw new WalletError('invalid-transition', 'wallet changed while assembling output evidence');
+      }
+    }
+    if (!includeDetails) return result;
     const byPoint = new Map(st.outputs.map((row) => [outpointKey(row.txid, row.vout), row]));
     const detailed = listed.rows.map((row) => {
       const { lockingScript, customInstructions } = byPoint.get(outpointKey(row.txid, row.vout));
       return { ...row, lockingScript, customInstructions };
     });
-    return { total: listed.total, satoshis: listed.satoshis, rows: detailed };
+    return { ...result, rows: detailed };
   }
 
   async getBalanceBreakdown(basket = null, origin = this.defaultOrigin, { keyControlledOnly = false } = {}) {

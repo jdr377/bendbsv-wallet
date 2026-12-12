@@ -71,6 +71,66 @@ if (wallet.encodeListOutputsQuery({ offset: -1 })[1] === 2) {
   await assert.rejects(list(-1), { status: 'unsupported' });
 }
 
+// Mined parent from bendbsv/conformance/consumer-artifacts/wave2_js.mjs.
+// Reopen the same store with a fresh runtime before requesting evidence.
+const fromHex = hex => Uint8Array.from(Buffer.from(hex, 'hex'));
+const parentTxid = fromHex('e4e6ae12ff75d25c3ce5a18eb5e6ccefaed6e8faf11efc597f01a1494e0c6ffa');
+const inputBeef = fromHex(
+  '0200beef01fde80301020002e4e6ae12ff75d25c3ce5a18eb5e6ccefaed6e8faf11efc597f01a1494e0c6ffa0100' +
+  '249a6c5c967b9301d88bb7f67ef6749668571e71eb103c45ee069f46842b4b120101000200000001000000000000' +
+  '0000000000000000000000000000000000000000000000000000ffffffff020101ffffffff018813000000000000' +
+  '1976a9145dedfbf9ea599dd4e3ca6a80b333c472fd0b3f6988ac00000000'
+);
+const anchorId = fromHex('3edfb5d9d90f49d109fb4e70b963c9a765238e2c45cc513f4135222e93d7e938');
+const header = fromHex(
+  '010000000000000000000000000000000000000000000000000000000000000000000000' +
+  '26b58e0695ee240fb2403043d11531deb79d4fa221d7d545306e862de50aee5b00f15365ffff7f2002000000'
+);
+const parentScript = fromHex('76a9145dedfbf9ea599dd4e3ca6a80b333c472fd0b3f6988ac');
+
+const mined = wallet.emptyWalletState();
+mined.outputs.push({ ...output, txid: parentTxid, vout: 0, satoshis: 5000n, lockingScript: parentScript }, output);
+const minedStore = new MemoryCasStore(mined);
+const initial = await minedStore.load();
+await minedStore.commitCas(initial.version, initial.stateBytes);
+let fetches = 0;
+const evidenceChain = {
+  getInputBeef(id) {
+    assert.equal(id, Buffer.from(parentTxid).toString('hex'));
+    fetches++;
+    return inputBeef;
+  },
+  getSpvOptions(mode) {
+    return { mode, baseHeight: 1000n, anchor: { height: 1000n, id: anchorId }, headers: [header] };
+  },
+};
+const queryEvidence = (chain = evidenceChain, options = {}, approval) => {
+  const reopened = new WalletRuntime({ store: minedStore, keys: {}, chain, approval });
+  return handleBrc100({ method: 'listOutputs', args: {
+    basket: 'mybasket', include: 'entire transactions', limit: 1, ...options,
+  } }, origin, { ...app, getAuthorizedWallet: () => reopened });
+};
+const evidencePage = await queryEvidence();
+assert.equal(evidencePage.totalOutputs, 2);
+assert.deepEqual(evidencePage.BEEF, Array.from(inputBeef));
+assert.equal(evidencePage.outputs.length, 1);
+assert.equal(evidencePage.outputs[0].lockingScript, undefined);
+assert.equal((await queryEvidence(evidenceChain, { offset: 2 })).BEEF, undefined);
+assert.equal((await queryEvidence(evidenceChain, { include: 'locking scripts' })).BEEF, undefined);
+await assert.rejects(queryEvidence(evidenceChain, {}, { authorize: () => 'denied' }), { status: 'permission-denied' });
+assert.equal(fetches, 1);
+await assert.rejects(queryEvidence({ ...evidenceChain, getInputBeef: () => null }), { status: 'missing-dependency' });
+await assert.rejects(queryEvidence({ ...evidenceChain, getInputBeef: () => Uint8Array.of(1, 2, 3) }), { status: 'invalid-receipt' });
+let approvals = 0;
+await assert.rejects(queryEvidence(evidenceChain, {}, {
+  authorize: () => ++approvals === 1 ? 'authorized' : 'denied',
+}), { status: 'permission-denied' });
+await assert.rejects(queryEvidence({ ...evidenceChain, async getInputBeef() {
+  const snapshot = await minedStore.load();
+  await minedStore.commitCas(snapshot.version, snapshot.stateBytes);
+  return inputBeef;
+} }), { status: 'invalid-transition' });
+
 // BRC-42 application requests must never acquire a signing scalar.
 assert.deepEqual(await call('getPublicKey', { identityKey: true }), { publicKey: identity });
 for (const method of ['getPrivateKey', 'brc42DerivePrivate', 'brc43Derive', 'ecdsaSign', 'createSignature']) {
