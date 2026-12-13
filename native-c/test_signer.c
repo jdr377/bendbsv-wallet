@@ -10,7 +10,46 @@ static bool synthetic_secret(void *ctx, uint8_t out[32]) {
     return true;
 }
 
+/* BRC-100 createAction wire input with one caller-funded deferred input. */
+static bool deferred_create(uint64_t length, uint8_t no_send, uint64_t change, bool batch) {
+    uint8_t buf[512], txid[32] = {0};
+    writer w = {.p = buf, .cap = sizeof buf};
+    put_field(&w, slice("deferred", 8));
+    put_field(&w, slice("x", 1)); /* proof checked separately by the engine */
+    varint(&w, 1);
+    put(&w, slice(txid, 32));
+    varint(&w, 0);
+    varint(&w, UINT64_MAX);
+    varint(&w, length);
+    put_field(&w, slice("input", 5));
+    varint(&w, UINT64_MAX);
+    varint(&w, 1);
+    put_field(&w, slice("Q", 1));
+    varint(&w, 42);
+    put_field(&w, slice("output", 6));
+    for (unsigned i = 0; i < 6; ++i) varint(&w, UINT64_MAX);
+    le(&w, 1, 1); /* options */
+    le(&w, 1, 1); /* signAndProcess */
+    le(&w, 255, 1);
+    le(&w, 255, 1);
+    varint(&w, UINT64_MAX);
+    le(&w, 255, 1);
+    le(&w, no_send, 1);
+    varint(&w, change);
+    varint(&w, batch ? 1 : UINT64_MAX);
+    if (batch) put(&w, slice(txid, 32));
+    le(&w, 255, 1);
+    create_args args = {0};
+    return !w.bad && parse_create(slice(buf, w.n), &args) && args.defer;
+}
+
 int main(int argc, char **argv) {
+    assert(deferred_create(1, 255, UINT64_MAX, false));
+    assert(!deferred_create(0, 255, UINT64_MAX, false));
+    assert(!deferred_create(1, 255, 0, false));
+    assert(!deferred_create(1, 0, 0, false));
+    assert(deferred_create(1, 1, 0, false));
+    assert(!deferred_create(1, 1, 0, true));
     assert(argc == 3);
     wallet_actions w = {.secret = synthetic_secret};
     assert(bendbsv_session_open(argv[1], argv[2], 5000, &w.engine) == BENDBSV_OK);

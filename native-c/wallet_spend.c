@@ -128,7 +128,7 @@ static bool parse_create(bytes input, create_args *args) {
         source->script = field(&r, BENDBSV_MAX_DATA_BYTES, true);
         source->kind = source->script.p ? SUPPLIED_INPUT : DEFERRED_INPUT;
         uint64_t size = source->script.p ? source->script.n : compact(&r);
-        if (size > BENDBSV_MAX_DATA_BYTES || !action_description(field(&r, 2000, false))) return false;
+        if ((!source->script.p && !size) || size > BENDBSV_MAX_DATA_BYTES || !action_description(field(&r, 2000, false))) return false;
         source->size = (uint32_t)size;
         uint64_t sequence = compact(&r);
         if (sequence != UINT64_MAX && sequence > UINT32_MAX) return false;
@@ -153,8 +153,11 @@ static bool parse_create(bytes input, create_args *args) {
         uint8_t process, delayed, only, no_send, randomize;
         if (!action_flag(&r, &process) || !action_flag(&r, &delayed) ||
             read_le(&r, 1) != 255 || !skip_empty(&r) ||
-            !action_flag(&r, &only) || !action_flag(&r, &no_send) ||
-            !action_count(&r, BENDBSV_MAX_BUILD_SOURCES, &args->held_count, true)) return false;
+            !action_flag(&r, &only) || !action_flag(&r, &no_send)) return false;
+        /* BRC-100 line 687 distinguishes an absent noSendChange from an empty list. */
+        uint64_t held = compact(&r);
+        if (r.bad || (held != UINT64_MAX && (no_send != 1 || held > BENDBSV_MAX_BUILD_SOURCES))) return false;
+        args->held_count = held == UINT64_MAX ? 0 : (size_t)held;
         for (size_t i = 0; i < args->held_count; ++i) if (!wire_point(&r, args->held_change[i])) return false;
         if (!read_batch(&r, &args->publication) || !action_flag(&r, &randomize)) return false;
         args->defer = process == 0;
@@ -164,7 +167,7 @@ static bool parse_create(bytes input, create_args *args) {
         args->randomize = randomize != 0;
     } else if (options) return false;
     for (size_t i = 0; i < args->required_count; ++i) if (args->required[i].kind == DEFERRED_INPUT) args->defer = true;
-    if (args->held_count && !args->publication.no_send) return false;
+    if (args->publication.count && args->publication.no_send) return false;
     if (!args->recipient_count && (!args->publication.count || args->required_count ||
         args->proof.p || args->defer || args->publication.no_send)) return false;
     return done(&r);

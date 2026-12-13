@@ -133,10 +133,10 @@ function callerFunding(inputs, inputBEEF) {
     const supplied = unlockingScript !== undefined;
     const validScript = typeof unlockingScript === 'string' && unlockingScript.length <= limits.dataBytes * 2 &&
       /^(?:[a-f0-9]{2})*$/i.test(unlockingScript);
-    const validLength = Number.isInteger(unlockingScriptLength) && unlockingScriptLength >= 0 &&
+    const validLength = Number.isInteger(unlockingScriptLength) && unlockingScriptLength > 0 &&
       unlockingScriptLength <= limits.dataBytes;
     const validUnlocking = supplied
-      ? validScript && (unlockingScriptLength === undefined || unlockingScriptLength === unlockingScript.length / 2)
+      ? validScript && (unlockingScriptLength === undefined || (validLength && unlockingScriptLength === unlockingScript.length / 2))
       : validLength;
     if (!match || vout > 0xffffffff || !paymentDescription(inputDescription) || !validUnlocking ||
         !Number.isInteger(sequenceNumber) || sequenceNumber < 0 || sequenceNumber > 0xffffffff) {
@@ -202,7 +202,7 @@ function paymentRequest(args, network) {
   return {
     description, recipients, version, callerFunding: funding, labels: actionLabels(labels),
     randomizeOutputs: options.randomizeOutputs ?? true,
-    defer: options.signAndProcess === false || Boolean(funding?.inputs.some((input) => input.unlockingScript === undefined)),
+    defer: options.signAndProcess === false || inputs.some((input) => input.unlockingScriptLength !== undefined),
     returnTXIDOnly: options.returnTXIDOnly === true,
   };
 }

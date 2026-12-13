@@ -215,4 +215,24 @@ for (const invalid of ['é'.repeat(4), '😀'.repeat(2001), 'aaaa\ud800']) {
   await assert.rejects(payment('merchant payment', invalid), { code: 6 });
 }
 assert.equal(calls, 2);
+
+// Only validation and branch selection are under test here. Funding verification
+// belongs to the wallet runtime, after this synthetic application callback.
+const withInput = fields => handleBrc100({
+  method: 'createAction', args: {
+    description: 'merchant payment', inputBEEF: [1], options: { signAndProcess: true },
+    inputs: [{ outpoint: 'ab'.repeat(32) + '.0', inputDescription: 'caller input', ...fields }],
+    outputs: [{ satoshis: 1, outputDescription: 'payment output', lockingScript: '76a914' + '00'.repeat(20) + '88ac' }],
+  },
+}, origin, { ...app, createPayment: (_, site, draft) => {
+  assert.equal(site, origin);
+  assert.equal(draft.defer, fields.unlockingScriptLength !== undefined);
+  calls++;
+} });
+await assert.rejects(withInput({ unlockingScriptLength: 0 }), { code: 6 });
+await assert.rejects(withInput({ unlockingScriptLength: 0, unlockingScript: '' }), { code: 6 });
+await withInput({ unlockingScriptLength: 1 });
+await withInput({ unlockingScriptLength: 1, unlockingScript: '51' });
+await withInput({ unlockingScript: '51' });
+assert.equal(calls, 5);
 console.log('BRC100_OUTPUTS_OK history=ok labels=ok wire_order=ok tags=ok pagination=ok spent_excluded=ok');

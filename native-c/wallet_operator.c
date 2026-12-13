@@ -2157,7 +2157,7 @@ static bool handle_send_draft(const op_request *request, wallet_operator_state *
     varint(&body, 0); /* skip_empty */
     le(&body, 0, 1);  /* only (txid only) */
     le(&body, 0, 1);  /* noSend */
-    varint(&body, 0); /* held change count */
+    varint(&body, UINT64_MAX); /* noSendChange absent when noSend is false */
     varint(&body, 0); /* empty publication batch */
     le(&body, 0, 1);  /* randomize */
     if (body.bad) {
