@@ -251,7 +251,7 @@ try {
 
   const discovery = await firstPage('call("getVersion")');
   assert.ok(discovery.value, JSON.stringify(discovery));
-  assert.match(discovery.value.version, /^BendBSV-Native /);
+  assert.match(discovery.value.version, /^bendbsv-native-/);
   // The binary transport returns the BRC-100 false verdict. This pinned WalletClient rejects false at its result-validation layer.
   assert.deepEqual([...(await rawRequest(baseUrl, 'isAuthenticated', first)).body], [0, 0]);
   assert.match((await firstPage('call("isAuthenticated")')).error.message, /expected true/);

@@ -30,7 +30,7 @@ def main():
 
         src_dir = work / "native-c"
         shutil.copytree(ROOT / "native-c", src_dir)
-        subprocess.run(["make", f"BENDBSV_PREFIX={c_prefix}"], cwd=src_dir, check=True)
+        subprocess.run(["make", f"BENDBSV_PREFIX={c_prefix}", "all", "test_brc100_boundaries"], cwd=src_dir, check=True)
 
         data_dir = work / "wallet-data"
         data_dir.mkdir()
@@ -47,6 +47,20 @@ def main():
         assert "bob_sats=3000" in out and "cas_restart=ok" in out and "brc77_78=ok" in out, out
         assert (data_dir / "alice.cas").is_file() and (data_dir / "bob.cas").is_file()
         print(out, flush=True)
+
+        boundary_dir = work / "boundary-data"
+        boundary_dir.mkdir(mode=0o700)
+        bout = subprocess.check_output(
+            [
+                str(src_dir / "test_brc100_boundaries"),
+                str(c_prefix / "libexec/bendbsv-worker"),
+                str(c_prefix / "libexec/bendbsv-wallet-worker"),
+                str(boundary_dir),
+            ],
+            text=True,
+        ).strip()
+        assert bout.startswith("NATIVE_C_BOUNDARIES_OK "), bout
+        print(bout, flush=True)
 
 
 if __name__ == "__main__":

@@ -492,7 +492,7 @@ try {
   // --- exact-origin approval through the operator channel ------------------
   const discovery = await firstPage('call("getVersion")');
   assert.ok(discovery.value, JSON.stringify(discovery));
-  assert.match(discovery.value.version, /^BendBSV-Native /);
+  assert.match(discovery.value.version, /^bendbsv-native-/);
   assert.deepEqual([...(await rawRequest(baseUrl, 'isAuthenticated', first)).body], [0, 0]);
   await firstPage('window.waiting = call("waitForAuthentication"); true');
   const pendingSeen = await waitUntil(async () => {

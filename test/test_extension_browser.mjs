@@ -126,7 +126,7 @@ try {
     assert.equal(await evaluate(dapp, 'import("/client.js").then(({default: Client}) => { window.wallet = new Client("auto"); return true; })'), true);
     const probe = await evaluate(dapp, call('getVersion'));
     assert.ok(probe.value, JSON.stringify(probe) + ' bridge: ' + JSON.stringify(await evaluate(dapp, 'window.CWI.getVersion({}).then(value => ({value}), error => ({error:error.message}))')));
-    assert.match(probe.value.version, /^BendBSV /);
+    assert.match(probe.value.version, /^bendbsv-/);
     assert.match((await evaluate(dapp, call('getPublicKey', { identityKey: true }))).error.message, /unlock/i);
     assert.equal(await evaluate(dapp, 'typeof window.chrome.storage'), 'undefined');
     assert.equal(await evaluate(dapp, 'typeof window.CWI.unlock'), 'undefined');
@@ -444,7 +444,7 @@ try {
     const generalizedOutputs = [
       { ...args.outputs[0], satoshis: 115, outputDescription: 'Receiver payment' },
       { lockingScript: '51', satoshis: 10, outputDescription: 'Custom script for the offline WalletClient transaction fixture' },
-      { lockingScript: '006a0142', satoshis: 0, outputDescription: 'Data attachment' },
+      { lockingScript: '006a0142', satoshis: 1, outputDescription: 'Data attachment' },
     ];
     const generalized = { ...args, outputs: generalizedOutputs, inputBEEF: caller.inputBEEF,
       options: { randomizeOutputs: false } };

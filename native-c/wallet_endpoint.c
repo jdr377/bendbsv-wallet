@@ -678,7 +678,7 @@ static bool serve_call(desktop_wallet *wallet, int fd, const wallet_request *req
         if (!len) goto chain;
     } else {
         if (!strcmp(call, "getVersion")) {
-            static const char version[] = "BendBSV-Native 0.1.0";
+            static const char version[] = "bendbsv-native-0.1.0";
             if (request->body_len) goto arguments;
             len = sizeof version - 1;
             memcpy(reply + 1, version, len);

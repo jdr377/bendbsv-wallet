@@ -18,7 +18,7 @@ const runtime = new WalletRuntime({
 });
 const origin = 'https://wallet.example';
 const context = {
-  version: 'BendBSV 0.1.0',
+  version: 'bendbsv-0.1.0',
   getAuthorizedWallet: (site) => site === origin ? runtime : null,
   requestConnection: () => {},
 };
@@ -235,4 +235,67 @@ await withInput({ unlockingScriptLength: 1 });
 await withInput({ unlockingScriptLength: 1, unlockingScript: '51' });
 await withInput({ unlockingScript: '51' });
 assert.equal(calls, 5);
-console.log('BRC100_OUTPUTS_OK history=ok labels=ok wire_order=ok tags=ok pagination=ok spent_excluded=ok');
+
+// BRC-100 basket, amount, version, and error boundary matrix (bsv-av1e.24)
+const beforeSnap = await appWallet.store.load();
+// 1. Application basket rules on listOutputs & internalizeAction
+for (const bad of ['default', 'DEFAULT', 'admin', 'admin tools', 'p color asset', 'internal-vault', 'balance default', 'balance admin x']) {
+  await assert.rejects(call('listOutputs', { basket: bad }), (err) => err.status === 'error' && err.code === 1 && err.description.length >= 20);
+}
+for (const bad of ['valid basket', 'my  savings', 'MySavings', 'my-savings', 'café-日本語', 'abcd', 'a'.repeat(301), 'a'.repeat(400), 'a'.repeat(401)]) {
+  await assert.rejects(call('listOutputs', { basket: bad }), (err) => err.status === 'error' && err.code === 6 && err.description.length >= 20);
+}
+assert.deepEqual(await call('listOutputs', { basket: 'abcde' }), { totalOutputs: 0, outputs: [] });
+assert.deepEqual(await call('listOutputs', { basket: 'a'.repeat(300) }), { totalOutputs: 0, outputs: [] });
+
+let importCalls = 0;
+const importWithBasket = (basket) => handleBrc100({
+  method: 'internalizeAction',
+  args: {
+    tx: [1, 1, 1, 1],
+    description: 'basket import boundary check',
+    outputs: [{ outputIndex: 0, protocol: 'basket insertion', insertionRemittance: { basket } }],
+  },
+}, origin, { ...app, importAction: () => { importCalls++; return { accepted: true }; } });
+for (const bad of ['default', 'change', 'admin tools', 'p color asset', 'internal-vault']) {
+  await assert.rejects(importWithBasket(bad), (err) => err.status === 'error' && err.code === 1 && err.description.length >= 20);
+}
+for (const bad of ['valid basket', 'my  savings', 'abcd', 'a'.repeat(301), 'a'.repeat(400), 'a'.repeat(401)]) {
+  await assert.rejects(importWithBasket(bad), (err) => err.status === 'error' && err.code === 6 && err.description.length >= 20);
+}
+assert.deepEqual(await importWithBasket('abcde'), { accepted: true });
+assert.deepEqual(await importWithBasket('a'.repeat(300)), { accepted: true });
+assert.equal(importCalls, 2);
+
+// 2. SatoshiValue (1..2100000000000000) and transaction version (0..0xffffffff)
+const createWith = (satoshis, version = 1) => handleBrc100({
+  method: 'createAction',
+  args: {
+    description: 'amount and version boundary check',
+    version,
+    outputs: [{ satoshis, outputDescription: 'boundary payout', lockingScript: '76a914' + '00'.repeat(20) + '88ac' }],
+  },
+}, origin, { ...app, createPayment: () => ({ txid: '00'.repeat(32) }) });
+await assert.rejects(createWith(0, 1), (err) => err.status === 'error' && err.code === 6 && err.description.length >= 20);
+await assert.rejects(createWith(2100000000000001, 1), (err) => err.status === 'error' && err.code === 6 && err.description.length >= 20);
+await assert.rejects(createWith(1, -1), (err) => err.status === 'error' && err.code === 6 && err.description.length >= 20);
+await assert.rejects(createWith(1, 4294967296), (err) => err.status === 'error' && err.code === 6 && err.description.length >= 20);
+assert.deepEqual(await createWith(1, 0), { txid: '00'.repeat(32) });
+assert.deepEqual(await createWith(2100000000000000, 4294967295), { txid: '00'.repeat(32) });
+
+// 3. VersionString7To30Characters bounds (6/7/30/31, empty vendor, space)
+assert.deepEqual(await call('getVersion', {}), { version: 'bendbsv-0.1.0' });
+for (const okVer of ['a-1.2.3', 'bendbsv-native-0.1.0', 'a'.repeat(24) + '-1.2.3']) {
+  assert.deepEqual(await handleBrc100({ method: 'getVersion', args: {} }, origin, { ...app, version: okVer }), { version: okVer });
+}
+for (const badVer of ['a-1.2.', '-10.2.3', 'a--1.2.3', 'BendBSV 0.1.0', 'a'.repeat(25) + '-1.2.3']) {
+  await assert.rejects(
+    handleBrc100({ method: 'getVersion', args: {} }, origin, { ...app, version: badVer }),
+    (err) => err.status === 'error' && err.code === 1 && err.description.length >= 20,
+  );
+}
+const afterSnap = await appWallet.store.load();
+assert.equal(afterSnap.version, beforeSnap.version);
+assert.deepEqual(afterSnap.stateBytes, beforeSnap.stateBytes);
+
+console.log('BRC100_OUTPUTS_OK history=ok labels=ok wire_order=ok tags=ok pagination=ok spent_excluded=ok boundaries=ok');

@@ -139,7 +139,7 @@ static bool parse_create(bytes input, create_args *args) {
     for (size_t i = 0; i < args->recipient_count; ++i) {
         bytes script = field(&r, BENDBSV_MAX_DATA_BYTES, false);
         uint64_t amount = compact(&r);
-        if (amount > MAX_MONEY || !action_description(field(&r, 2000, false)) ||
+        if (!amount || amount > MAX_MONEY || !action_description(field(&r, 2000, false)) ||
             field(&r, 300, true).p || field(&r, 1000, true).p || !skip_empty(&r)) return false;
         args->recipients[i] = (bendbsv_recipient){amount, script.p, script.n};
     }

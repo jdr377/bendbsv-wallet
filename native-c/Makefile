@@ -29,5 +29,8 @@ test_reconcile: test_reconcile.c $(WALLET_SOURCES) $(WALLET_HEADERS)
 test_signer: test_signer.c $(WALLET_SOURCES) $(WALLET_HEADERS)
 	$(CC) $(CFLAGS) $(BENDBSV_CFLAGS) test_signer.c $(filter-out wallet_spend.c,$(WALLET_SOURCES)) $(BENDBSV_LIBS) -o $@
 
+test_brc100_boundaries: test_brc100_boundaries.c $(WALLET_SOURCES) $(WALLET_HEADERS)
+	$(CC) $(CFLAGS) $(BENDBSV_CFLAGS) test_brc100_boundaries.c $(WALLET_SOURCES) $(BENDBSV_LIBS) -o $@
+
 clean:
-	rm -f wallet_shell header_archive wallet_endpoint test_reconcile test_signer
+	rm -f wallet_shell header_archive wallet_endpoint test_reconcile test_signer test_brc100_boundaries

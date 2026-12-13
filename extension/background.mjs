@@ -17,7 +17,7 @@ const ready = Promise.all([
 ]);
 void ready.catch(() => {});
 
-const version = 'BendBSV ' + chrome.runtime.getManifest().version;
+const version = 'bendbsv-' + chrome.runtime.getManifest().version;
 const popup = chrome.runtime.getURL('wallet.html');
 const versionKey = 'vault-v1';
 const originsKey = 'read-origins-v1';
@@ -75,7 +75,8 @@ function walletWithKey(key) {
         if (!await isAuthorized(origin)) return 'denied';
         // The runtime restricts application history to the authenticated origin.
         if (action === 'listActions') return 'authorized';
-        if (action === 'listOutputs' && basket !== 'internal-vault') return 'authorized';
+        if (action === 'listOutputs' && basket !== 'internal-vault' && basket !== 'default' &&
+            !basket?.startsWith('admin') && !basket?.startsWith('p ')) return 'authorized';
         if (action === 'abortAction' && reference) return 'authorized';
         if (action === 'internalize' && payments.hasReference(reference, origin, 'import')) return 'authorized';
         if (action === 'createPayment' && payments.hasReference(reference, origin)) return 'authorized';

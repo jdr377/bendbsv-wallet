@@ -32,7 +32,7 @@ enum {
     WALLET_OPERATOR_MAX_FRAME = 262144
 };
 
-static const char wallet_version_text[] = "BendBSV-Native 0.1.0";
+static const char wallet_version_text[] = "bendbsv-native-0.1.0";
 static const char bridge_version_text[] = "operator/1";
 
 /* Wire timestamps are wall-clock epoch milliseconds (the GUI renders them

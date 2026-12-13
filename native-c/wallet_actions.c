@@ -16,9 +16,59 @@ bool action_flag(reader *r, uint8_t *flag) {
     return !r->bad && (*flag == 255 || *flag <= 1);
 }
 
+static uint8_t lower_ascii(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+}
+
+static bool equals_ci(bytes a, const char *lit) {
+    size_t n = strlen(lit);
+    if (a.n != n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (lower_ascii(a.p[i]) != lower_ascii((uint8_t)lit[i])) return false;
+    }
+    return true;
+}
+
+static bool starts_with_ci(bytes a, const char *lit) {
+    size_t n = strlen(lit);
+    if (a.n < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (lower_ascii(a.p[i]) != lower_ascii((uint8_t)lit[i])) return false;
+    }
+    return true;
+}
+
+static bool basket_reserved(bytes a, bool insertion) {
+    return equals_ci(a, "default") || equals_ci(a, "internal-vault") ||
+           (insertion && equals_ci(a, "change")) ||
+           starts_with_ci(a, "admin") || starts_with_ci(a, "p ");
+}
+
+/* BRC-100 lines 362-375 & 546 (safe interoperable 5..300 ASCII intersection):
+ * lowercase ASCII letters/digits/single spaces, trimmed, no consecutive spaces,
+ * and must not end with " basket". */
+static bool basket_brc100_valid(bytes a) {
+    if (a.n < 5 || a.n > 300) return false;
+    bool prev_space = true;
+    for (size_t i = 0; i < a.n; ++i) {
+        uint8_t c = a.p[i];
+        if (c == ' ') {
+            if (prev_space) return false;
+            prev_space = true;
+        } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            prev_space = false;
+        } else {
+            return false;
+        }
+    }
+    if (prev_space) return false;
+    if (a.n >= 7 && !memcmp(a.p + a.n - 7, " basket", 7)) return false;
+    return true;
+}
+
 bool action_description(bytes a) { return a.n >= 5 && a.n <= 2000; }
 bool action_basket(bytes a) {
-    return a.n && a.n <= 300 && !equals(a, "internal-vault") && !equals(a, "default") && !equals(a, "change");
+    return !basket_reserved(a, true) && basket_brc100_valid(a);
 }
 
 bool action_headers(wallet_actions *wallet, bytes beef, uint8_t mode,
@@ -232,8 +282,11 @@ static int list_outputs(wallet_actions *wallet, const wallet_snapshot *s, const 
                         writer *reply, const char **error) {
     reader r = {.rest = slice(request->body, request->body_len)};
     bytes basket = field(&r, 300, false);
-    if (!basket.n) return 6;
-    if (equals(basket, "internal-vault")) { *error = "The basket is reserved by the desktop wallet."; return 1; }
+    if (!basket.n) { *error = "Invalid BRC-100 basket identifier."; return 6; }
+    bytes target = (basket.n >= 8 && !memcmp(basket.p, "balance ", 8))
+        ? slice(basket.p + 8, basket.n - 8) : basket;
+    if (basket_reserved(target, false)) { *error = "The basket is reserved by the desktop wallet."; return 1; }
+    if (!basket_brc100_valid(target)) { *error = "Invalid BRC-100 basket identifier."; return 6; }
     uint8_t filter[2 + MAX_TAGS * (2 + 300)];
     writer tags = {.p = filter, .cap = sizeof filter};
     if (!copy_tags(&r, &tags, false, false)) return 6;

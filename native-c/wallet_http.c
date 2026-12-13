@@ -233,6 +233,9 @@ void wallet_http_reply(int fd, int code, const char *origin, const uint8_t *body
 
 void wallet_wire_error(int fd, const char *origin, uint8_t code, const char *message) {
     uint8_t bytes[255];
+    static const char fallback[] = "Wallet operation failed BRC-100 validation or policy check.";
+    if (!code) code = 1;
+    if (!message || strlen(message) < 20) message = fallback;
     size_t len = strlen(message);
     if (len > 252) len = 252;
     bytes[0] = code;

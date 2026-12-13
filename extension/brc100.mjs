@@ -10,7 +10,18 @@ const emptyMethods = new Set(['getVersion', 'isAuthenticated', 'getNetwork', 'ge
 const basketArgs = new Set(['basket', 'limit', 'offset', 'tags', 'tagQueryMode', 'seekPermission', 'includeTags', 'includeLabels', 'includeCustomInstructions', 'include', 'includeEntireTransactions']);
 
 export function failure(code, message, kind) {
-  return Object.assign(new Error(message), { name: 'WalletError', isError: true, code, kind });
+  const safeCode = Number.isInteger(code) && code >= 1 && code <= 255 ? code : 1;
+  const desc = typeof message === 'string' && encoder.encode(message).length >= 20 && encoder.encode(message).length <= 200
+    ? message
+    : 'Wallet operation failed BRC-100 validation or policy check.';
+  return Object.assign(new Error(desc), {
+    name: 'WalletError',
+    status: 'error',
+    isError: true,
+    code: safeCode,
+    description: desc,
+    kind,
+  });
 }
 
 const invalid = (message) => failure(6, message);
@@ -51,6 +62,42 @@ function validText(value) {
   return typeof value === 'string' && value.length > 0 && encoder.encode(value).length <= 300;
 }
 
+export function validVersionString(value) {
+  return typeof value === 'string' && value.length >= 7 && value.length <= 30 &&
+    /^[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]+\.[0-9]+\.[0-9]+$/.test(value);
+}
+
+// BRC-100 lines 362-375 & 546 (interoperable 5..300 ASCII intersection with BRC-46/99):
+// lowercase ASCII letters, digits, single spaces only, trimmed, no consecutive
+// spaces, no trailing " basket", not "default", no "admin" prefix, no "p " prefix.
+function checkApplicationBasket(value, { allowChange = false } = {}) {
+  if (typeof value !== 'string') throw invalid('Invalid BRC-100 basket identifier.');
+  const lower = value.toLowerCase();
+  if (lower === 'default' || lower === 'internal-vault' || (!allowChange && lower === 'change')) {
+    throw failure(1, 'This basket name is reserved by the wallet.');
+  }
+  if (lower.startsWith('admin')) {
+    throw failure(1, 'This basket prefix is reserved by the wallet.');
+  }
+  if (lower.startsWith('p ')) {
+    throw failure(1, 'This BRC-99 permissioned basket prefix is reserved.');
+  }
+  if (value.length < 5 || value.length > 300 || !/^[a-z0-9]+(?: [a-z0-9]+)*$/.test(value) || value.endsWith(' basket')) {
+    throw invalid('Invalid BRC-100 basket identifier.');
+  }
+}
+
+function checkListOutputsBasket(value) {
+  if (typeof value !== 'string' || value.length < 5 || value.length > 300) {
+    throw invalid('Invalid BRC-100 basket identifier.');
+  }
+  if (value.startsWith('balance ')) {
+    checkApplicationBasket(value.slice(8), { allowChange: true });
+    return;
+  }
+  checkApplicationBasket(value, { allowChange: true });
+}
+
 async function listOutputs(runtime, args, origin) {
   if (Object.keys(args).some((key) => !basketArgs.has(key))) {
     throw unsupported('This output listing option is unavailable.');
@@ -63,7 +110,8 @@ async function listOutputs(runtime, args, origin) {
   if ([includeTags, includeLabels, includeCustomInstructions, includeEntireTransactions].some((flag) => flag !== undefined && typeof flag !== 'boolean')) {
     throw invalid('Invalid output-list flags.');
   }
-  if (!validText(basket) || !Number.isSafeInteger(limit) || limit < 1 || limit > 10000 ||
+  checkListOutputsBasket(basket);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000 ||
       !Number.isSafeInteger(offset) || offset < -4294967296 || offset > 4294967295 ||
       !Array.isArray(tags) || tags.length > 10000 ||
       !tags.every(validText) || !['any', 'all'].includes(tagQueryMode) ||
@@ -187,7 +235,7 @@ function paymentRequest(args, network) {
     if (Object.keys(output).some((key) => !['lockingScript', 'satoshis', 'outputDescription'].includes(key))) {
       throw unsupported('Tracked recipient baskets, instructions and tags are unavailable.');
     }
-    if (!Number.isSafeInteger(satoshis) || satoshis < 0 || satoshis > 2100000000000000 ||
+    if (!Number.isSafeInteger(satoshis) || satoshis < 1 || satoshis > 2100000000000000 ||
         !paymentDescription(outputDescription) || typeof lockingScript !== 'string' ||
         lockingScript.length > limits.dataBytes * 2 || !/^(?:[a-f0-9]{2})*$/i.test(lockingScript)) {
       throw invalid('Invalid payment output.');
@@ -241,11 +289,12 @@ function importRequest(args) {
     if (protocol === 'basket insertion' && insertionRemittance && paymentRemittance === undefined) {
       const { basket, customInstructions, tags = [] } = insertionRemittance;
       if (Object.keys(insertionRemittance).some((key) => !['basket', 'customInstructions', 'tags'].includes(key)) ||
-          !validText(basket) || !Array.isArray(tags) || tags.length > limits.buildRecipients || !tags.every(validText) ||
+          !Array.isArray(tags) || tags.length > limits.buildRecipients || !tags.every(validText) ||
           (customInstructions !== undefined && (typeof customInstructions !== 'string' || encoder.encode(customInstructions).length > 1000))) {
         throw invalid('Invalid basket remittance.');
       }
-      if (reservedBaskets.has(basket) || tags.some((tag) => tag.startsWith('p nosend '))) {
+      checkApplicationBasket(basket, { allowChange: false });
+      if (tags.some((tag) => tag.startsWith('p nosend '))) {
         throw failure(1, 'This basket or tag is reserved by the wallet.');
       }
       return { outputIndex, protocol, basket, tags, customInstructions };
@@ -307,7 +356,12 @@ export async function handleBrc100(request, origin, { version, getAuthorizedWall
   if (emptyMethods.has(method) && Object.keys(args).length !== 0) {
     throw invalid('This wallet method does not accept arguments.');
   }
-  if (method === 'getVersion') return { version };
+  if (method === 'getVersion') {
+    if (!validVersionString(version)) {
+      throw failure(1, 'Wallet version string failed BRC-100 validation.');
+    }
+    return { version };
+  }
   if (!queryMethods.has(method) && method !== 'isAuthenticated' &&
       !(method === 'createAction' && createPayment) && !(method === 'signAction' && signPayment) &&
       !(method === 'abortAction' && abortPayment) && !(method === 'internalizeAction' && importAction)) {
