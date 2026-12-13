@@ -14,12 +14,13 @@ export function createCompanionHostWallet({
   store = new MemoryCasStore(),
   chain,
   allowedOrigins = ['wallet://companion-host'],
+  defaultOrigin = 'wallet://companion-host',
   entropy = webCryptoEntropy(),
 }) {
   const keys = createDelegatedKeyProvider(device);
   const approval = createApprovalPolicy({ allowedOrigins });
   const runtime = new WalletRuntime({
-    store, keys, chain, approval, entropy, defaultOrigin: allowedOrigins[0],
+    store, keys, chain, approval, entropy, defaultOrigin,
   });
   return { runtime, store, keys, approval };
 }

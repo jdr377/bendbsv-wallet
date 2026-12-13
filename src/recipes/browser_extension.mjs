@@ -19,6 +19,7 @@ export function createBrowserExtensionWallet({
   initialState = undefined,
   chain,
   allowedOrigins = [],
+  defaultOrigin = 'chrome-extension://untrusted',
   deniedBaskets = ['internal-vault'],
   maxAutoSpendSatoshis = 10000n,
   onPrompt = null,
@@ -32,8 +33,7 @@ export function createBrowserExtensionWallet({
     allowedOrigins, deniedBaskets, maxAutoSpendSatoshis, onPrompt,
   });
   const runtime = new WalletRuntime({
-    store, keys: keyProvider, chain, approval, entropy,
-    defaultOrigin: allowedOrigins[0] ?? 'chrome-extension://untrusted',
+    store, keys: keyProvider, chain, approval, entropy, defaultOrigin,
   });
   return { runtime, store, keys: keyProvider, approval };
 }

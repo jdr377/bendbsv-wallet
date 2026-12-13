@@ -17,6 +17,7 @@ export function createNodeDesktopWallet({
   initialState = undefined,
   chain,
   allowedOrigins = ['wallet://desktop'],
+  defaultOrigin = 'wallet://desktop',
   maxAutoSpendSatoshis = 100000n,
   entropy = webCryptoEntropy(),
 }) {
@@ -24,7 +25,7 @@ export function createNodeDesktopWallet({
   const keys = createLocalKeyProvider({ identityPriv, fundingPriv });
   const approval = createApprovalPolicy({ allowedOrigins, maxAutoSpendSatoshis });
   const runtime = new WalletRuntime({
-    store, keys, chain, approval, entropy, defaultOrigin: allowedOrigins[0],
+    store, keys, chain, approval, entropy, defaultOrigin,
   });
   return { runtime, store, keys, approval };
 }

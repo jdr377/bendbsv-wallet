@@ -288,7 +288,9 @@ static bool atomic(wallet_actions *wallet, const draft_context *ctx, bytes raw, 
 static void set_source(bendbsv_funding_input *source, const funding *f, uint64_t amount, bytes script) {
     reader point = {.rest = slice(f->point + 32, 4)};
     *source = (bendbsv_funding_input){.vout = (uint32_t)read_le(&point, 4), .satoshis = amount,
-        .unlocking_size = f->size, .sequence = f->sequence, .locking_script = script.p, .locking_script_len = script.n};
+        .unlocking_size = f->size, .sequence = f->sequence,
+        .locking_script = script.p, .locking_script_len = script.n,
+        .group_key = script.p, .group_key_len = script.n};
     memcpy(source->txid, f->point, 32);
 }
 

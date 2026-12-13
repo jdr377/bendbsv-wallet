@@ -742,7 +742,7 @@ export class WalletRuntime {
           unlockingSize: source.unlockingSize ?? 107,
           sequence: source.sequence ?? 0xffffffff,
           lockingScript: source.lockingScript,
-          groupKey: new Uint8Array([1]),
+          groupKey: source.lockingScript,
         })),
       };
       const draft = distribution
@@ -1166,11 +1166,11 @@ export class WalletRuntime {
     });
   }
 
-  _preparedSend(snapshot, reference, origin) {
+  _preparedSend(snapshot, reference, origin, { allowDefaultOrigin = false } = {}) {
     const records = snapshot.metadata?.[PENDING_SENDS];
     if (!records || !Object.hasOwn(records, reference)) throw new WalletError('unknown-reference', 'prepared payment');
     const record = records[reference];
-    if (record.origin !== origin && origin !== this.defaultOrigin) {
+    if (record.origin !== origin && !(allowDefaultOrigin && origin === this.defaultOrigin)) {
       throw new WalletError('unknown-reference', 'prepared payment');
     }
     const state = wallet.decodeWalletState(snapshot.stateBytes);
@@ -1248,7 +1248,7 @@ export class WalletRuntime {
 
   async abortPreparedSend({ reference, origin }) {
     const snapshot = await this.store.load();
-    this._preparedSend(snapshot, reference, origin);
+    this._preparedSend(snapshot, reference, origin, { allowDefaultOrigin: true });
     await this._requireApproval({ origin, action: 'abortAction', reference });
     const released = unwrap(wallet.abortAction(snapshot.stateBytes, reference), 'abort prepared payment');
     const records = { ...snapshot.metadata[PENDING_SENDS] };

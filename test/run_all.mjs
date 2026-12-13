@@ -300,6 +300,16 @@ function createFakeIndexedDB() {
         assert.deepEqual(await call(sender(), 'listActions', options), { totalActions: 0, actions: [] });
         await assert.rejects(sender().signPreparedSend({ reference: result.reference, origin: other,
           reviewPayment: () => true }), { status: 'unknown-reference' });
+        await assert.rejects(sender().abortPreparedSend({ reference: result.reference, origin: other }),
+          { status: 'unknown-reference' });
+        // Symmetric check: second allowedOrigin creates a draft; first allowedOrigin must NOT sign or abort it.
+        const revSender = () => reopen('sender-rev', true);
+        const revDraft = await call(revSender(), 'createAction', { ...payment, options: { signAndProcess: false } }, other);
+        await assert.rejects(revSender().signPreparedSend({ reference: revDraft.reference, origin,
+          reviewPayment: () => true }), { status: 'unknown-reference' });
+        await assert.rejects(revSender().abortPreparedSend({ reference: revDraft.reference, origin }),
+          { status: 'unknown-reference' });
+        await revSender().abortPreparedSend({ reference: revDraft.reference, origin: other });
       }
       const signed = defer ? await sender().signPreparedSend({
         reference: result.reference, origin, reviewPayment: () => true,
