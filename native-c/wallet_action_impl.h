@@ -18,6 +18,10 @@ bool action_headers(wallet_actions *wallet, bytes beef, uint8_t mode,
 int action_review(wallet_review *review, bytes payload, uint64_t fee, uint8_t kind,
                   bool approved, const char **error);
 int action_error(bendbsv_status status, const char **error);
+int encode_list_outputs_reply(bool is_balance, bool spendable, uint64_t include,
+                              uint8_t instructions, uint8_t include_tags,
+                              const wallet_output *rows, size_t count, bytes chosen_bytes,
+                              writer *reply, const char **error);
 int native_spend(wallet_actions *wallet, wallet_snapshot *snapshot, const wallet_request *request,
                  bool approved, writer *reply, wallet_review *review, const char **error);
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import * as wallet from '@bendbsv/core/wallet';
 import { MemoryCasStore, WalletRuntime } from '../browser.mjs';
-import { handleBrc100 } from '../extension/brc100.mjs';
+import { handleBrc100, balanceSummaryNumber } from '../extension/brc100.mjs';
 
 const bytes = (value) => new TextEncoder().encode(value);
 const txid = Uint8Array.from({ length: 32 }, (_, index) => index);
@@ -298,4 +298,69 @@ const afterSnap = await appWallet.store.load();
 assert.equal(afterSnap.version, beforeSnap.version);
 assert.deepEqual(afterSnap.stateBytes, beforeSnap.stateBytes);
 
-console.log('BRC100_OUTPUTS_OK history=ok labels=ok wire_order=ok tags=ok pagination=ok spent_excluded=ok boundaries=ok');
+// BRC-112 balance queries & JS summary bounds (bsv-av1e.26)
+const balState = wallet.emptyWalletState();
+balState.outputs.push(
+  { ...output, vout: 0, satoshis: 17n, basket: bytes('savings'), tags: [bytes('receipt')], status: 'unspent' },
+  { ...output, vout: 1, satoshis: 99n, basket: bytes('savings'), tags: [bytes('receipt')], status: 'spent' },
+);
+const balRuntime = new WalletRuntime({
+  store: new MemoryCasStore(wallet.encodeWalletState(balState)),
+  keys: {},
+  chain: {},
+});
+const balCtx = { ...context, getAuthorizedWallet: (site) => site === origin ? balRuntime : null };
+assert.deepEqual(
+  await handleBrc100({ method: 'listOutputs', args: { basket: 'balance savings' } }, origin, balCtx),
+  { totalOutputs: 17, outputs: [] },
+);
+assert.deepEqual(
+  await handleBrc100({ method: 'listOutputs', args: { basket: 'balance savings', include: 'entire transactions' } }, origin, balCtx),
+  { totalOutputs: 17, outputs: [] },
+);
+assert.deepEqual(
+  await handleBrc100({ method: 'listOutputs', args: { basket: 'balance savings', tags: ['receipt'], tagQueryMode: 'all' } }, origin, balCtx),
+  { totalOutputs: 17, outputs: [] },
+);
+assert.deepEqual(
+  await handleBrc100({ method: 'listOutputs', args: { basket: 'balance savings', tags: ['other'] } }, origin, balCtx),
+  { totalOutputs: 0, outputs: [] },
+);
+await assert.rejects(
+  handleBrc100({ method: 'listOutputs', args: { basket: 'balance p color asset' } }, origin, balCtx),
+  { code: 1 },
+);
+await assert.rejects(
+  handleBrc100({ method: 'listOutputs', args: { basket: 'p color balance asset' } }, origin, balCtx),
+  { code: 1 },
+);
+// Large >32-bit exact balance & JS Number summary rounding ceiling (< 2^64)
+const bigBalState = wallet.emptyWalletState();
+bigBalState.outputs.push(
+  { ...output, vout: 0, satoshis: 3000000000n, basket: bytes('savings'), status: 'unspent' },
+  { ...output, vout: 1, satoshis: 2000000000n, basket: bytes('savings'), status: 'unspent' },
+);
+const bigBalRuntime = new WalletRuntime({
+  store: new MemoryCasStore(wallet.encodeWalletState(bigBalState)),
+  keys: {},
+  chain: {},
+});
+assert.deepEqual(
+  await handleBrc100(
+    { method: 'listOutputs', args: { basket: 'balance savings' } },
+    origin,
+    { ...context, getAuthorizedWallet: (site) => site === origin ? bigBalRuntime : null },
+  ),
+  { totalOutputs: 5000000000, outputs: [] },
+);
+assert.equal(balanceSummaryNumber(0n), 0);
+assert.equal(balanceSummaryNumber(17n), 17);
+assert.equal(balanceSummaryNumber(2n ** 53n), 2 ** 53);
+assert.equal(balanceSummaryNumber(2n ** 53n + 2n), 2 ** 53 + 2);
+assert.equal(balanceSummaryNumber((1n << 64n) - 2048n), 2 ** 64 - 2048);
+// Values >= 2^64 OR rounding to 2^64 in float64 (e.g. 2^64 - 1) MUST fail without wrapping.
+for (const badBal of [-1n, (1n << 64n) - 1n, 1n << 64n, (1n << 65n)]) {
+  assert.throws(() => balanceSummaryNumber(badBal), { code: 1 });
+}
+
+console.log('BRC100_OUTPUTS_OK history=ok labels=ok wire_order=ok tags=ok pagination=ok spent_excluded=ok boundaries=ok brc112=ok');

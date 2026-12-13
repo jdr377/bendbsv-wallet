@@ -278,61 +278,27 @@ static int import_action(wallet_actions *wallet, wallet_snapshot *s, const walle
     return 0;
 }
 
-static int list_outputs(wallet_actions *wallet, const wallet_snapshot *s, const wallet_request *request,
-                        writer *reply, const char **error) {
-    reader r = {.rest = slice(request->body, request->body_len)};
-    bytes basket = field(&r, 300, false);
-    if (!basket.n) { *error = "Invalid BRC-100 basket identifier."; return 6; }
-    bytes target = (basket.n >= 8 && !memcmp(basket.p, "balance ", 8))
-        ? slice(basket.p + 8, basket.n - 8) : basket;
-    if (basket_reserved(target, false)) { *error = "The basket is reserved by the desktop wallet."; return 1; }
-    if (!basket_brc100_valid(target)) { *error = "Invalid BRC-100 basket identifier."; return 6; }
-    uint8_t filter[2 + MAX_TAGS * (2 + 300)];
-    writer tags = {.p = filter, .cap = sizeof filter};
-    if (!copy_tags(&r, &tags, false, false)) return 6;
-    uint64_t mode = read_le(&r, 1), include = read_le(&r, 1);
-    uint8_t instructions, include_tags, labels, seek;
-    if ((mode != 1 && mode != 2 && mode != 255) || (include != 1 && include != 255) ||
-        !action_flag(&r, &instructions) || !action_flag(&r, &include_tags) ||
-        !action_flag(&r, &labels) || labels == 1) return 2;
-    uint64_t limit = compact(&r), offset = compact(&r);
-    if (limit == UINT64_MAX) limit = 10;
-    if (offset == UINT64_MAX) offset = 0;
-    if (!limit || limit > 10000 || offset > UINT32_MAX || !action_flag(&r, &seek)) return 6;
-    bool spendable = r.rest.n == 1;
-    if ((spendable && read_le(&r, 1) != 1) || !done(&r)) return 6;
-
-    wallet_output rows[MAX_OUTPUTS] = {0};
-    size_t count;
-    if (!wallet_outputs(slice(s->state, s->state_len), rows, MAX_OUTPUTS, &count, NULL, (bytes){0})) return 1;
-    uint8_t query[BENDBSV_MAX_REPLY_BYTES], result[BENDBSV_MAX_REPLY_BYTES];
-    writer w = {.p = query, .cap = sizeof query};
-    le(&w, 0, 1);
-    le(&w, mode == 1, 1);
-    le(&w, limit, 4);
-    le(&w, offset, 4);
-    put_optional_blob(&w, basket);
-    put(&w, slice(tags.p, tags.n));
-    le(&w, count, 2);
-    for (size_t i = 0; i < count; ++i) {
-        const wallet_output *row = &rows[i];
-        put(&w, row->point);
-        put_blob(&w, row->basket);
-        put(&w, row->tags);
-        le(&w, row->satoshis, 8);
-        le(&w, row->available && !row->held, 1);
-        le(&w, i + 1, 8);
-    }
-    if (w.bad) return 1;
-    size_t len;
-    bendbsv_status status = bendbsv_session_wallet_list_outputs(wallet->engine, w.p, w.n,
-                                                               result, sizeof result, &len);
-    if (status != BENDBSV_OK) return action_error(status, error);
-    reader chosen = {.rest = slice(result, len)};
-    if (spendable) varint(reply, UINT64_MAX);
-    varint(reply, read_le(&chosen, 4));
-    take(&chosen, 8);
+int encode_list_outputs_reply(bool is_balance, bool spendable, uint64_t include,
+                              uint8_t instructions, uint8_t include_tags,
+                              const wallet_output *rows, size_t count, bytes chosen_bytes,
+                              writer *reply, const char **error) {
+    reader chosen = {.rest = chosen_bytes};
+    uint64_t total_count = read_le(&chosen, 4);
+    uint64_t total_sats = read_le(&chosen, 8);
     size_t take_count = (size_t)read_le(&chosen, 2);
+    if (chosen.bad) return 1;
+    if (is_balance) {
+        if (total_count != 0 || take_count != 0 || !done(&chosen)) return 1;
+        /* BRC-100 lines 2001-2007: extension-1 acknowledgement precedes balance;
+         * totalOutputs carries the full U64 balance, BEEF is absent, and no rows follow. */
+        if (spendable) varint(reply, UINT64_MAX);
+        varint(reply, total_sats);
+        varint(reply, UINT64_MAX);
+        return !reply->bad ? 0 : 1;
+    }
+    if (take_count > total_count) return 1;
+    if (spendable) varint(reply, UINT64_MAX);
+    varint(reply, total_count);
     varint(reply, UINT64_MAX); /* no transaction attachments */
     for (size_t i = 0; i < take_count && !chosen.bad; ++i) {
         bytes point = take(&chosen, 36);
@@ -343,6 +309,15 @@ static int list_outputs(wallet_actions *wallet, const wallet_snapshot *s, const 
         uint64_t satoshis = read_le(&chosen, 8);
         uint64_t available = read_le(&chosen, 1);
         take(&chosen, 8);
+        if (chosen.bad || available > 1) {
+            *error = "Invalid spendability flag in output listing.";
+            return 1;
+        }
+        /* BRC-100 lines 1988-1990: legacy encoding cannot carry non-spendable outputs. */
+        if (!spendable && available != 1) {
+            *error = "Non-spendable outputs require encoding extension 1.";
+            return 1;
+        }
         size_t idx = 0;
         while (idx < count && !same(rows[idx].point, point)) ++idx;
         if (idx == count) return 1;
@@ -365,6 +340,78 @@ static int list_outputs(wallet_actions *wallet, const wallet_snapshot *s, const 
         varint(reply, UINT64_MAX);
     }
     return done(&chosen) && !reply->bad ? 0 : 1;
+}
+
+static int list_outputs(wallet_actions *wallet, const wallet_snapshot *s, const wallet_request *request,
+                        writer *reply, const char **error) {
+    reader r = {.rest = slice(request->body, request->body_len)};
+    bytes basket = field(&r, 300, false);
+    if (!basket.n) { *error = "Invalid BRC-100 basket identifier."; return 6; }
+    bool is_balance = basket.n >= 8 && !memcmp(basket.p, "balance ", 8);
+    bytes target = is_balance ? slice(basket.p + 8, basket.n - 8) : basket;
+    if (basket_reserved(target, false)) { *error = "The basket is reserved by the desktop wallet."; return 1; }
+    if (!basket_brc100_valid(target)) { *error = "Invalid BRC-100 basket identifier."; return 6; }
+    uint8_t filter[2 + MAX_TAGS * (2 + 300)];
+    writer tags = {.p = filter, .cap = sizeof filter};
+    if (!copy_tags(&r, &tags, false, false)) { *error = "Invalid BRC-100 output tags."; return 6; }
+    uint64_t mode = read_le(&r, 1), include = read_le(&r, 1);
+    uint8_t instructions, include_tags, labels, seek;
+    if (r.bad || (mode != 1 && mode != 2 && mode != 255) ||
+        (include != 1 && include != 2 && include != 255) ||
+        !action_flag(&r, &instructions) || !action_flag(&r, &include_tags) ||
+        !action_flag(&r, &labels)) {
+        *error = "Invalid BRC-100 output listing flags.";
+        return 6;
+    }
+    uint64_t limit = compact(&r), raw_offset = compact(&r);
+    if (limit == UINT64_MAX) limit = 10;
+    /* BRC-100 line 1959: offset >= 0 skips oldest-first; offset < 0 counts from
+     * newest where -1 (UINT64_MAX) starts at the newest output (skip 0) and
+     * -2 (UINT64_MAX - 1) skips the newest output (skip 1). */
+    bool newest = (int64_t)raw_offset < 0;
+    uint64_t skip = newest ? ~raw_offset : raw_offset;
+    if (r.bad || !limit || limit > 10000 || skip > UINT32_MAX || !action_flag(&r, &seek)) {
+        *error = "Invalid BRC-100 output listing pagination.";
+        return 6;
+    }
+    bool spendable = r.rest.n == 1;
+    if ((spendable && read_le(&r, 1) != 1) || !done(&r)) {
+        *error = "Invalid listOutputs encoding extension.";
+        return 6;
+    }
+    if (include == 2 || labels == 1) {
+        *error = "Entire transactions and action labels are unavailable on this endpoint.";
+        return 2;
+    }
+
+    wallet_output rows[MAX_OUTPUTS] = {0};
+    size_t count;
+    if (!wallet_outputs(slice(s->state, s->state_len), rows, MAX_OUTPUTS, &count, NULL, (bytes){0})) return 1;
+    uint8_t query[BENDBSV_MAX_REPLY_BYTES], result[BENDBSV_MAX_REPLY_BYTES];
+    writer w = {.p = query, .cap = sizeof query};
+    le(&w, 0, 1);
+    le(&w, (uint64_t)((mode == 1 ? 1u : 0u) | (newest ? 2u : 0u)), 1);
+    le(&w, limit, 4);
+    le(&w, skip, 4);
+    put_optional_blob(&w, basket);
+    put(&w, slice(tags.p, tags.n));
+    le(&w, count, 2);
+    for (size_t i = 0; i < count; ++i) {
+        const wallet_output *row = &rows[i];
+        put(&w, row->point);
+        put_blob(&w, row->basket);
+        put(&w, row->tags);
+        le(&w, row->satoshis, 8);
+        le(&w, row->available && !row->held, 1);
+        le(&w, i + 1, 8);
+    }
+    if (w.bad) return 1;
+    size_t len;
+    bendbsv_status status = bendbsv_session_wallet_list_outputs(wallet->engine, w.p, w.n,
+                                                               result, sizeof result, &len);
+    if (status != BENDBSV_OK) return action_error(status, error);
+    return encode_list_outputs_reply(is_balance, spendable, include, instructions, include_tags,
+                                     rows, count, slice(result, len), reply, error);
 }
 
 bool native_wallet_method(const char *method) {

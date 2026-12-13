@@ -58,6 +58,26 @@ function walletNumber(value) {
   return n;
 }
 
+// BRC-100 lines 2001-2006 & BRC-112 lines 49-58: exact through 2^53, may round
+// above as a finite integer strictly below 2^64; values >= 2^64 or values whose
+// float64 conversion rounds to 2^64 (e.g. 2^64 - 1) MUST fail without wrapping.
+export function balanceSummaryNumber(value) {
+  if (typeof value === 'bigint') {
+    if (value < 0n || value >= (1n << 64n)) {
+      throw failure(1, 'Wallet balance exceeds 64-bit wire summary bounds.');
+    }
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0 || n >= 2 ** 64) {
+      throw failure(1, 'Wallet balance rounds to or above 2^64 wire ceiling.');
+    }
+    return n;
+  }
+  if (typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 0 && value < 2 ** 64) {
+    return value;
+  }
+  throw failure(1, 'Wallet balance cannot be represented as a finite nonnegative integer.');
+}
+
 function validText(value) {
   return typeof value === 'string' && value.length > 0 && encoder.encode(value).length <= 300;
 }
@@ -118,11 +138,18 @@ async function listOutputs(runtime, args, origin) {
       (seekPermission !== undefined && typeof seekPermission !== 'boolean')) {
     throw invalid('Invalid BRC-100 output-list arguments.');
   }
+  const isBalance = basket.startsWith('balance ');
   const result = await runtime.listOutputs({
     basket, limit, offset, tags, tagMode: tagQueryMode, origin, includeLabels, seekPermission,
-    includeDetails: include === 'locking scripts' || includeCustomInstructions === true,
-    includeEntireTransactions: include === 'entire transactions' || includeEntireTransactions === true,
+    includeDetails: !isBalance && (include === 'locking scripts' || includeCustomInstructions === true),
+    includeEntireTransactions: !isBalance && (include === 'entire transactions' || includeEntireTransactions === true),
   });
+  if (isBalance) {
+    return {
+      totalOutputs: balanceSummaryNumber(result.satoshis),
+      outputs: [],
+    };
+  }
   return {
     totalOutputs: walletNumber(result.total),
     ...(result.BEEF ? { BEEF: Array.from(result.BEEF) } : {}),

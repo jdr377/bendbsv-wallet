@@ -30,7 +30,7 @@ def main():
 
         src_dir = work / "native-c"
         shutil.copytree(ROOT / "native-c", src_dir)
-        subprocess.run(["make", f"BENDBSV_PREFIX={c_prefix}", "all", "test_brc100_boundaries"], cwd=src_dir, check=True)
+        subprocess.run(["make", f"BENDBSV_PREFIX={c_prefix}", "all", "test_brc100_boundaries", "test_brc100_list_outputs"], cwd=src_dir, check=True)
 
         data_dir = work / "wallet-data"
         data_dir.mkdir()
@@ -61,6 +61,20 @@ def main():
         ).strip()
         assert bout.startswith("NATIVE_C_BOUNDARIES_OK "), bout
         print(bout, flush=True)
+
+        list_dir = work / "list-outputs-data"
+        list_dir.mkdir(mode=0o700)
+        lout = subprocess.check_output(
+            [
+                str(src_dir / "test_brc100_list_outputs"),
+                str(c_prefix / "libexec/bendbsv-worker"),
+                str(c_prefix / "libexec/bendbsv-wallet-worker"),
+                str(list_dir),
+            ],
+            text=True,
+        ).strip()
+        assert lout.startswith("NATIVE_C_LIST_OUTPUTS_OK "), lout
+        print(lout, flush=True)
 
 
 if __name__ == "__main__":
