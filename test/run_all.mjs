@@ -324,7 +324,17 @@ function createFakeIndexedDB() {
       assert.equal(action.description, payment.description);
       assert.equal(action.version, 2);
       assert.equal(action.lockTime, 0);
-      assert.deepEqual(action.labels, labels);
+      assert.deepEqual(action.labels.filter((l) => !l.startsWith('reference ')), labels);
+      const refLabels = action.labels.filter((l) => l.startsWith('reference '));
+      assert.equal(refLabels.length, 1);
+      assert.match(refLabels[0], /^reference (?:[0-9a-f]{2})+$/);
+      if (defer) {
+        const refBytes = Buffer.from(refLabels[0].slice('reference '.length), 'hex');
+        const roundtrip = /^[A-Za-z0-9+/]+={0,2}$/.test(result.reference) && result.reference.length % 4 === 0
+          ? refBytes.toString('base64')
+          : refBytes.toString('utf8');
+        assert.equal(roundtrip, result.reference);
+      }
       assert.equal(action.inputs[0].sourceOutpoint, toHex(PARENT_TXID.slice().reverse()) + '.0');
       assert.equal(action.inputs[0].sourceSatoshis, 5000);
       assert.equal(action.inputs[0].sourceLockingScript, toHex(PARENT_SCRIPT));
@@ -354,7 +364,7 @@ function createFakeIndexedDB() {
       assert.equal(incoming.isOutgoing, false);
       assert.equal(incoming.satoshis, 1234);
       assert.equal(incoming.description, 'Apples receipt');
-      assert.deepEqual(incoming.labels, ['receipt']);
+      assert.deepEqual(incoming.labels, ['receipt', `reference ${signed.txidHex.slice(0, 36)}`]);
       assert.equal(incoming.inputs[0].sourceSatoshis, 5000);
       assert.equal(incoming.outputs[0].basket, 'receipts');
       assert.deepEqual(incoming.outputs[0].tags, ['fresh']);

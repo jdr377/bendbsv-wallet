@@ -97,7 +97,7 @@ export function validActionDescription(value) {
   return length >= 5 && length <= 2000;
 }
 
-export function checkActionLabels(labels) {
+export function checkActionLabels(labels, { allowTimeControls = false } = {}) {
   if (!Array.isArray(labels) || labels.length > 10000) throw new WalletError('bad-argument', 'invalid action labels');
   // Leave room for one query and one result record within the packed bridge budget.
   let bytes = 0;
@@ -109,8 +109,33 @@ export function checkActionLabels(labels) {
     bytes += encodeReference(name).length + 2;
     if (bytes > 32000) throw new WalletError('resource-limit', 'action labels exceed the packed query budget');
     if (/^(admin|p )/i.test(name)) throw new WalletError('permission-denied', 'reserved action label');
+    if (!allowTimeControls && name.startsWith('reference ')) {
+      throw new WalletError('bad-argument', 'reference label is reserved for response metadata');
+    }
   }
   return [...labels];
+}
+
+function isBrc114TimeControl(label) {
+  return label.startsWith('action time from ') || label.startsWith('action time to ');
+}
+
+function decodeBase64Strict(str) {
+  if (typeof str !== 'string' || !str.length || str.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(str)) {
+    return null;
+  }
+  const bin = atob(str);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; ++i) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function referenceToHex(reference) {
+  if (reference == null) return null;
+  if (reference instanceof Uint8Array) return reference.length ? toHex(reference) : null;
+  const s = String(reference);
+  const raw = decodeBase64Strict(s) ?? encodeReference(s);
+  return raw.length ? toHex(raw) : null;
 }
 
 // Keep application metadata separate even if two origins present the same transaction.
@@ -119,10 +144,14 @@ function actionHistory(metadata, origin) {
 }
 
 function storeAction(metadata, { origin, description, labels, id, rawTx, satoshis, sources,
-  outputDescriptions, trackedIndices, isOutgoing }) {
+  outputDescriptions, trackedIndices, isOutgoing, reference = null, createdAtMs = null }) {
   const { inputs, outputs, version, lockTime } = transactionDetails(rawTx);
+  const referenceHex = referenceToHex(reference);
+  const stamp = createdAtMs != null ? String(createdAtMs) : String(Date.now());
   const record = {
     origin, description, labels, id, satoshis: Number(satoshis), version, lockTime, isOutgoing, trackedIndices,
+    createdAtMs: stamp,
+    ...(referenceHex ? { referenceHex } : {}),
     inputs: inputs.map(({ txid, vout, sequenceNumber, unlockingScript }, index) => {
       const source = sources?.[index];
       return {
@@ -144,11 +173,13 @@ function storeAction(metadata, { origin, description, labels, id, rawTx, satoshi
     rows.push(record);
   } else {
     // An additional internalization of the same transaction cannot rewrite its direction,
-    // lose previously selected outputs or move it to a different history page.
+    // creation timestamp (BRC-114), lose previously selected outputs or move it to a different history page.
     const prior = rows[index];
     const indices = [...new Set([...prior.trackedIndices, ...trackedIndices])];
     const merged = {
       ...prior, trackedIndices: indices, labels: checkActionLabels([...new Set([...prior.labels, ...labels])]),
+      createdAtMs: prior.createdAtMs ?? stamp,
+      ...((prior.referenceHex ?? referenceHex) ? { referenceHex: prior.referenceHex ?? referenceHex } : {}),
     };
     if (!prior.isOutgoing) {
       merged.satoshis = indices.reduce((sum, i) => sum + record.outputs[i].satoshis, 0);
@@ -193,7 +224,18 @@ function projectAction(record, txid, tracked, noSend, options) {
     txid: displayTxid(txid), description, satoshis, isOutgoing, version, lockTime,
     status: confirmed ? 'completed' : noSend.has(record.id) ? 'nosend' : 'unproven',
   };
-  if (options.includeLabels) result.labels = [...labels];
+  if (options.includeLabels) {
+    let projected = [...labels];
+    if (record.referenceHex) {
+      projected = projected.filter(l => !l.startsWith('reference '));
+      projected.push(`reference ${record.referenceHex}`);
+    }
+    if (options.timeFilterActive && record.createdAtMs != null) {
+      const timeLabel = `action time ${record.createdAtMs}`;
+      if (!projected.includes(timeLabel)) projected.push(timeLabel);
+    }
+    result.labels = projected;
+  }
   if (options.includeInputs) {
     result.inputs = record.inputs.map(({ sourceLockingScript, unlockingScript, ...row }) => {
       if (row.sourceSatoshis == null) throw new WalletError('missing-dependency', 'history lacks funding source details');
@@ -1096,7 +1138,7 @@ export class WalletRuntime {
     if (history) {
       nextMeta2 = storeAction(nextMeta2, {
         ...history, id: signedTxidHex, rawTx: signed.signedTx, sources: selected,
-        satoshis: history.amount, isOutgoing: true,
+        satoshis: history.amount, isOutgoing: true, reference: ref,
       });
     }
     const outboxEntries = signed.events
@@ -1571,6 +1613,7 @@ export class WalletRuntime {
         origin, description, labels, id: txidHex, isOutgoing: false, rawTx, trackedIndices,
         satoshis: trackedIndices.reduce((sum, i) => sum + byIndex.get(i).satoshis, 0n),
         sources: sources.status === 'ok' ? sources.outputs : undefined,
+        reference: verified.txid.subarray(0, 18),
       });
     }
     if (reviewImport) await this._requireApproval(request);
@@ -2072,28 +2115,33 @@ export class WalletRuntime {
 
   async listActions({ labels, origin = this.defaultOrigin, labelQueryMode = 'any', limit = 10, offset = 0,
     seekPermission = true, ...fields } = {}) {
-    labels = checkActionLabels(labels);
+    labels = checkActionLabels(labels, { allowTimeControls: true });
     if (!['any', 'all'].includes(labelQueryMode) || !Number.isInteger(limit) || limit < 1 || limit > 10000 ||
         !Number.isInteger(offset) || offset < 0 || offset > 0xffffffff || typeof seekPermission !== 'boolean' ||
         Object.entries(fields).some(([key, value]) => !HISTORY_FIELDS.has(key) || typeof value !== 'boolean')) {
       throw new WalletError('bad-argument', 'invalid history query');
     }
     if (!wallet.listActions) throw new WalletError('missing-dependency', 'action history requires a current wallet core');
-    const request = { origin, action: 'listActions', labels, seekPermission, ...fields };
+    const timeFilterActive = labels.some(isBrc114TimeControl);
+    const ordinaryQueryLabels = labels.filter(l => !isBrc114TimeControl(l));
+    const request = { origin, action: 'listActions', labels: ordinaryQueryLabels, seekPermission, ...fields };
     const permission = await this._requireApproval(request);
     const snap = await this.refreshChainEvidence();
     const history = actionHistory(snap.metadata, origin);
     const rows = Array.from(history.values(), row => ({
       txid: hexToBytes(row.id), satoshis: BigInt(row.satoshis), labels: row.labels,
+      ...(timeFilterActive ? { createdAtMs: row.createdAtMs != null ? BigInt(row.createdAtMs) : null } : {}),
     }));
     const page = selectActions(rows, { labels, labelQueryMode, limit, offset, permission });
     const state = wallet.decodeWalletState(snap.stateBytes);
     const tracked = new Map(state.outputs.map(row => [outpointKey(row.txid, row.vout), row]));
     const noSend = new Set(state.noSendTxids.map(toHex));
-    const actions = page.rows.map(({ txid }) => projectAction(history.get(toHex(txid)), txid, tracked, noSend, fields));
-    // A matching transaction can have labels beyond the query. Check their disclosure separately.
-    const disclosed = fields.includeLabels ? actions.flatMap(row => row.labels) : [];
-    await this._requireApproval({ ...request, labels: [...new Set([...labels, ...disclosed])] });
+    const actions = page.rows.map(({ txid }) => projectAction(history.get(toHex(txid)), txid, tracked, noSend, { ...fields, timeFilterActive }));
+    // A matching transaction can have ordinary labels beyond the query. Check their disclosure separately.
+    const disclosed = fields.includeLabels
+      ? page.rows.flatMap(({ txid }) => history.get(toHex(txid))?.labels ?? [])
+      : [];
+    await this._requireApproval({ ...request, labels: [...new Set([...ordinaryQueryLabels, ...disclosed])] });
     return { totalActions: page.total, actions };
   }
 

@@ -166,9 +166,9 @@ async function listOutputs(runtime, args, origin) {
   };
 }
 
-function actionLabels(labels) {
+function actionLabels(labels, options) {
   try {
-    return checkActionLabels(labels);
+    return checkActionLabels(labels, options);
   } catch (error) {
     throw failure(error.status === 'permission-denied' ? 1 : 6, error.message);
   }
@@ -185,7 +185,7 @@ async function listActions(runtime, args, origin) {
       Object.values(flags).some(flag => typeof flag !== 'boolean')) {
     throw invalid('Invalid BRC-100 history query.');
   }
-  return runtime.listActions({ origin, labels: actionLabels(labels), labelQueryMode, limit, offset, ...flags });
+  return runtime.listActions({ origin, labels: actionLabels(labels, { allowTimeControls: true }), labelQueryMode, limit, offset, ...flags });
 }
 
 function callerFunding(inputs, inputBEEF) {

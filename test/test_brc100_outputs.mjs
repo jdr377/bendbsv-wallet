@@ -363,4 +363,101 @@ for (const badBal of [-1n, (1n << 64n) - 1n, 1n << 64n, (1n << 65n)]) {
   assert.throws(() => balanceSummaryNumber(badBal), { code: 1 });
 }
 
-console.log('BRC100_OUTPUTS_OK history=ok labels=ok wire_order=ok tags=ok pagination=ok spent_excluded=ok boundaries=ok brc112=ok');
+// BRC-65/111/112/114/153/164 history, labels, tags & restart persistence (bsv-av1e.19 / bsv-h1wa.8)
+const idTagState = wallet.emptyWalletState();
+idTagState.outputs.push(
+  { ...output, vout: 0, satoshis: 500n, basket: bytes('savings'), tags: [bytes('id:AbC123'), bytes('Open')], status: 'unspent' },
+  { ...output, vout: 1, satoshis: 700n, basket: bytes('savings'), tags: [bytes('id:other'), bytes('Closed')], status: 'unspent' },
+  { ...output, vout: 2, satoshis: 999n, basket: bytes('savings'), tags: [bytes('id:abc123'), bytes('Open')], status: 'spent' },
+);
+const idTagStore = new MemoryCasStore(wallet.encodeWalletState(idTagState));
+const reopenOutputs = (args) => handleBrc100(
+  { method: 'listOutputs', args },
+  origin,
+  { ...context, getAuthorizedWallet: (site) => site === origin ? new WalletRuntime({ store: idTagStore, keys: {}, chain: {} }) : null },
+);
+const idMatch = await reopenOutputs({ basket: 'savings', tags: ['ID:abc123'], tagQueryMode: 'all', includeTags: true });
+assert.equal(idMatch.totalOutputs, 1);
+assert.equal(idMatch.outputs.length, 1);
+assert.equal(idMatch.outputs[0].satoshis, 500);
+assert.deepEqual(idMatch.outputs[0].tags, ['id:AbC123', 'Open']);
+assert.deepEqual(
+  await reopenOutputs({ basket: 'savings', tags: ['open'], tagQueryMode: 'all' }),
+  { totalOutputs: 0, outputs: [] },
+);
+assert.deepEqual(
+  await reopenOutputs({ basket: 'balance savings', tags: ['id:abc123'], tagQueryMode: 'all' }),
+  { totalOutputs: 500, outputs: [] },
+);
+assert.deepEqual(
+  await reopenOutputs({ basket: 'balance savings' }),
+  { totalOutputs: 1200, outputs: [] },
+);
+for (const badBalance of ['balance ', 'balance  savings']) {
+  await assert.rejects(reopenOutputs({ basket: badBalance }), { code: 6 });
+}
+await assert.rejects(reopenOutputs({ basket: 'balance P mod x' }), { code: 1 });
+
+// BRC-111/114/153 action time filtering, synthetic labels, forged-reference replacement & restart survival
+const refHex = '0102030405060708090a0b0c0d0e0f101112';
+const refB64 = Buffer.from(refHex, 'hex').toString('base64');
+const timedActions = [
+  { origin, id: '11'.repeat(32), satoshis: 100, isOutgoing: true, description: 'Timed action 1', labels: ['pay'], version: 2, lockTime: 101, inputs: [], outputs: [], trackedIndices: [], createdAtMs: '1000', referenceHex: refHex },
+  { origin, id: '22'.repeat(32), satoshis: 200, isOutgoing: true, description: 'Timed action 2', labels: ['pay', 'reference deadbeef'], version: 2, lockTime: 102, inputs: [], outputs: [], trackedIndices: [], createdAtMs: '2000', referenceHex: refHex },
+  { origin, id: '33'.repeat(32), satoshis: 300, isOutgoing: true, description: 'Timed action 3', labels: ['pay'], version: 2, lockTime: 103, inputs: [], outputs: [], trackedIndices: [], createdAtMs: '3000' },
+  { origin, id: '44'.repeat(32), satoshis: 400, isOutgoing: true, description: 'Untimed action 4', labels: ['pay'], version: 2, lockTime: 104, inputs: [], outputs: [], trackedIndices: [] },
+  { origin, id: '55'.repeat(32), satoshis: 500, isOutgoing: true, description: 'Near miss action 5', labels: ['action time foo'], version: 2, lockTime: 105, inputs: [], outputs: [], trackedIndices: [], createdAtMs: '1500' },
+];
+const timedStore = new MemoryCasStore(wallet.emptyWalletState(), { brc100ActionsV1: timedActions });
+const reopenActions = (args) => handleBrc100(
+  { method: 'listActions', args },
+  origin,
+  { ...context, getAuthorizedWallet: (site) => site === origin ? new WalletRuntime({ store: timedStore, keys: {}, chain: {} }) : null },
+);
+const ranged = await reopenActions({
+  labels: ['action time from 1000', 'action time to 3000', 'pay'],
+  labelQueryMode: 'all', limit: 1, offset: 1, includeLabels: true,
+});
+assert.equal(ranged.totalActions, 2);
+assert.equal(ranged.actions.length, 1);
+assert.equal(ranged.actions[0].lockTime, 102);
+assert.deepEqual(ranged.actions[0].labels, ['pay', `reference ${refHex}`, 'action time 2000']);
+const recoveredHex = ranged.actions[0].labels.find(l => l.startsWith('reference ')).slice('reference '.length);
+assert.equal(Buffer.from(recoveredHex, 'hex').toString('base64'), refB64);
+
+const rangedHidden = await reopenActions({
+  labels: ['action time from 1000', 'action time to 3000', 'pay'],
+  labelQueryMode: 'all', limit: 1, offset: 1, includeLabels: false,
+});
+assert.equal(rangedHidden.totalActions, 2);
+assert.equal(rangedHidden.actions[0].labels, undefined);
+
+const nearMiss = await reopenActions({ labels: ['action time foo'], includeLabels: true });
+assert.equal(nearMiss.totalActions, 1);
+assert.deepEqual(nearMiss.actions[0].labels, ['action time foo']);
+
+await assert.rejects(reopenActions({ labels: ['P custom'] }), { code: 1 });
+await assert.rejects(reopenActions({ labels: ['action time from 2000', 'action time to 2000'] }), { status: 'bad-argument' });
+await assert.rejects(reopenActions({ labels: ['action time from 1000', 'action time from 1500'] }), { status: 'bad-argument' });
+await assert.rejects(reopenActions({ labels: ['action time from abc'] }), { status: 'bad-argument' });
+
+await assert.rejects(handleBrc100({
+  method: 'createAction',
+  args: {
+    description: 'forged reference label reject',
+    labels: ['reference deadbeef'],
+    outputs: [{ satoshis: 1, outputDescription: 'payout', lockingScript: '76a914' + '00'.repeat(20) + '88ac' }],
+  },
+}, origin, { ...app, createPayment: () => ({ txid: '00'.repeat(32) }) }), { code: 6 });
+
+await assert.rejects(handleBrc100({
+  method: 'internalizeAction',
+  args: {
+    tx: [1, 1, 1, 1],
+    description: 'forged reference label import reject',
+    labels: ['reference deadbeef'],
+    outputs: [{ outputIndex: 0, protocol: 'basket insertion', insertionRemittance: { basket: 'savings' } }],
+  },
+}, origin, { ...app, importAction: () => ({ accepted: true }) }), { code: 6 });
+
+console.log('BRC100_OUTPUTS_OK history=ok labels=ok wire_order=ok tags=ok pagination=ok spent_excluded=ok boundaries=ok brc112=ok brc114=ok brc153=ok brc164=ok');
