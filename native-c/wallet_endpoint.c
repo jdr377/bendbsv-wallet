@@ -703,13 +703,13 @@ static bool serve_call(desktop_wallet *wallet, int fd, const wallet_request *req
                 len = chain_answer(wallet, request, reply + 1);
                 if (!len) goto chain;
             } else if (native_wallet_method(call)) {
-                bool listing = !strcmp(call, "listOutputs");
+                bool listing = !strcmp(call, "listOutputs") || !strcmp(call, "listActions");
                 if (!listing && (wallet->action.fd >= 0 || wallet->publication.fd >= 0)) {
                     wallet_wire_error(fd, origin, 1, "A desktop transaction review is pending.");
                     return false;
                 }
                 wallet_review review = {0};
-                if (!wallet_random(review.nonce, sizeof review.nonce)) {
+                if (!listing && !wallet_random(review.nonce, sizeof review.nonce)) {
                     wallet_wire_error(fd, origin, 1, "Desktop entropy is unavailable.");
                     return false;
                 }

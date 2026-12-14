@@ -185,21 +185,47 @@ static void skip_specs(reader *r) {
     }
 }
 
+static wallet_draft read_draft(reader *r) {
+    wallet_draft draft;
+    draft.reference = blob(r);
+    draft.status = (uint8_t)read_le(r, 1);
+    draft.draft = blob(r);
+    if (draft.status > 2) r->bad = true;
+    skip_sources(r);
+    take(r, (size_t)read_le(r, 2) * 36);
+    skip_specs(r);
+    return draft;
+}
+
+static uint64_t state_version(reader *r) {
+    if (!equals(take(r, 3), "WST")) return 0;
+    uint64_t version = read_le(r, 1);
+    return version == 1 || version == 2 ? version : 0;
+}
+
+bool wallet_find_draft(bytes state, bytes reference, wallet_draft *draft) {
+    reader r = {.rest = state};
+    if (!state_version(&r)) return false;
+    size_t count = (size_t)read_le(&r, 2);
+    for (size_t i = 0; i < count && !r.bad; ++i) {
+        wallet_draft current = read_draft(&r);
+        if (!r.bad && same(current.reference, reference)) {
+            *draft = current;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool wallet_outputs(bytes state, wallet_output *outputs, size_t capacity, size_t *count,
                     wallet_draft *draft, bytes requested) {
     reader r = {.rest = state};
-    if (!equals(take(&r, 3), "WST")) return false;
-    uint64_t version = read_le(&r, 1);
-    if (version != 1 && version != 2) return false;
+    uint64_t version = state_version(&r);
+    if (!version) return false;
     size_t drafts = (size_t)read_le(&r, 2);
     for (size_t i = 0; i < drafts && !r.bad; ++i) {
-        bytes ref = blob(&r);
-        uint64_t status = read_le(&r, 1);
-        bytes raw = blob(&r);
-        if (draft && status == 0 && same(requested, ref)) *draft = (wallet_draft){ref, raw};
-        skip_sources(&r);
-        take(&r, (size_t)read_le(&r, 2) * 36);
-        skip_specs(&r);
+        wallet_draft current = read_draft(&r);
+        if (draft && current.status == 0 && same(requested, current.reference)) *draft = current;
     }
     blobs(&r);
     *count = (size_t)read_le(&r, 2);

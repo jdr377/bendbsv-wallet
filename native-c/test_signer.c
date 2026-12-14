@@ -40,7 +40,9 @@ static bool deferred_create(uint64_t length, uint8_t no_send, uint64_t change, b
     if (batch) put(&w, slice(txid, 32));
     le(&w, 255, 1);
     create_args args = {0};
-    return !w.bad && parse_create(slice(buf, w.n), &args) && args.defer;
+    uint8_t label_data[64];
+    writer labels = {.p = label_data, .cap = sizeof label_data};
+    return !w.bad && parse_create(slice(buf, w.n), &args, &labels) && args.defer;
 }
 
 int main(int argc, char **argv) {

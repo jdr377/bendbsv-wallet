@@ -17,7 +17,7 @@ wallet_shell: wallet_shell.c
 header_archive: header_archive.c
 	$(CC) $(CFLAGS) $(BENDBSV_CFLAGS) header_archive.c $(BENDBSV_LIBS) -o header_archive
 
-WALLET_SOURCES = wallet_http.c wallet_actions.c wallet_spend.c wallet_state.c wallet_outbox.c wallet_chain.c wallet_operator.c
+WALLET_SOURCES = wallet_http.c wallet_actions.c wallet_history.c wallet_spend.c wallet_state.c wallet_outbox.c wallet_chain.c wallet_operator.c
 WALLET_HEADERS = wallet_http.h wallet_actions.h wallet_state.h wallet_action_impl.h wallet_bytes.h wallet_outbox.h wallet_chain.h wallet_operator.h
 
 wallet_endpoint: wallet_endpoint.c $(WALLET_SOURCES) $(WALLET_HEADERS)

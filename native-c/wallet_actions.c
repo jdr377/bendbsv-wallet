@@ -66,7 +66,6 @@ static bool basket_brc100_valid(bytes a) {
     return true;
 }
 
-bool action_description(bytes a) { return a.n >= 5 && a.n <= 2000; }
 bool action_basket(bytes a) {
     return !basket_reserved(a, true) && basket_brc100_valid(a);
 }
@@ -198,7 +197,7 @@ static int import_action(wallet_actions *wallet, wallet_snapshot *s, const walle
                          bool approved, wallet_review *review, const char **error) {
     reader r = {.rest = slice(request->body, request->body_len)};
     bytes beef = field(&r, BENDBSV_MAX_RECEIPT_BYTES, false);
-    size_t count, labels;
+    size_t count;
     uint8_t seek;
     uint8_t specs[BENDBSV_MAX_REPLY_BYTES];
     writer w = {.p = specs, .cap = sizeof specs};
@@ -207,8 +206,11 @@ static int import_action(wallet_actions *wallet, wallet_snapshot *s, const walle
     le(&w, count, 2);
     uint32_t indices[BENDBSV_MAX_BUILD_RECIPIENTS];
     for (size_t i = 0; i < count; ++i) if (!import_spec(&r, &w, &indices[i])) return 6;
-    if (!action_count(&r, 0, &labels, true) || !action_description(field(&r, 2000, false)) ||
-        !action_flag(&r, &seek) || !done(&r)) return 6;
+    uint8_t label_data[BENDBSV_MAX_REPLY_BYTES];
+    writer labels = {.p = label_data, .cap = sizeof label_data};
+    if (!action_history_labels(&r, &labels, false, NULL)) return 6;
+    bytes description = field(&r, 8000, false);
+    if (!action_description(description) || !action_flag(&r, &seek) || !done(&r)) return 6;
     if (seek == 0) { *error = "Desktop approval is required to import."; return 1; }
     bendbsv_canonical_header headers[BENDBSV_MAX_HEADERS];
     bendbsv_sparse_spv_options spv;
@@ -238,6 +240,7 @@ static int import_action(wallet_actions *wallet, wallet_snapshot *s, const walle
     writer preview = {.p = display, .cap = sizeof display};
     put_reversed(&preview, txid);
     le(&preview, count, 2);
+    uint64_t amount = 0;
     for (size_t i = 0; i < count; ++i) {
         size_t j = 0;
         while (j < rows_count) {
@@ -246,7 +249,8 @@ static int import_action(wallet_actions *wallet, wallet_snapshot *s, const walle
             if (!memcmp(point.p, txid.p, 32) && read_le(&index, 4) == indices[i]) break;
             ++j;
         }
-        if (j == rows_count) return 1;
+        if (j == rows_count || rows[j].satoshis > MAX_MONEY - amount) return 1;
+        amount += rows[j].satoshis;
         le(&preview, indices[i], 4);
         le(&preview, rows[j].satoshis, 8);
         put_blob(&preview, rows[j].script);
@@ -271,7 +275,8 @@ static int import_action(wallet_actions *wallet, wallet_snapshot *s, const walle
     put(&record, slice(specs + 2, w.n - 2));
     if (record.bad || !wallet_snapshot_state(s, state) ||
         (replacing && !wallet_snapshot_remove(s, RECORD_FUNDING, txid)) ||
-        !wallet_snapshot_record(s, RECORD_FUNDING, txid, slice(record.p, record.n))) {
+        !wallet_snapshot_record(s, RECORD_FUNDING, txid, slice(record.p, record.n)) ||
+        !action_history_imported(wallet, s, request->origin, txid, description, slice(labels.p, labels.n), amount, indices, count)) {
         *error = "Could not retain the imported wallet state.";
         return 1;
     }
@@ -415,7 +420,7 @@ static int list_outputs(wallet_actions *wallet, const wallet_snapshot *s, const 
 }
 
 bool native_wallet_method(const char *method) {
-    return !strcmp(method, "listOutputs") || !strcmp(method, "internalizeAction") ||
+    return !strcmp(method, "listOutputs") || !strcmp(method, "listActions") || !strcmp(method, "internalizeAction") ||
            !strcmp(method, "createAction") || !strcmp(method, "signAction") || !strcmp(method, "abortAction");
 }
 
@@ -433,6 +438,7 @@ int native_wallet_call(wallet_actions *wallet, const wallet_request *request, bo
     s.dirty = false;
     int result;
     if (!strcmp(request->method, "listOutputs")) result = list_outputs(wallet, &s, request, reply, error);
+    else if (!strcmp(request->method, "listActions")) result = action_history_list(wallet, &s, request, reply, error);
     else if (!strcmp(request->method, "internalizeAction")) result = import_action(wallet, &s, request, approved, review, error);
     else result = native_spend(wallet, &s, request, approved, reply, review, error);
     if (!result && (reply->bad || !wallet_snapshot_commit(wallet->directory, &s))) result = 1;

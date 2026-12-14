@@ -4,12 +4,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-enum { REF_BYTES = 18, DEFERRED_INPUT = 1, SUPPLIED_INPUT = 2, DESKTOP_INPUT = 0 };
+enum { REF_BYTES = WALLET_ACTION_REF_BYTES, DEFERRED_INPUT = 1, SUPPLIED_INPUT = 2, DESKTOP_INPUT = 0 };
 
 typedef struct {
     uint8_t point[36];
     uint32_t size, sequence;
-    bytes script;
+    bytes script, description;
     uint8_t kind;
 } funding;
 
@@ -28,10 +28,11 @@ typedef struct {
 } publication_args;
 
 typedef struct {
-    bytes proof;
+    bytes proof, description;
     funding required[BENDBSV_MAX_BUILD_SOURCES];
     size_t required_count;
     bendbsv_recipient recipients[BENDBSV_MAX_BUILD_RECIPIENTS];
+    bytes output_descriptions[BENDBSV_MAX_BUILD_RECIPIENTS + 1];
     size_t recipient_count;
     uint32_t version;
     publication_args publication;
@@ -116,9 +117,10 @@ static void publication_result(writer *reply, wallet_review *review, const publi
     }
 }
 
-static bool parse_create(bytes input, create_args *args) {
+static bool parse_create(bytes input, create_args *args, writer *labels) {
     reader r = {.rest = input};
-    if (!action_description(field(&r, 2000, false))) return false;
+    args->description = field(&r, 8000, false);
+    if (!action_description(args->description)) return false;
     args->proof = field(&r, BENDBSV_MAX_RECEIPT_BYTES, true);
     if (!action_count(&r, BENDBSV_MAX_BUILD_SOURCES, &args->required_count, true) ||
         (args->required_count && !args->proof.n)) return false;
@@ -128,7 +130,8 @@ static bool parse_create(bytes input, create_args *args) {
         source->script = field(&r, BENDBSV_MAX_DATA_BYTES, true);
         source->kind = source->script.p ? SUPPLIED_INPUT : DEFERRED_INPUT;
         uint64_t size = source->script.p ? source->script.n : compact(&r);
-        if ((!source->script.p && !size) || size > BENDBSV_MAX_DATA_BYTES || !action_description(field(&r, 2000, false))) return false;
+        source->description = field(&r, 8000, false);
+        if ((!source->script.p && !size) || size > BENDBSV_MAX_DATA_BYTES || !action_description(source->description)) return false;
         source->size = (uint32_t)size;
         uint64_t sequence = compact(&r);
         if (sequence != UINT64_MAX && sequence > UINT32_MAX) return false;
@@ -139,13 +142,14 @@ static bool parse_create(bytes input, create_args *args) {
     for (size_t i = 0; i < args->recipient_count; ++i) {
         bytes script = field(&r, BENDBSV_MAX_DATA_BYTES, false);
         uint64_t amount = compact(&r);
-        if (!amount || amount > MAX_MONEY || !action_description(field(&r, 2000, false)) ||
+        args->output_descriptions[i] = field(&r, 8000, false);
+        if (!amount || amount > MAX_MONEY || !action_description(args->output_descriptions[i]) ||
             field(&r, 300, true).p || field(&r, 1000, true).p || !skip_empty(&r)) return false;
         args->recipients[i] = (bendbsv_recipient){amount, script.p, script.n};
     }
     uint64_t locktime = compact(&r), version = compact(&r);
     if ((locktime && locktime != UINT64_MAX) || (version > UINT32_MAX && version != UINT64_MAX) ||
-        !skip_empty(&r)) return false;
+        !action_history_labels(&r, labels, false, NULL)) return false;
     args->version = version == UINT64_MAX ? 1 : (uint32_t)version;
     args->randomize = true;
     uint64_t options = read_le(&r, 1);
@@ -245,7 +249,7 @@ static bool spend_key(wallet_actions *wallet, const wallet_snapshot *s, bytes po
     return false;
 }
 
-static bool unwrap_beef(wallet_actions *wallet, bytes beef, uint8_t *bare, size_t *size) {
+bool action_unwrap_beef(wallet_actions *wallet, bytes beef, uint8_t *bare, size_t *size) {
     if (beef.n >= 4 && !memcmp(beef.p, "\1\1\1\1", 4)) {
         uint8_t txid[32];
         return bendbsv_session_atomic_beef_decode(wallet->engine, beef.p, beef.n, txid,
@@ -258,10 +262,10 @@ static bool unwrap_beef(wallet_actions *wallet, bytes beef, uint8_t *bare, size_
 }
 
 static bool merge(wallet_actions *wallet, draft_context *ctx, bytes beef) {
-    if (!ctx->beef_len) return unwrap_beef(wallet, beef, ctx->beef, &ctx->beef_len);
+    if (!ctx->beef_len) return action_unwrap_beef(wallet, beef, ctx->beef, &ctx->beef_len);
     uint8_t bare[BENDBSV_MAX_RECEIPT_BYTES], merged[BENDBSV_MAX_RECEIPT_BYTES];
     size_t size, merged_len;
-    if (!unwrap_beef(wallet, beef, bare, &size) ||
+    if (!action_unwrap_beef(wallet, beef, bare, &size) ||
         bendbsv_session_beef_merge(wallet->engine, ctx->beef, ctx->beef_len, bare, size,
                                   merged, sizeof merged, &merged_len) != BENDBSV_OK) return false;
     memcpy(ctx->beef, merged, merged_len);
@@ -399,6 +403,9 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
             bendbsv_recipient swap = args->recipients[i - 1];
             args->recipients[i - 1] = args->recipients[j];
             args->recipients[j] = swap;
+            bytes description = args->output_descriptions[i - 1];
+            args->output_descriptions[i - 1] = args->output_descriptions[j];
+            args->output_descriptions[j] = description;
         }
     }
     bendbsv_build_tx_request req = {
@@ -552,7 +559,9 @@ static int complete_spend(wallet_actions *wallet, wallet_snapshot *s, const draf
 static int create_action(wallet_actions *wallet, wallet_snapshot *s, const wallet_request *request,
                          bool approved, writer *reply, wallet_review *review, const char **error) {
     create_args args = {0};
-    if (!parse_create(slice(request->body, request->body_len), &args)) {
+    uint8_t label_data[BENDBSV_MAX_REPLY_BYTES];
+    writer labels = {.p = label_data, .cap = sizeof label_data};
+    if (!parse_create(slice(request->body, request->body_len), &args, &labels)) {
         *error = "Unsupported or malformed createAction inputs, outputs, or options.";
         return 6;
     }
@@ -620,7 +629,20 @@ static int create_action(wallet_actions *wallet, wallet_snapshot *s, const walle
     if (returned.bad || !wallet_outputs(next, rows, MAX_OUTPUTS, &rows_count, &created, ref) || !created.draft.n) return 1;
     int approval = action_review(review, created.draft, quote.fee, args.defer ? REVIEW_DRAFT : REVIEW_SIGNING, approved, error);
     if (approval) return approval;
-    if (!wallet_snapshot_state(s, next)) return 1;
+    bytes inputs[BENDBSV_MAX_BUILD_SOURCES];
+    for (size_t i = 0; i < ctx.count; ++i) {
+        inputs[i] = ctx.inputs[i].description.p ? ctx.inputs[i].description : slice("Wallet funding input", 20);
+    }
+    uint64_t amount = 0;
+    for (size_t i = 0; i < args.recipient_count; ++i) {
+        if (args.recipients[i].satoshis > MAX_MONEY - amount) return 6;
+        amount += args.recipients[i].satoshis;
+    }
+    if (quote.change) args.output_descriptions[args.recipient_count] = slice("Wallet change", 13);
+    if (!wallet_snapshot_state(s, next) ||
+        !action_history_created(s, request->origin, ref, args.description, slice(labels.p, labels.n), amount,
+                                inputs, ctx.count, args.output_descriptions, args.recipient_count + (quote.change != 0), quote.change != 0))
+        return 1;
     if (!args.defer) {
         const bytes scripts[BENDBSV_MAX_BUILD_SOURCES] = {0};
         return complete_spend(wallet, s, &ctx, ref, created.draft, scripts, true, publication, review,
@@ -728,6 +750,11 @@ static int sign_action(wallet_actions *wallet, wallet_snapshot *s, const wallet_
 
 static int abort_action(wallet_actions *wallet, wallet_snapshot *s, const wallet_request *request, const char **error) {
     bytes ref = slice(request->body, request->body_len);
+    if (ref.n != REF_BYTES) {
+        reader body = {.rest = ref};
+        ref = field(&body, REF_BYTES, false);
+        if (ref.n != REF_BYTES || !done(&body)) return 6;
+    }
     reader r = {.rest = wallet_record(s, RECORD_PENDING, ref)};
     if (ref.n != REF_BYTES || !equals(blob(&r), request->origin)) {
         *error = "Prepared payment is unavailable to this origin.";
@@ -739,6 +766,8 @@ static int abort_action(wallet_actions *wallet, wallet_snapshot *s, const wallet
                                                               state, sizeof state, &len);
     if (status != BENDBSV_OK) return action_error(status, error);
     if (!wallet_snapshot_state(s, slice(state, len)) || !wallet_snapshot_remove(s, RECORD_PENDING, ref)) return 1;
+    if (wallet_record(s, RECORD_ACTION_HISTORY, ref).p && !wallet_snapshot_remove(s, RECORD_ACTION_HISTORY, ref))
+        return 1;
     return 0;
 }
 

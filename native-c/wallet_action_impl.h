@@ -3,7 +3,7 @@
 
 #include "wallet_state.h"
 
-enum { MAX_OUTPUTS = 512, MAX_TAGS = 64, WALLET_NEEDS_REVIEW = -1 };
+enum { MAX_OUTPUTS = 512, MAX_TAGS = 64, WALLET_NEEDS_REVIEW = -1, WALLET_ACTION_REF_BYTES = 18 };
 #define MAX_MONEY UINT64_C(2100000000000000)
 #define WALLET_OPERATOR_ORIGIN "operator:local"
 
@@ -12,7 +12,16 @@ typedef enum { FUNDING_UNVERIFIED, FUNDING_PENDING, FUNDING_CONFIRMED } wallet_f
 bool action_count(reader *r, size_t max, size_t *count, bool optional);
 bool action_flag(reader *r, uint8_t *flag);
 bool action_description(bytes a);
+bool action_history_labels(reader *r, writer *labels, bool query, bool *time_filter);
+bool action_history_created(wallet_snapshot *snapshot, const char *origin, bytes reference,
+                            bytes description, bytes labels, uint64_t amount,
+                            const bytes *inputs, size_t input_count, const bytes *outputs, size_t output_count, bool change);
+bool action_history_imported(wallet_actions *wallet, wallet_snapshot *snapshot, const char *origin,
+                             bytes txid, bytes description, bytes labels, uint64_t amount, const uint32_t *indices, size_t count);
+int action_history_list(wallet_actions *wallet, const wallet_snapshot *snapshot, const wallet_request *request,
+                        writer *reply, const char **error);
 bool action_basket(bytes a);
+bool action_unwrap_beef(wallet_actions *wallet, bytes beef, uint8_t *bare, size_t *size);
 bool action_headers(wallet_actions *wallet, bytes beef, uint8_t mode,
                     bendbsv_sparse_spv_options *options, bendbsv_canonical_header *headers);
 int action_review(wallet_review *review, bytes payload, uint64_t fee, uint8_t kind,

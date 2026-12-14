@@ -25,7 +25,7 @@ cmake --build build
 
 ## Local BRC-100 endpoint
 
-`wallet_endpoint` exposes the native wallet over BRC-5 binary HTTP. It supports discovery, authentication, identity-key and chain queries, basket output queries, and transaction import, drafting, signing and abort. Bend derives the wallet identity and verifies headers when they enter the archive.
+`wallet_endpoint` exposes the native wallet over BRC-5 binary HTTP. It supports discovery, authentication, identity-key and chain queries, basket output and action history queries, transaction import, drafting, signing and abort. Bend derives the wallet identity and verifies headers when they enter the archive.
 
 Build with the same Make or CMake commands above. Initialize a private wallet directory and start the endpoint against an existing native header archive:
 
@@ -96,6 +96,37 @@ Use `WalletClient.internalizeAction` to import Atomic BEEF with BRC-29 payment r
 ```
 
 Approved signed transactions enter a durable local outbox. `queued` prints each display-order TXID and exact raw transaction. The native profile uses 100 sats/kB and sends change to its desktop identity script.
+
+### List actions and recover a draft
+
+The BRC-100 binary endpoint lists recorded actions for the exact approved
+origin. Query ordinary labels with any/all matching, a default limit of ten
+and an offset into the filtered results. Include input or output details before
+requesting their scripts. The endpoint uses the shared Wallet Wire codec's
+absent-value representation for omitted labels, details and scripts. Input
+details require the retained funding proof to contain all source outputs.
+
+Create a deferred action with an ordinary correlator label. After restarting,
+call `listActions` with that label and `includeLabels: true`. On the unsigned
+row, decode the bytes from its `reference <hex>` label and encode them as
+standard base64 for `signAction` or `abortAction`. Signing keeps the reference
+and creation timestamp on the signed row. Aborting removes the row. BRC-114
+queries use an inclusive `action time from` and exclusive `action time to`
+bound in Unix milliseconds, and include the creation timestamp when labels
+are requested. The native adapter trims ASCII spaces and lowercases ASCII
+label letters. Stored actions accept up to 64 labels and individual labels
+accept up to 300 UTF-8 bytes.
+
+The endpoint records descriptions and labels with new creations and imports.
+Earlier snapshots retain their wallet state and draft operations, but their
+action descriptions and labels cannot be reconstructed.
+
+The offline binary-endpoint fixture uses the sibling Bend repository's
+synthetic funding case:
+
+```sh
+python3 test/test_native_list_actions.py native-c/wallet_endpoint "$BENDBSV_PREFIX/libexec/bendbsv-worker"
+```
 
 ### Deliver signed transactions
 
