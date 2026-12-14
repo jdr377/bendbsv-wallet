@@ -5,7 +5,8 @@ import { reverseHex } from '../src/adapters/net_http.mjs';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const queryMethods = new Set(['getNetwork', 'getHeight', 'getHeaderForHeight', 'getPublicKey', 'listOutputs', 'listActions']);
+const directMethods = new Set(['getNetwork', 'getHeight', 'getHeaderForHeight', 'getPublicKey',
+  'listOutputs', 'listActions', 'relinquishOutput']);
 const emptyMethods = new Set(['getVersion', 'isAuthenticated', 'getNetwork', 'getHeight']);
 const basketArgs = new Set(['basket', 'limit', 'offset', 'tags', 'tagQueryMode', 'seekPermission', 'includeTags', 'includeLabels', 'includeCustomInstructions', 'include', 'includeEntireTransactions']);
 
@@ -389,7 +390,7 @@ export async function handleBrc100(request, origin, { version, getAuthorizedWall
     }
     return { version };
   }
-  if (!queryMethods.has(method) && method !== 'isAuthenticated' &&
+  if (!directMethods.has(method) && method !== 'isAuthenticated' &&
       !(method === 'createAction' && createPayment) && !(method === 'signAction' && signPayment) &&
       !(method === 'abortAction' && abortPayment) && !(method === 'internalizeAction' && importAction)) {
     throw unsupported('This BRC-100 operation is not implemented through this connection.');
@@ -438,5 +439,19 @@ export async function handleBrc100(request, origin, { version, getAuthorizedWall
       return listActions(runtime, args, origin);
     case 'listOutputs':
       return listOutputs(runtime, args, origin);
+    case 'relinquishOutput': {
+      const { basket, output } = args;
+      if (Object.keys(args).length !== 2 || typeof output !== 'string') throw invalid('Invalid basket release arguments.');
+      checkApplicationBasket(basket);
+      try {
+        return await runtime.relinquishOutput({ origin, basket, output });
+      } catch (error) {
+        if (error.status === 'bad-argument') throw invalid('Invalid application basket or output.');
+        if (error.status === 'permission-denied' || error.status === 'invalid-transition') {
+          throw failure(1, 'The basket output is unavailable to this origin.');
+        }
+        throw error;
+      }
+    }
   }
 }

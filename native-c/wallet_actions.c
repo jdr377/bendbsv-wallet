@@ -419,8 +419,35 @@ static int list_outputs(wallet_actions *wallet, const wallet_snapshot *s, const 
                                      rows, count, slice(result, len), reply, error);
 }
 
+static int relinquish_output(wallet_actions *wallet, wallet_snapshot *s, const wallet_request *request,
+                             const char **error) {
+    reader r = {.rest = slice(request->body, request->body_len)};
+    bytes basket = field(&r, 300, false);
+    bytes display_id = take(&r, 32);
+    uint64_t vout = compact(&r);
+    if (!done(&r) || vout > UINT32_MAX || !action_basket(basket)) {
+        *error = "Invalid application basket or output.";
+        return 6;
+    }
+
+    uint8_t point[36];
+    writer key = {.p = point, .cap = sizeof point};
+    put_reversed(&key, display_id);
+    le(&key, vout, 4);
+    *error = "The basket output is unavailable to this origin.";
+    if (!action_history_imported_output(wallet, s, request->origin, slice(point, 32), (uint32_t)vout)) return 1;
+    uint8_t next[BENDBSV_MAX_REPLY_BYTES];
+    size_t len;
+    bendbsv_status result = bendbsv_session_wallet_relinquish_output(wallet->engine, s->state, s->state_len,
+                                      basket.p, basket.n, point, next, sizeof next, &len);
+    if (result == BENDBSV_INVALID_TRANSITION) return 1;
+    if (result != BENDBSV_OK) return action_error(result, error);
+    return wallet_snapshot_state(s, slice(next, len)) ? 0 : 1;
+}
+
 bool native_wallet_method(const char *method) {
     return !strcmp(method, "listOutputs") || !strcmp(method, "listActions") || !strcmp(method, "internalizeAction") ||
+           !strcmp(method, "relinquishOutput") ||
            !strcmp(method, "createAction") || !strcmp(method, "signAction") || !strcmp(method, "abortAction");
 }
 
@@ -430,14 +457,16 @@ int native_wallet_call(wallet_actions *wallet, const wallet_request *request, bo
     *error = "The native wallet could not complete the request.";
     if (!wallet_snapshot_load(wallet->directory, &s)) return 1;
     s.dirty = false;
-    if (!wallet_reconcile(wallet, &s) || !wallet_snapshot_commit(wallet->directory, &s)) {
+    bool relinquishing = !strcmp(request->method, "relinquishOutput");
+    if (!relinquishing && (!wallet_reconcile(wallet, &s) || !wallet_snapshot_commit(wallet->directory, &s))) {
         *error = "Could not reconcile wallet observations with the canonical archive.";
         wallet_snapshot_free(&s);
         return 1;
     }
     s.dirty = false;
     int result;
-    if (!strcmp(request->method, "listOutputs")) result = list_outputs(wallet, &s, request, reply, error);
+    if (relinquishing) result = relinquish_output(wallet, &s, request, error);
+    else if (!strcmp(request->method, "listOutputs")) result = list_outputs(wallet, &s, request, reply, error);
     else if (!strcmp(request->method, "listActions")) result = action_history_list(wallet, &s, request, reply, error);
     else if (!strcmp(request->method, "internalizeAction")) result = import_action(wallet, &s, request, approved, review, error);
     else result = native_spend(wallet, &s, request, approved, reply, review, error);

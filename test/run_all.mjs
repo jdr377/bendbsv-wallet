@@ -381,9 +381,30 @@ function createFakeIndexedDB() {
       assert.equal(incoming.outputs[0].basket, 'receipts');
       assert.deepEqual(incoming.outputs[0].tags, ['fresh']);
       assert.equal(incoming.outputs[0].customInstructions, 'keep cool');
-      assert.deepEqual((await call(receiver(), 'listOutputs', {
-        basket: 'receipts', includeLabels: true, includeTags: true,
-      })).outputs[0].labels, ['receipt']);
+      const basket = 'receipts';
+      const query = { basket, includeLabels: true, includeTags: true };
+      const [received] = (await call(receiver(), 'listOutputs', query)).outputs;
+      assert.deepEqual(received.labels, ['receipt']);
+      const release = { basket, output: received.outpoint };
+      const snapshot = await receiver().store.load();
+      const refused = { code: 1, message: 'The basket output is unavailable to this origin.' };
+      await assert.rejects(call(receiver(), 'relinquishOutput', release, other), refused);
+      await assert.rejects(call(receiver(), 'relinquishOutput', { ...release, basket: 'unrelated' }), refused);
+      await assert.rejects(call(receiver(), 'relinquishOutput', { ...release, output: txid + '.99' }), refused);
+      await assert.rejects(call(receiver(), 'relinquishOutput', { ...release, output: txid + '.00' }), { code: 6 });
+      const denied = receiver();
+      const approval = denied.approval;
+      denied.approval = { authorize: req => req.action === 'relinquishOutput' && req.basket === basket
+        ? 'denied' : approval.authorize(req) };
+      await assert.rejects(call(denied, 'relinquishOutput', release), refused);
+      assert.deepEqual(await receiver().store.load(), snapshot);
+
+      assert.deepEqual(await call(receiver(), 'relinquishOutput', release), { relinquished: true });
+      assert.deepEqual(await call(receiver(), 'listOutputs', query), { totalOutputs: 0, outputs: [] });
+      const [unbasketed] = (await call(receiver(), 'listActions', all)).actions;
+      assert.deepEqual(unbasketed.outputs[0], { ...incoming.outputs[0], basket: '' });
+      assert.equal(unbasketed.outputs[0].spendable, true);
+      await assert.rejects(call(receiver(), 'relinquishOutput', release), refused);
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -548,4 +569,4 @@ function createFakeIndexedDB() {
   assert.equal(posted[0].body.rawTx, '0102');
 }
 
-console.log('WALLET_KIT_JS_OK brc100_history_restart=ok recipes=3/3 arc_http=ok negative_controls=ok');
+console.log('WALLET_KIT_JS_OK brc100_history_restart=ok brc46_relinquish=ok recipes=3/3 arc_http=ok negative_controls=ok');

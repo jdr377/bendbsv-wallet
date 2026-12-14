@@ -137,16 +137,36 @@ bool action_history_created(wallet_snapshot *s, const char *origin, bytes refere
     return !w.bad && wallet_snapshot_record(s, RECORD_ACTION_HISTORY, reference, slice(w.p, w.n));
 }
 
-bool action_history_imported(wallet_actions *wallet, wallet_snapshot *s, const char *origin,
-                             bytes txid, bytes description, bytes labels, uint64_t amount, const uint32_t *indices, size_t count) {
-    uint8_t id[32], binding[WALLET_ORIGIN_MAX + 32];
+static bool import_history_key(wallet_actions *wallet, const char *origin, bytes txid, uint8_t id[32]) {
+    uint8_t binding[WALLET_ORIGIN_MAX + 32];
     writer key = {.p = binding, .cap = sizeof binding};
     put(&key, txid);
     put(&key, slice(origin, strlen(origin)));
     size_t len;
-    if (key.bad || bendbsv_session_hash(wallet->engine, BENDBSV_HASH_SHA256, key.p, key.n,
-                                        id, sizeof id, &len) != BENDBSV_OK || len != sizeof id)
-        return false;
+    return !key.bad && bendbsv_session_hash(wallet->engine, BENDBSV_HASH_SHA256, key.p, key.n,
+                                           id, 32, &len) == BENDBSV_OK && len == 32;
+}
+
+bool action_history_imported_output(wallet_actions *wallet, const wallet_snapshot *s, const char *origin,
+                                    bytes txid, uint32_t vout) {
+    uint8_t id[32];
+    if (!import_history_key(wallet, origin, txid, id)) return false;
+    reader entry = {.rest = wallet_record(s, RECORD_ACTION_HISTORY, slice(id, sizeof id))};
+    history_row row;
+    if (!equals(blob(&entry), origin) || !read_action(&entry, &row)) return false;
+    reader details = {.rest = row.details};
+    if (!same(take(&details, 32), txid)) return false;
+    size_t count = (size_t)read_le(&details, 2);
+    if (count > MAX_OUTPUTS || details.rest.n != count * 4) return false;
+    for (size_t i = 0; i < count; ++i)
+        if (read_le(&details, 4) == vout) return true;
+    return false;
+}
+
+bool action_history_imported(wallet_actions *wallet, wallet_snapshot *s, const char *origin,
+                             bytes txid, bytes description, bytes labels, uint64_t amount, const uint32_t *indices, size_t count) {
+    uint8_t id[32];
+    if (!import_history_key(wallet, origin, txid, id)) return false;
     bytes reference = slice(id, sizeof id);
     reader prior = {.rest = wallet_record(s, RECORD_ACTION_HISTORY, reference)};
     uint8_t data[WALLET_ORIGIN_MAX + 8000 + MAX_ACTION_LABELS * (ACTION_LABEL_BYTES + 2) + 60 + MAX_OUTPUTS * 4];

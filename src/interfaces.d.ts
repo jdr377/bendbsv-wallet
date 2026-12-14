@@ -770,8 +770,9 @@ export interface ApprovalRequest {
   labels?: string[];
   seekPermission?: boolean;
   includeLabels?: boolean;
-  action: 'listOutputs' | 'listActions' | 'createPayment' | 'createReceiveAddress' | 'abortAction' | 'internalize' | 'signMessage' | 'encryptMessage';
+  action: 'listOutputs' | 'relinquishOutput' | 'listActions' | 'createPayment' | 'createReceiveAddress' | 'abortAction' | 'internalize' | 'signMessage' | 'encryptMessage';
   basket?: string | null;
+  output?: string;
   satoshis?: bigint;
   reference?: string;
   protectedRoots?: Array<{ txidHex: string; mode: 'timestamp' | 'blockheight'; deadline: bigint; foreign: boolean }>;
@@ -1159,6 +1160,7 @@ export declare class WalletRuntime {
     origin?: string;
   }): Promise<{ total: number; satoshis: bigint; rows: Array<Record<string, unknown>>; BEEF?: Uint8Array }>;
   reconcileChainSpends(indexer?: ChainIndexer): Promise<SpendReconciliationReport>;
+  relinquishOutput(options: { basket: string; output: string; origin?: string }): Promise<{ relinquished: true }>;
   getBalanceBreakdown(basket?: string | Uint8Array | null, origin?: string, options?: { keyControlledOnly?: boolean }): Promise<{ confirmed: bigint; pending: bigint; total: bigint }>;
   getBalance(basket?: string | null, origin?: string): Promise<bigint>;
   signMessage(options: { message: Uint8Array | string; verifierPub?: Uint8Array | null; origin?: string }): Promise<Uint8Array>;

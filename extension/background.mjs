@@ -77,6 +77,8 @@ function walletWithKey(key) {
         if (action === 'listActions') return 'authorized';
         if (action === 'listOutputs' && basket !== 'internal-vault' && basket !== 'default' &&
             !basket?.startsWith('admin') && !basket?.startsWith('p ')) return 'authorized';
+        // The runtime also requires a persisted import for this exact origin and outpoint.
+        if (action === 'relinquishOutput') return 'authorized';
         if (action === 'abortAction' && reference) return 'authorized';
         if (action === 'internalize' && payments.hasReference(reference, origin, 'import')) return 'authorized';
         if (action === 'createPayment' && payments.hasReference(reference, origin)) return 'authorized';

@@ -18,6 +18,8 @@ bool action_history_created(wallet_snapshot *snapshot, const char *origin, bytes
                             const bytes *inputs, size_t input_count, const bytes *outputs, size_t output_count, bool change);
 bool action_history_imported(wallet_actions *wallet, wallet_snapshot *snapshot, const char *origin,
                              bytes txid, bytes description, bytes labels, uint64_t amount, const uint32_t *indices, size_t count);
+bool action_history_imported_output(wallet_actions *wallet, const wallet_snapshot *snapshot, const char *origin,
+                                    bytes txid, uint32_t vout);
 int action_history_list(wallet_actions *wallet, const wallet_snapshot *snapshot, const wallet_request *request,
                         writer *reply, const char **error);
 bool action_basket(bytes a);

@@ -23,6 +23,7 @@ The popup shows a recovery phrase when creating a wallet. The encrypted backup l
 | `getNetwork`, `getHeight`, `getHeaderForHeight` | Mainnet and locally Bend-verified headers. Sync from the popup to make heights available. |
 | `getPublicKey` | Identity-key requests |
 | `listOutputs` | Spendable basket outputs, tag filters, pagination and optional tags, labels, locking scripts, custom instructions or aggregate BEEF |
+| `relinquishOutput` | Release an output from the ordinary basket into which the exact approved site imported it. The transaction output stays in the wallet’s spendable state. |
 | `listActions` | Prepared, signed and imported application actions from this origin, filtered by labels, with optional input, output and script details |
 | `createAction` | One or more script outputs, funded by the wallet, caller inputs or both. Sign after approval or reserve a draft with `signAndProcess: false`. |
 | `signAction` | Review and sign a prepared draft. Supply scripts for any deferred caller inputs. |

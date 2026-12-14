@@ -2268,6 +2268,28 @@ export class WalletRuntime {
     return { ...result, rows: detailed };
   }
 
+  async relinquishOutput({ basket, output, origin = this.defaultOrigin } = {}) {
+    const match = typeof output === 'string' && /^([a-f0-9]{64})\.(0|[1-9][0-9]{0,9})$/i.exec(output);
+    const vout = match ? Number(match[2]) : -1;
+    if (typeof basket !== 'string' || !match || vout > 0xffffffff ||
+        ['default', 'change', 'internal-vault'].includes(basket)) {
+      throw new WalletError('bad-argument', 'invalid application basket or output');
+    }
+    const request = { origin, action: 'relinquishOutput', basket, output };
+    await this._requireApproval(request);
+    const txid = hexToBytes(match[1]).reverse();
+    const snap = await this.store.load();
+    const action = actionHistory(snap.metadata, origin).get(toHex(txid));
+    if (!action || action.isOutgoing || !action.trackedIndices.includes(vout)) {
+      throw new WalletError('permission-denied', 'only the importing origin may relinquish this output');
+    }
+    if (!wallet.relinquishOutput) throw new WalletError('missing-dependency', 'basket release requires a current wallet core');
+    const released = unwrap(wallet.relinquishOutput({ state: snap.stateBytes, basket, txid, vout }), 'relinquishOutput');
+    await this._requireApproval(request);
+    await this.store.commitCas(snap.version, released.nextStateBytes);
+    return { relinquished: true };
+  }
+
   async getBalanceBreakdown(basket = null, origin = this.defaultOrigin, { keyControlledOnly = false } = {}) {
     await this._requireApproval({ origin, action: 'listOutputs', basket });
     const snap = await this.refreshChainEvidence();

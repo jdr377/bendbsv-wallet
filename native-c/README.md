@@ -25,7 +25,7 @@ cmake --build build
 
 ## Local BRC-100 endpoint
 
-`wallet_endpoint` exposes the native wallet over BRC-5 binary HTTP. It supports discovery, authentication, identity-key and chain queries, basket output and action history queries, transaction import, drafting, signing and abort. Bend derives the wallet identity and verifies headers when they enter the archive.
+`wallet_endpoint` exposes the native wallet over BRC-5 binary HTTP. It supports discovery, authentication, identity-key and chain queries, basket output and action history queries, basket release, transaction import, drafting, signing and abort. Bend derives the wallet identity and verifies headers when they enter the archive.
 
 Build with the same Make or CMake commands above. Initialize a private wallet directory and start the endpoint against an existing native header archive:
 
@@ -96,6 +96,15 @@ Use `WalletClient.internalizeAction` to import Atomic BEEF with BRC-29 payment r
 ```
 
 Approved signed transactions enter a durable local outbox. `queued` prints each display-order TXID and exact raw transaction. The native profile uses 100 sats/kB and sends change to its desktop identity script.
+
+### Release an imported basket output
+
+Call `WalletClient.relinquishOutput({ basket, output })` with the basket name
+and the outpoint returned by `listOutputs`. The exact approved origin must have
+imported that outpoint, and the wallet must still track it in that basket. The
+endpoint removes the basket assignment and retains the output, scripts and
+spendability. Imports from older wallet snapshots without an origin record are
+unavailable for application release.
 
 ### List actions and recover a draft
 

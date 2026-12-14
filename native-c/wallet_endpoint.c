@@ -709,7 +709,7 @@ static bool serve_call(desktop_wallet *wallet, int fd, const wallet_request *req
                     return false;
                 }
                 wallet_review review = {0};
-                if (!listing && !wallet_random(review.nonce, sizeof review.nonce)) {
+                if (!listing && strcmp(call, "relinquishOutput") && !wallet_random(review.nonce, sizeof review.nonce)) {
                     wallet_wire_error(fd, origin, 1, "Desktop entropy is unavailable.");
                     return false;
                 }

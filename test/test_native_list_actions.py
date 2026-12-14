@@ -198,6 +198,34 @@ def test(endpoint, fixture):
     assert incoming["outputs"][1][2:] == (b"\x51", 1, "Synthetic wallet funding", fixture["basket"],
                                          [fixture["tag"]], fixture["instructions"])
 
+    # BRC-46 uses the same authorized binary endpoint and persistent snapshot.
+    basket = fixture["basket"]
+    release = field(basket) + bytes.fromhex(incoming["txid"]) + varint(1)
+    list_basket = field(basket) + bytes([0, 255, 255, 255, 255, 255]) + varint(ABSENT) + b"\0\xff"
+    endpoint.stop()
+    endpoint.start()
+    state_file = endpoint.profile / "wallet.snapshot"
+    retained = state_file.read_bytes()
+    listed = Reader(endpoint.call("listOutputs", list_basket))
+    assert listed.take(1) == b"\0" and listed.number() == 1
+    assert endpoint.call("relinquishOutput", release, UNAPPROVED)[0] == 1
+    assert endpoint.call("relinquishOutput", release, OTHER)[0] == 1
+    assert endpoint.call("relinquishOutput", field("other tokens") + bytes.fromhex(incoming["txid"]) + b"\x01")[0] == 1
+    assert endpoint.call("relinquishOutput", release[:-1] + b"\x02")[0] == 1
+    assert endpoint.call("relinquishOutput", release + b"\0")[0] == 6
+    assert state_file.read_bytes() == retained
+    assert endpoint.call("relinquishOutput", release) == b"\0"
+    endpoint.stop()
+    endpoint.start()
+    empty_list = Reader(endpoint.call("listOutputs", list_basket))
+    assert empty_list.take(1) == b"\0" and empty_list.number() == 0
+    _, [released] = history(endpoint.call("listActions", list_request("funding", include=(1, 0, 0, 0, 1, 1))))
+    expected = list(incoming["outputs"][1])
+    expected[5] = None
+    assert released["outputs"] == [incoming["outputs"][0], tuple(expected)]
+    assert released["outputs"][1][3] == 1
+    assert endpoint.call("relinquishOutput", release)[0] == 1
+
     payout = bytes.fromhex("76a914" + "ab" * 20 + "88ac")
     def make(name, correlator):
         return payment_request(payout, 1234, name, correlator, "fruit")
@@ -307,7 +335,7 @@ def main():
             test(endpoint, fixture)
         finally:
             endpoint.stop()
-    print("NATIVE_BRC100_HISTORY_OK restart filtering pagination omissions origin denial recovered_sign recovered_abort")
+    print("NATIVE_BRC100_HISTORY_OK restart filtering pagination omissions origin denial recovered_sign recovered_abort brc46_relinquish")
 
 
 if __name__ == "__main__":
