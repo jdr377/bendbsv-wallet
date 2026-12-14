@@ -297,7 +297,19 @@ function createFakeIndexedDB() {
       const sender = () => reopen('sender-' + defer, true);
       const result = await call(sender(), 'createAction', { ...payment, options: { signAndProcess: !defer } });
       if (defer) {
-        assert.deepEqual(await call(sender(), 'listActions', options), { totalActions: 0, actions: [] });
+        const pending = await call(sender(), 'listActions', { ...all, labels });
+        assert.equal(pending.totalActions, 1);
+        assert.equal(pending.actions.length, 1);
+        const [draft] = pending.actions;
+        const refHex = Buffer.from(result.reference, 'utf8').toString('hex');
+        assert.deepEqual(draft.labels, [...labels, 'reference ' + refHex]);
+        assert.equal(draft.status, 'unsigned');
+        assert.equal(draft.inputs[0].sourceSatoshis, 5000);
+        assert.equal(draft.inputs[0].sourceLockingScript, toHex(PARENT_SCRIPT));
+        assert.equal(draft.inputs[0].unlockingScript, '');
+        assert.equal(draft.outputs[0].outputDescription, 'Three apples');
+        assert.equal(draft.outputs[1].outputDescription, 'Wallet change');
+        assert.equal(draft.outputs[1].spendable, false);
         await assert.rejects(sender().signPreparedSend({ reference: result.reference, origin: other,
           reviewPayment: () => true }), { status: 'unknown-reference' });
         await assert.rejects(sender().abortPreparedSend({ reference: result.reference, origin: other }),

@@ -143,17 +143,16 @@ function actionHistory(metadata, origin) {
   return new Map((metadata?.[ACTION_HISTORY] ?? []).filter(row => row.origin === origin).map(row => [row.id, row]));
 }
 
-function storeAction(metadata, { origin, description, labels, id, rawTx, satoshis, sources,
+function actionRecord({ origin, description, labels, id, rawTx, satoshis, sourceAt,
   outputDescriptions, trackedIndices, isOutgoing, reference = null, createdAtMs = null }) {
   const { inputs, outputs, version, lockTime } = transactionDetails(rawTx);
   const referenceHex = referenceToHex(reference);
-  const stamp = createdAtMs != null ? String(createdAtMs) : String(Date.now());
-  const record = {
+  return {
     origin, description, labels, id, satoshis: Number(satoshis), version, lockTime, isOutgoing, trackedIndices,
-    createdAtMs: stamp,
+    createdAtMs,
     ...(referenceHex ? { referenceHex } : {}),
     inputs: inputs.map(({ txid, vout, sequenceNumber, unlockingScript }, index) => {
-      const source = sources?.[index];
+      const source = sourceAt?.(txid, vout, index);
       return {
         sourceOutpoint: displayTxid(txid) + '.' + vout, unlockingScript: toHex(unlockingScript), sequenceNumber,
         ...(source && {
@@ -167,6 +166,14 @@ function storeAction(metadata, { origin, description, labels, id, rawTx, satoshi
       outputDescription: outputDescriptions?.[index] ?? description,
     })),
   };
+}
+
+function storeAction(metadata, { sources, ...args }) {
+  const record = actionRecord({
+    ...args, createdAtMs: args.createdAtMs ?? String(Date.now()),
+    sourceAt: (_txid, _vout, index) => sources?.[index],
+  });
+  const { origin, id, labels, trackedIndices, createdAtMs, referenceHex } = record;
   const rows = [...(metadata?.[ACTION_HISTORY] ?? [])];
   const index = rows.findIndex(row => row.origin === origin && row.id === id);
   if (index < 0) {
@@ -178,7 +185,7 @@ function storeAction(metadata, { origin, description, labels, id, rawTx, satoshi
     const indices = [...new Set([...prior.trackedIndices, ...trackedIndices])];
     const merged = {
       ...prior, trackedIndices: indices, labels: checkActionLabels([...new Set([...prior.labels, ...labels])]),
-      createdAtMs: prior.createdAtMs ?? stamp,
+      createdAtMs: prior.createdAtMs ?? createdAtMs,
       ...((prior.referenceHex ?? referenceHex) ? { referenceHex: prior.referenceHex ?? referenceHex } : {}),
     };
     if (!prior.isOutgoing) {
@@ -214,15 +221,29 @@ function selectActions(rows, options) {
   return { rows: selected, total };
 }
 
-function projectAction(record, txid, tracked, noSend, options) {
+function pendingActionRecord({ reference, record, draft }, tracked) {
+  const sources = new Map(draft.sources.map(source => [toHex(source.txid), source.outputs]));
+  const id = toHex(unwrap(consumer.hash256(draft.rawTx), 'hash prepared transaction').digest);
+  return actionRecord({
+    ...record.history, id, rawTx: draft.rawTx, satoshis: record.history.amount,
+    isOutgoing: true, reference,
+    sourceAt: (txid, vout, index) => {
+      const source = sources.get(toHex(txid))?.[vout] ?? tracked.get(outpointKey(txid, vout));
+      return source && { ...source, inputDescription: record.callerInputs?.[index]?.inputDescription };
+    },
+  });
+}
+
+function projectAction(record, tracked, noSend, options, unsigned = false) {
   const { description, satoshis, isOutgoing, labels, version, lockTime } = record;
   if (!validActionDescription(description)) throw new WalletError('invalid-format', 'invalid stored action description');
+  const txid = hexToBytes(record.id);
   const owned = new Set(record.trackedIndices);
-  const outputAt = index => owned.has(index) ? tracked.get(outpointKey(txid, index)) : undefined;
+  const outputAt = index => !unsigned && owned.has(index) ? tracked.get(outpointKey(txid, index)) : undefined;
   const confirmed = record.outputs.some(row => outputAt(row.outputIndex)?.confirmation);
   const result = {
     txid: displayTxid(txid), description, satoshis, isOutgoing, version, lockTime,
-    status: confirmed ? 'completed' : noSend.has(record.id) ? 'nosend' : 'unproven',
+    status: unsigned ? 'unsigned' : confirmed ? 'completed' : noSend.has(record.id) ? 'nosend' : 'unproven',
   };
   if (options.includeLabels) {
     let projected = [...labels];
@@ -1006,6 +1027,7 @@ export class WalletRuntime {
     }
     const history = payment?.description && {
       origin, description: payment.description, labels: payment.labels ?? [], amount: amount.toString(),
+      createdAtMs: String(Date.now()),
       outputDescriptions: payment.recipients?.map(row => row.outputDescription) ?? [payment.outputDescription],
       trackedIndices: tracked.map(row => row.outputIndex),
     };
@@ -2127,21 +2149,42 @@ export class WalletRuntime {
     const request = { origin, action: 'listActions', labels: ordinaryQueryLabels, seekPermission, ...fields };
     const permission = await this._requireApproval(request);
     const snap = await this.refreshChainEvidence();
-    const history = actionHistory(snap.metadata, origin);
-    const rows = Array.from(history.values(), row => ({
-      txid: hexToBytes(row.id), satoshis: BigInt(row.satoshis), labels: row.labels,
-      ...(timeFilterActive ? { createdAtMs: row.createdAtMs != null ? BigInt(row.createdAtMs) : null } : {}),
-    }));
-    const page = selectActions(rows, { labels, labelQueryMode, limit, offset, permission });
     const state = wallet.decodeWalletState(snap.stateBytes);
-    const tracked = new Map(state.outputs.map(row => [outpointKey(row.txid, row.vout), row]));
-    const noSend = new Set(state.noSendTxids.map(toHex));
-    const actions = page.rows.map(({ txid }) => projectAction(history.get(toHex(txid)), txid, tracked, noSend, { ...fields, timeFilterActive }));
-    // A matching transaction can have ordinary labels beyond the query. Check their disclosure separately.
+    const drafts = new Map(state.drafts.filter(draft => draft.state === 'pending').map(draft => [toHex(draft.reference), draft]));
+    const history = [...actionHistory(snap.metadata, origin).values()].map(record => ({ record }));
+    for (const [reference, record] of Object.entries(snap.metadata?.[PENDING_SENDS] ?? {})) {
+      if (record.origin !== origin || !record.history) continue;
+      const draft = drafts.get(toHex(encodeReference(reference)));
+      if (draft) history.push({ reference, record, draft });
+    }
+    const rows = history.map(({ record, draft }, index) => {
+      const metadata = draft ? record.history : record;
+      // The selection bridge echoes a 32-byte ID. Use the row position so two drafts
+      // with the same unsigned transaction can still have distinct action references.
+      const txid = new Uint8Array(32);
+      new DataView(txid.buffer).setUint32(0, index, true);
+      return {
+        txid, satoshis: BigInt(metadata.satoshis ?? metadata.amount), labels: metadata.labels,
+        ...(timeFilterActive ? { createdAtMs: metadata.createdAtMs != null ? BigInt(metadata.createdAtMs) : null } : {}),
+      };
+    });
+    const page = selectActions(rows, { labels, labelQueryMode, limit, offset, permission });
+    const selected = page.rows.map(({ txid }) => history[new DataView(txid.buffer, txid.byteOffset, txid.byteLength).getUint32(0, true)]);
+    // A matching action can have ordinary labels beyond the query. Check their disclosure separately.
     const disclosed = fields.includeLabels
-      ? page.rows.flatMap(({ txid }) => history.get(toHex(txid))?.labels ?? [])
+      ? selected.flatMap(({ record, draft }) => (draft ? record.history : record).labels)
       : [];
     await this._requireApproval({ ...request, labels: [...new Set([...ordinaryQueryLabels, ...disclosed])] });
+    if ((await this.store.load()).version !== snap.version) {
+      throw new WalletError('invalid-transition', 'wallet changed while listing actions');
+    }
+
+    const tracked = new Map(state.outputs.map(row => [outpointKey(row.txid, row.vout), row]));
+    const noSend = new Set(state.noSendTxids.map(toHex));
+    const options = { ...fields, timeFilterActive };
+    const actions = selected.map(entry => projectAction(
+      entry.draft ? pendingActionRecord(entry, tracked) : entry.record, tracked, noSend, options, Boolean(entry.draft),
+    ));
     return { totalActions: page.total, actions };
   }
 
