@@ -1,5 +1,6 @@
 import * as consumer from '@bendbsv/core/consumer';
 import * as wallet from '@bendbsv/core/wallet';
+import { CertificateRuntime } from './certificate_runtime.mjs';
 import { ProtectedPayments } from './protected_payments.mjs';
 import {
   pubKeyToP2pkhAddress,
@@ -334,6 +335,7 @@ export class WalletRuntime {
     chain,
     headerStore = null,
     approval = null,
+    certificatePolicy = null,
     protectedAuthorityStore = null,
     protectedCounterparty = null,
     protectedTokenOverlay = null,
@@ -371,6 +373,7 @@ export class WalletRuntime {
     this.minOutputSatoshis = BigInt(minOutputSatoshis);
     this._fundingLockCache = null;
     this.protectedPayments = new ProtectedPayments(this);
+    this.certificates = new CertificateRuntime(this, certificatePolicy);
   }
 
   _registryDefaults() {
@@ -2308,6 +2311,22 @@ export class WalletRuntime {
 
   async getBalance(basket = null, origin = this.defaultOrigin) {
     return (await this.getBalanceBreakdown(basket, origin)).total;
+  }
+
+  acquireCertificate(args, origin = this.defaultOrigin) {
+    return this.certificates.acquireCertificate(args, origin);
+  }
+
+  listCertificates(args, origin = this.defaultOrigin) {
+    return this.certificates.listCertificates(args, origin);
+  }
+
+  proveCertificate(args, origin = this.defaultOrigin) {
+    return this.certificates.proveCertificate(args, origin);
+  }
+
+  relinquishCertificate(args, origin = this.defaultOrigin) {
+    return this.certificates.relinquishCertificate(args, origin);
   }
 
   async signMessage({ message, verifierPub = null, origin = this.defaultOrigin }) {

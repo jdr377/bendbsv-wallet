@@ -24,6 +24,7 @@ export function createBrowserExtensionWallet({
   maxAutoSpendSatoshis = 10000n,
   onPrompt = null,
   entropy = webCryptoEntropy(),
+  certificatePolicy = null,
 }) {
   const store = new IndexedDbCasStore({ dbName, key: walletKey, indexedDB, initialState });
   const keyProvider = keys ?? createLocalKeyProvider({
@@ -33,7 +34,7 @@ export function createBrowserExtensionWallet({
     allowedOrigins, deniedBaskets, maxAutoSpendSatoshis, onPrompt,
   });
   const runtime = new WalletRuntime({
-    store, keys: keyProvider, chain, approval, entropy, defaultOrigin,
+    store, keys: keyProvider, chain, approval, entropy, defaultOrigin, certificatePolicy,
   });
   return { runtime, store, keys: keyProvider, approval };
 }

@@ -6,7 +6,8 @@ import { reverseHex } from '../src/adapters/net_http.mjs';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const directMethods = new Set(['getNetwork', 'getHeight', 'getHeaderForHeight', 'getPublicKey',
-  'listOutputs', 'listActions', 'relinquishOutput']);
+  'listOutputs', 'listActions', 'relinquishOutput', 'acquireCertificate', 'listCertificates',
+  'proveCertificate', 'relinquishCertificate']);
 const emptyMethods = new Set(['getVersion', 'isAuthenticated', 'getNetwork', 'getHeight']);
 const basketArgs = new Set(['basket', 'limit', 'offset', 'tags', 'tagQueryMode', 'seekPermission', 'includeTags', 'includeLabels', 'includeCustomInstructions', 'include', 'includeEntireTransactions']);
 
@@ -372,6 +373,20 @@ function signRequest(args) {
   return { reference: draftReference(reference), callerSpends, returnTXIDOnly: options.returnTXIDOnly === true };
 }
 
+function withCertificateBytes(record) {
+  if (!record || record.certificateBinary === undefined) return record;
+  const bytes = record.certificateBinary;
+  if (!Array.isArray(bytes) || bytes.length > 64512 ||
+      bytes.some(value => !Number.isInteger(value) || value < 0 || value > 255)) {
+    throw invalid('Invalid BRC-52 certificate bytes.');
+  }
+  return { ...record, certificateBinary: Uint8Array.from(bytes) };
+}
+
+function certificateForPage(record) {
+  return { ...record, certificateBinary: Array.from(record.certificateBinary) };
+}
+
 export async function handleBrc100(request, origin, { version, getAuthorizedWallet, requestConnection, createPayment, signPayment, abortPayment, importAction }) {
   const { method, args, originator } = request;
   if (typeof method !== 'string' || !args || typeof args !== 'object' || Array.isArray(args)) {
@@ -439,6 +454,16 @@ export async function handleBrc100(request, origin, { version, getAuthorizedWall
       return listActions(runtime, args, origin);
     case 'listOutputs':
       return listOutputs(runtime, args, origin);
+    case 'acquireCertificate':
+      return certificateForPage(await runtime.acquireCertificate(withCertificateBytes(args), origin));
+    case 'listCertificates': {
+      const page = await runtime.listCertificates(args, origin);
+      return { ...page, certificates: page.certificates.map(certificateForPage) };
+    }
+    case 'proveCertificate':
+      return runtime.proveCertificate({ ...args, certificate: withCertificateBytes(args.certificate) }, origin);
+    case 'relinquishCertificate':
+      return runtime.relinquishCertificate(args, origin);
     case 'relinquishOutput': {
       const { basket, output } = args;
       if (Object.keys(args).length !== 2 || typeof output !== 'string') throw invalid('Invalid basket release arguments.');

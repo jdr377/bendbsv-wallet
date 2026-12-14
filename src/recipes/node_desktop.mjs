@@ -20,12 +20,13 @@ export function createNodeDesktopWallet({
   defaultOrigin = 'wallet://desktop',
   maxAutoSpendSatoshis = 100000n,
   entropy = webCryptoEntropy(),
+  certificatePolicy = null,
 }) {
   const store = new FileCasStore(path.join(dataDir, walletFile), initialState);
   const keys = createLocalKeyProvider({ identityPriv, fundingPriv });
   const approval = createApprovalPolicy({ allowedOrigins, maxAutoSpendSatoshis });
   const runtime = new WalletRuntime({
-    store, keys, chain, approval, entropy, defaultOrigin,
+    store, keys, chain, approval, entropy, defaultOrigin, certificatePolicy,
   });
   return { runtime, store, keys, approval };
 }

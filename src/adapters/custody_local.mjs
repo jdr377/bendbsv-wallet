@@ -47,6 +47,19 @@ export function createLocalKeyProvider({ identityPriv, fundingPriv }) {
       return { status: 'ok', unlockingScript: ulk.script };
     },
 
+    certificateOperation(operation, inputs) {
+      switch (operation) {
+        case 'direct':
+        case 'prepare':
+        case 'complete':
+        case 'disclose':
+          return wallet.certificates?.[operation]({ ...inputs, privateKey: idPriv })
+            ?? { status: 'missing-dependency' };
+        default:
+          return { status: 'unsupported' };
+      }
+    },
+
     signProtectedLifecycle(request) {
       const payload = wallet.protectedLifecycleMessage(request);
       if (payload.status !== 'ok') return payload;

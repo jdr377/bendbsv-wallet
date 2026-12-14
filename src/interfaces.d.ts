@@ -46,6 +46,65 @@ export interface SignInputRequest {
   totalInputSatoshis?: bigint | null;
 }
 
+export interface SignedCertificate {
+  type: string;
+  serialNumber: string;
+  subject: string;
+  certifier: string;
+  revocationOutpoint: string;
+  signature: string;
+  fields: Record<string, string>;
+  certificateBinary?: Uint8Array;
+}
+
+export interface CertificateIdentity {
+  type: string;
+  serialNumber: string;
+  certifier: string;
+}
+
+export type CertificateAcquireArgs = {
+  type: string;
+  certifier: string;
+  fields: Record<string, string>;
+  privileged?: boolean;
+  privilegedReason?: string;
+} & ({
+  acquisitionProtocol: 'direct';
+  keyringRevealer: string;
+  keyringForSubject: Record<string, string>;
+} & ({ certificateBinary: Uint8Array }
+    | { serialNumber: string; revocationOutpoint: string; signature: string })
+  | { acquisitionProtocol: 'issuance'; certifierUrl: string });
+
+export type CertificateApprovalRequest =
+  { action: 'acquireCertificate'; origin: string; type: string; certifier: string; fields: readonly string[] } &
+  ({ acquisitionProtocol: 'direct'; revealer: string } | { acquisitionProtocol: 'issuance'; certifierUrl: string })
+  | { action: 'proveCertificate'; origin: string; subject: string; verifier: string; fields: readonly string[] } & CertificateIdentity
+  | { action: 'listCertificates'; origin: string; certifiers: readonly string[]; types: readonly string[] }
+  | { action: 'relinquishCertificate'; origin: string } & CertificateIdentity;
+
+export interface CertificatePolicy {
+  authorize(request: CertificateApprovalRequest): 'authorized' | 'denied' | Promise<'authorized' | 'denied'>;
+  /** Return the revealer identity authenticated for these exact signed bytes and origin. */
+  authenticateRevealer?(request: { origin: string; revealer: string; certificate: SignedCertificate; signedCore: Uint8Array }):
+    string | Promise<string>;
+  /** Obtain a current, authenticated observation for the exact signed outpoint. */
+  revocation?(request: { type: string; certifier: string; revocationOutpoint: string }):
+    CertificateRevocation | Promise<CertificateRevocation>;
+  /** Return the identity authenticated for this exact issuance response. */
+  issue?(input: { origin: string; url: string; issuer: string; request: {
+    type: string; subject: string; certifier: string; clientNonce: string;
+    fields: Record<string, string>; masterKeyring: Record<string, string>;
+  } }): Promise<{ certificate: SignedCertificate; authenticatedIssuer: string; serverNonce: string }>;
+}
+
+export interface CertificateRevocation {
+  issuer: Uint8Array;
+  observation?: { txid: Uint8Array; vout: number; status: 'unspent' | 'spent' | 'unknown' };
+  allowDisabledType?: Uint8Array;
+}
+
 export interface KeyProvider {
   readonly kind: 'local' | 'delegated-companion';
   readonly identityPub: Uint8Array;
@@ -58,6 +117,8 @@ export interface KeyProvider {
     forSelf?: boolean;
   }): Uint8Array;
   signInput(request: SignInputRequest): { status: 'ok'; unlockingScript: Uint8Array } | { status: string };
+  certificateOperation?(operation: 'direct' | 'prepare' | 'complete' | 'disclose', inputs: Record<string, unknown>):
+    { status: string; [key: string]: unknown };
   signProtectedLifecycle?(request: { state: Uint8Array; recordBytes: Uint8Array; network: 'mainnet' | 'testnet' }):
     { status: string; signature?: Uint8Array } | Promise<{ status: string; signature?: Uint8Array }>;
   signMessage(options: { message: Uint8Array | string; verifierPub?: Uint8Array | null; keyId: Uint8Array }): Uint8Array;
@@ -770,7 +831,8 @@ export interface ApprovalRequest {
   labels?: string[];
   seekPermission?: boolean;
   includeLabels?: boolean;
-  action: 'listOutputs' | 'relinquishOutput' | 'listActions' | 'createPayment' | 'createReceiveAddress' | 'abortAction' | 'internalize' | 'signMessage' | 'encryptMessage';
+  action: 'listOutputs' | 'relinquishOutput' | 'listActions' | 'createPayment' | 'createReceiveAddress' | 'abortAction' | 'internalize' | 'signMessage' | 'encryptMessage'
+    | 'acquireCertificate' | 'listCertificates' | 'proveCertificate' | 'relinquishCertificate';
   basket?: string | null;
   output?: string;
   satoshis?: bigint;
@@ -862,6 +924,7 @@ export declare class WalletRuntime {
     store: WalletStore;
     /** Durable linearizable CAS shared by every active protected publisher for this wallet. */
     protectedAuthorityStore?: Pick<WalletStore, 'load' | 'commitCas'> | null;
+    certificatePolicy?: CertificatePolicy | null;
     protectedTokenOverlay?: ProtectedTokenOverlay | null;
     protectedCounterparty?: (request: { origin: string; signer: Uint8Array; statement: unknown }) => boolean | Promise<boolean>;
     keys: KeyProvider;
@@ -1160,6 +1223,13 @@ export declare class WalletRuntime {
     origin?: string;
   }): Promise<{ total: number; satoshis: bigint; rows: Array<Record<string, unknown>>; BEEF?: Uint8Array }>;
   reconcileChainSpends(indexer?: ChainIndexer): Promise<SpendReconciliationReport>;
+  acquireCertificate(args: CertificateAcquireArgs, origin?: string): Promise<SignedCertificate & { certificateBinary: Uint8Array }>;
+  listCertificates(args: { certifiers: string[]; types: string[]; limit?: number; offset?: number;
+    privileged?: boolean; privilegedReason?: string }, origin?: string):
+    Promise<{ totalCertificates: number; certificates: (SignedCertificate & { certificateBinary: Uint8Array })[] }>;
+  proveCertificate(args: { certificate: SignedCertificate; verifier: string; fieldsToReveal: string[];
+    privileged?: boolean; privilegedReason?: string }, origin?: string): Promise<{ keyringForVerifier: Record<string, string> }>;
+  relinquishCertificate(args: CertificateIdentity, origin?: string): Promise<{ relinquished: true }>;
   relinquishOutput(options: { basket: string; output: string; origin?: string }): Promise<{ relinquished: true }>;
   getBalanceBreakdown(basket?: string | Uint8Array | null, origin?: string, options?: { keyControlledOnly?: boolean }): Promise<{ confirmed: bigint; pending: bigint; total: bigint }>;
   getBalance(basket?: string | null, origin?: string): Promise<bigint>;

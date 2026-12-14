@@ -30,6 +30,38 @@ Existing shorter mnemonics can be imported when Bend validates the checksum
 and the underlying entropy. Older core builds return an unsupported error
 for this scheme.
 
+### BRC-52 certificates
+
+`WalletRuntime` and the desktop and browser recipes accept a
+`certificatePolicy`. The host authorizes the actual origin, operation and
+scope through this policy and ordinary wallet approval. For proof requests the
+scope includes the exact certificate identity, selected field names and
+verifier. Direct acquisition also requires an authenticated master-keyring
+revealer. Issuance requires a transport callback that authenticates the issuer
+for the current response. Both acquisition and disclosure use a current signed
+outpoint observation from the host's trusted source. The wallet uses Bend to
+validate certificate bytes and for keyring operations.
+
+The runtime atomically stores the signed BRC-52 binary, encrypted master
+envelope and authenticated revealer in the wallet store. The public results
+include `certificateBinary` alongside the BRC-100 structured record. Preserve
+the binary when exchanging certificates with an issuer that uses a different
+field order. Only verifier-encrypted wraps for authorized fields leave custody.
+An identical direct acquisition is idempotent. A storage conflict retries
+persistence without another issuer request.
+
+The extension dispatcher supports the same four methods when the wallet has a
+certificate policy. The stock extension requires host configuration for
+authentication and revocation. Requires a core build with the `certificates`
+wallet export.
+
+With that core package installed, run the offline lifecycle test with the
+independent oracle from the paired core checkout:
+
+```sh
+node test/test_certificates.mjs ../bendbsv/conformance/consumer-artifacts/certificate_oracle.mjs
+```
+
 ### Live Browser Wallet Workbench (0 Bundler, 0 Third-Party Deps)
 
 Experience BendBSV running 100% client-side in your browser with real `IndexedDB` persistence, `WebCrypto` CSPRNG, live BIP-39/BRC-75 key generation, two-wallet BRC-29 payments with Atomic BEEF SPV + Script verification, companion hardware signer modal, and BRC-77/78 messaging:
