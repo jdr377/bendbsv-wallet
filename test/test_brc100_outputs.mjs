@@ -137,6 +137,7 @@ const storedActions = Array.from({ length: 11 }, (_, index) => ({
   satoshis: 100 + index, isOutgoing: index % 2 === 0, description: 'Test action ' + index,
   labels: index % 2 === 0 ? ['sale', 'fruit'] : ['fruit'],
   version: 2, lockTime: 500 + index, inputs: [], outputs: [], trackedIndices: [],
+  referenceHex: index.toString(16).padStart(2, '0'),
 }));
 const historyStore = new MemoryCasStore(wallet.emptyWalletState(), { brc100ActionsV1: storedActions });
 const actions = (args, approval) => handleBrc100({ method: 'listActions', args }, origin, {
@@ -159,7 +160,7 @@ assert.deepEqual(first.actions[1], {
 const last = await actions({ labels: [], offset: 10, includeLabels: true });
 assert.equal(last.actions.length, 1);
 assert.equal(last.actions[0].lockTime, 510);
-assert.deepEqual(last.actions[0].labels, ['sale', 'fruit']);
+assert.deepEqual(last.actions[0].labels, ['sale', 'fruit', 'reference 0a']);
 assert.equal((await actions({ labels: ['sale', 'fruit'] })).totalActions, 11);
 assert.equal((await actions({ labels: ['sale', 'fruit'], labelQueryMode: 'all' })).totalActions, 6);
 assert.equal((await actions({ labels: ['missing'] })).totalActions, 0);
@@ -406,7 +407,7 @@ const timedActions = [
   { origin, id: '22'.repeat(32), satoshis: 200, isOutgoing: true, description: 'Timed action 2', labels: ['pay', 'reference deadbeef'], version: 2, lockTime: 102, inputs: [], outputs: [], trackedIndices: [], createdAtMs: '2000', referenceHex: refHex },
   { origin, id: '33'.repeat(32), satoshis: 300, isOutgoing: true, description: 'Timed action 3', labels: ['pay'], version: 2, lockTime: 103, inputs: [], outputs: [], trackedIndices: [], createdAtMs: '3000' },
   { origin, id: '44'.repeat(32), satoshis: 400, isOutgoing: true, description: 'Untimed action 4', labels: ['pay'], version: 2, lockTime: 104, inputs: [], outputs: [], trackedIndices: [] },
-  { origin, id: '55'.repeat(32), satoshis: 500, isOutgoing: true, description: 'Near miss action 5', labels: ['action time foo'], version: 2, lockTime: 105, inputs: [], outputs: [], trackedIndices: [], createdAtMs: '1500' },
+  { origin, id: '55'.repeat(32), satoshis: 500, isOutgoing: true, description: 'Near miss action 5', labels: ['action time foo'], version: 2, lockTime: 105, inputs: [], outputs: [], trackedIndices: [], createdAtMs: '1500', referenceHex: refHex },
 ];
 const timedStore = new MemoryCasStore(wallet.emptyWalletState(), { brc100ActionsV1: timedActions });
 const reopenActions = (args) => handleBrc100(
@@ -434,7 +435,7 @@ assert.equal(rangedHidden.actions[0].labels, undefined);
 
 const nearMiss = await reopenActions({ labels: ['action time foo'], includeLabels: true });
 assert.equal(nearMiss.totalActions, 1);
-assert.deepEqual(nearMiss.actions[0].labels, ['action time foo']);
+assert.deepEqual(nearMiss.actions[0].labels, ['action time foo', `reference ${refHex}`]);
 
 await assert.rejects(reopenActions({ labels: ['P custom'] }), { code: 1 });
 await assert.rejects(reopenActions({ labels: ['action time from 2000', 'action time to 2000'] }), { status: 'bad-argument' });
