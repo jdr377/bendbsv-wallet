@@ -85,7 +85,10 @@ export function mountReceiveWorkbench({ getNetwork, lockNetwork }) {
       proofSource: peer.proofSource,
     };
     const chain = createPeerChainProvider({ headerStore, peer: receivePeer });
-    const runtime = new WalletRuntime({ keys: wallet.keys, store: wallet.store, chain, headerStore });
+    // Local single-user workbench: button actions in this page are the
+    // user's own attended decisions, so the host supplies that explicit
+    // local approval instead of relying on any runtime default.
+    const runtime = new WalletRuntime({ keys: wallet.keys, store: wallet.store, chain, headerStore, approval: { authorize: async () => 'authorized' } });
     const reconciler = new WalletReconciler({ runtime, headerStore, peer: receivePeer });
     Object.assign(wallet, { runtime, reconciler, peer: receivePeer, headerStore, mode });
     return wallet;

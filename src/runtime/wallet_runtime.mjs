@@ -365,7 +365,10 @@ export class WalletRuntime {
     this.keys = keys;
     this.chain = chain;
     this.headerStore = headerStore ?? chain.headerStore ?? null;
-    this.approval = approval ?? { authorize: () => 'authorized' };
+    // BRC-0116-R038: permissions are never implicitly granted. A host that
+    // supplies no approval provider gets a deny-by-default provider;
+    // public operations that never call _requireApproval are unaffected.
+    this.approval = approval ?? { authorize: async () => 'denied' };
     this.entropy = entropy ?? {
       randomBytes(n) {
         const b = new Uint8Array(n);
@@ -470,7 +473,14 @@ export class WalletRuntime {
   }
 
   async _requireApproval(request) {
-    const decision = await this.approval.authorize(request);
+    let decision;
+    try {
+      decision = await this.approval.authorize(request);
+    } catch (error) {
+      // A failing approval provider is a refusal, never consent and never
+      // a raw provider error leaking past the permission gate.
+      throw new WalletError('permission-denied', `${request.action} (approval-provider-error: ${error?.message ?? error}) for ${request.origin}`);
+    }
     if (decision !== 'authorized') {
       throw new WalletError('permission-denied', `${request.action} (${decision}) for ${request.origin}`);
     }

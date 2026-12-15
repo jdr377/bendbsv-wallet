@@ -254,7 +254,7 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
 {
   const aliceKeys = createLocalKeyProvider({ identityPriv: ALICE_ID_PRIV, fundingPriv: ALICE_FUND_PRIV });
   const headerStore = new MemoryHeaderStore({ checkpoint: ANCHOR_CHECKPOINT });
-  const runtime = new WalletRuntime({
+  const runtime = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
     store: new MemoryCasStore(makeAliceInitState()),
     keys: aliceKeys,
     chain: makeChain(),
@@ -457,7 +457,7 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
   const casStore = new MemoryCasStore(makeAliceInitState());
   const chain = makeChain();
   const headerStore = new MemoryHeaderStore({ checkpoint: ANCHOR_CHECKPOINT });
-  const runtime = new WalletRuntime({
+  const runtime = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
     store: casStore,
     keys: aliceKeys,
     chain,
@@ -573,7 +573,7 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
     {
       const hs1 = new FileHeaderStore(headerFile, { checkpoint: ANCHOR_CHECKPOINT });
       assert.equal(await hs1.getHeight(), 1000n);
-      const rt1 = new WalletRuntime({
+      const rt1 = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
         store: new FileCasStore(walletFile, makeAliceInitState()),
         keys: aliceKeys,
         chain: makeChain(),
@@ -605,7 +605,7 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
       const cas2 = new FileCasStore(walletFile);
       const hs2 = new FileHeaderStore(headerFile);
       const rs2 = new FileReconcilerStore(recFile);
-      const rt2 = new WalletRuntime({ store: cas2, keys: aliceKeys, chain: makeChain(), headerStore: hs2 });
+      const rt2 = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: cas2, keys: aliceKeys, chain: makeChain(), headerStore: hs2 });
       const rec2 = new WalletReconciler({
         runtime: rt2,
         headerStore: hs2,
@@ -652,7 +652,7 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
       const cas3 = new FileCasStore(walletFile);
       const hs3 = new FileHeaderStore(headerFile);
       const rs3 = new FileReconcilerStore(recFile);
-      const rt3 = new WalletRuntime({ store: cas3, keys: aliceKeys, chain: makeChain(), headerStore: hs3 });
+      const rt3 = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: cas3, keys: aliceKeys, chain: makeChain(), headerStore: hs3 });
       const headerPeer = makeMockHeaderSync(peerHeaders);
       let tipCalls = 0;
       let statusSubscriptionClosed = false;
@@ -715,7 +715,7 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
   const fakeIdb = createFakeIndexedDB();
   const aliceKeys = createLocalKeyProvider({ identityPriv: ALICE_ID_PRIV, fundingPriv: ALICE_FUND_PRIV });
   const headerStore = new MemoryHeaderStore({ checkpoint: ANCHOR_CHECKPOINT });
-  const runtime = new WalletRuntime({
+  const runtime = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
     store: new MemoryCasStore(makeAliceInitState()),
     keys: aliceKeys,
     chain: makeChain(),
@@ -795,7 +795,7 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
 // An attached inclusion proof takes precedence even in the rejection response.
 {
   const headerStore = new MemoryHeaderStore({ checkpoint: ANCHOR_CHECKPOINT });
-  const runtime = new WalletRuntime({
+  const runtime = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
     store: new MemoryCasStore(makeAliceInitState()),
     keys: createLocalKeyProvider({ identityPriv: ALICE_ID_PRIV, fundingPriv: ALICE_FUND_PRIV }),
     chain: makeChain(), headerStore, entropy: deterministicEntropy('45'.repeat(16)),

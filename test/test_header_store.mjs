@@ -530,12 +530,12 @@ await runBackendSuite(
   const keys = createLocalKeyProvider({ identityPriv: priv });
   const chain = new MemoryChainProvider({ baseHeight: 0n, anchor: null, headers: [] });
 
-  const rtWithHeaders = new WalletRuntime({ store: new MemoryCasStore(), keys, chain, headerStore: hs });
+  const rtWithHeaders = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: new MemoryCasStore(), keys, chain, headerStore: hs });
   assert.equal(await rtWithHeaders.getHeight(), 2n);
   assert.equal(toHex(await rtWithHeaders.getHeaderForHeight(2n)), toHex(MAINNET_BLK_2));
   assert.equal(await rtWithHeaders.getHeaderForHeight(99n), null);
 
-  const rtNoHeaders = new WalletRuntime({ store: new MemoryCasStore(), keys, chain });
+  const rtNoHeaders = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: new MemoryCasStore(), keys, chain });
   await assert.rejects(
     () => rtNoHeaders.getHeight(),
     (e) => e instanceof WalletError && e.status === 'missing-dependency',

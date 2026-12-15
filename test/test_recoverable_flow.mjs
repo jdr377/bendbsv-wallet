@@ -445,7 +445,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
         peer: sim.peer,
         reconciler: { getProofPackage: (txidHex) => recRef?.getProofPackage(txidHex) ?? null },
       });
-      const runtime = new WalletRuntime({
+      const runtime = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
         store,
         keys,
         chain,
@@ -582,7 +582,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     const gapHeaders = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
     await gapHeaders.syncFrom(sim.peer.headerSync);
     const gapChain = createPeerChainProvider({ headerStore: gapHeaders, peer: sim.peer });
-    const gapRuntime = new WalletRuntime({
+    const gapRuntime = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
       store: gapStore,
       keys: createLocalKeyProvider({ identityPriv: seed.identityPriv }),
       chain: gapChain,
@@ -644,7 +644,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   await hdrs.syncFrom(sim.peer.headerSync);
   const store = new MemoryCasStore();
   const chain = createPeerChainProvider({ headerStore: hdrs, peer: sim.peer });
-  const rt = new WalletRuntime({
+  const rt = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
     store,
     keys: createLocalKeyProvider({ identityPriv: recvSeed.identityPriv }),
     chain,
@@ -666,7 +666,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   const backup = await rt.exportBackup();
   assert.equal(backup.brc29Payments.length, 1);
 
-  const freshRt = new WalletRuntime({
+  const freshRt = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
     store: new MemoryCasStore(),
     keys: createLocalKeyProvider({ identityPriv: recvSeed.identityPriv }),
     chain: createPeerChainProvider({ headerStore: hdrs, peer: sim.peer }),
@@ -710,7 +710,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     peer: sim.peer,
     reconciler: { getProofPackage: (id) => recRef?.getProofPackage(id) ?? null },
   });
-  const rt = new WalletRuntime({
+  const rt = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
     store,
     keys: createDelegatedKeyProvider(device),
     chain,
@@ -740,7 +740,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   reconciler.close();
 
   // Wipe host store, keep companion device -> restore & spend change!
-  const restoredRt = new WalletRuntime({
+  const restoredRt = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
     store: new MemoryCasStore(),
     keys: createDelegatedKeyProvider(device),
     chain: createPeerChainProvider({ headerStore: hdrs, peer: sim.peer }),
@@ -780,7 +780,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
 
   const hdrs = new MemoryHeaderStore({ checkpoint: sim.checkpoint });
   const chain = createPeerChainProvider({ headerStore: hdrs, peer: sim.peer });
-  const rt = new WalletRuntime({
+  const rt = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
     store: new MemoryCasStore(),
     keys: createLocalKeyProvider({ identityPriv: seed.identityPriv }),
     chain,
@@ -834,7 +834,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
       return signature;
     },
   };
-  const runtime = new WalletRuntime({ store, keys, chain, headerStore: hdrs, entropy: deterministicEntropy('ca'.repeat(16)) });
+  const runtime = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store, keys, chain, headerStore: hdrs, entropy: deterministicEntropy('ca'.repeat(16)) });
   const recv = await runtime.createReceiveAddress();
   const prefix = 'm4', suffix = 'brc29';
   const pub = sender.derivePublicKey({ securityLevel: 2, protocolName: '3241645161d8',
@@ -930,7 +930,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   const chain = createPeerChainProvider({ headerStore: headers, peer: sim.peer });
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bend-m4-reconcile-'));
   const filename = path.join(tmp, 'wallet.json');
-  let runtime = new WalletRuntime({ store: new FileCasStore(filename), keys, chain });
+  let runtime = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: new FileCasStore(filename), keys, chain });
   const reconciler = new WalletReconciler({ runtime, headerStore: headers, peer: sim.peer, store: new MemoryReconcilerStore() });
   let receivingReconciler;
   try {
@@ -946,11 +946,11 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     assert.deepEqual(await runtime.getBalanceBreakdown(), { confirmed: 9000n, pending: 0n, total: 9000n });
 
     const snapshot = await runtime.store.load();
-    const other = new WalletRuntime({
+    const other = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
       store: new MemoryCasStore(snapshot.stateBytes, snapshot.metadata), keys, chain,
     });
     const recipient = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '2b') });
-    const receiving = new WalletRuntime({ store: new MemoryCasStore(), keys: recipient, chain });
+    const receiving = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: new MemoryCasStore(), keys: recipient, chain });
     receivingReconciler = new WalletReconciler({
       runtime: receiving, headerStore: headers, peer: sim.peer, store: new MemoryReconcilerStore(),
     });
@@ -988,7 +988,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     await receivingReconciler.reconcileOnce({ broadcast: false });
     assert.deepEqual(await receiving.getBalanceBreakdown(), { confirmed: 5000n, pending: 0n, total: 5000n });
     sim.spendsByOutpoint.clear();
-    runtime = new WalletRuntime({ store: new FileCasStore(filename), keys, chain });
+    runtime = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: new FileCasStore(filename), keys, chain });
     assert.equal(await runtime.getBalance(), 0n);
     await assert.rejects(runtime.checkBroadcastInputs(externalPayment.signedTx, '01'.repeat(32)),
       { status: 'outpoint-not-spendable' });
@@ -1134,7 +1134,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     return response;
   };
   const chain = createPeerChainProvider({ headerStore: headers, peer: sim.peer });
-  const open = () => new WalletRuntime({ store: new FileCasStore(pathToWallet), keys, chain });
+  const open = () => new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: new FileCasStore(pathToWallet), keys, chain });
   let runtime = open();
   let stop = runtime.startProtectedPaymentMonitor({ intervalMs });
   try {
@@ -1209,7 +1209,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
       toHex(request.draftTx) === toHex(prepared.signableTransaction)), false);
     const submittedBeforeSign = sentByWallet.length;
     const initialSync = await runtime.exportProtectedSync({ references: [prepared.reference] });
-    const replica = new WalletRuntime({ store: new FileCasStore(path.join(tmp, 'independent.json')), keys, chain });
+    const replica = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: new FileCasStore(path.join(tmp, 'independent.json')), keys, chain });
     const fork = await runtime.exportBackup({ includeProtectedState: true });
     await replica.restoreBackup(fork);
     assert.equal((await replica.abortProtectedPayment(prepared.reference)).phase, 'cancelled');
@@ -1222,7 +1222,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     const signed = await runtime.signProtectedPayment({ reference: prepared.reference });
     assert.equal(signed.deadline, prepared.deadline);
     const signedSync = await runtime.exportProtectedSync({ references: [signed.reference] });
-    const newReplica = new WalletRuntime({ store: new FileCasStore(path.join(tmp, 'new-replica.json')), keys, chain });
+    const newReplica = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: new FileCasStore(path.join(tmp, 'new-replica.json')), keys, chain });
     assert.deepEqual(await newReplica.mergeProtectedSync({ envelope: signedSync }), { references: [signed.reference] });
     assert.equal(await newReplica.getBalance(), 0n);
     await replica.mergeProtectedSync({ envelope: signedSync });
@@ -1311,7 +1311,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     await assert.rejects(runtime.publishProtectedBatch({ reference: batch.reference, sendWith: [childId, '22'.repeat(32)] }),
       { status: 'invalid-format' });
     assert.equal(sentByWallet.length, batchBefore);
-    const batchReplica = new WalletRuntime({ store: new FileCasStore(path.join(tmp, 'batch-replica.json')), keys, chain });
+    const batchReplica = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: new FileCasStore(path.join(tmp, 'batch-replica.json')), keys, chain });
     await batchReplica.restoreBackup(await runtime.exportBackup({ includeProtectedState: true }));
     const concurrent = open();
     const stopConcurrent = concurrent.startProtectedPaymentMonitor({ intervalMs });
@@ -1364,7 +1364,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     stop = runtime.startProtectedPaymentMonitor({ intervalMs });
     assert.equal(Object.hasOwn(await runtime.exportBackup(), 'protectedState'), false);
     const backup = await runtime.exportBackup({ includeProtectedState: true });
-    const restored = new WalletRuntime({ store: new FileCasStore(path.join(tmp, 'restored.json')), keys, chain });
+    const restored = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: new FileCasStore(path.join(tmp, 'restored.json')), keys, chain });
     await assert.rejects(runtime.restoreBackup(backup, { force: true }), { status: 'invalid-transition' });
     await restored.restoreBackup(JSON.parse(JSON.stringify(backup)));
     const restoredSnapshot = await restored.store.load();
@@ -1381,7 +1381,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
 
     stop();
     const protectedAuthorityStore = new MemoryCasStore();
-    const fencedRuntime = (file) => new WalletRuntime({ store: new FileCasStore(file), keys, chain, protectedAuthorityStore });
+    const fencedRuntime = (file) => new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: new FileCasStore(file), keys, chain, protectedAuthorityStore });
     runtime = fencedRuntime(pathToWallet);
     stop = runtime.startProtectedPaymentMonitor({ intervalMs });
     queuedOnly = false;
@@ -1468,7 +1468,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   const recipientKeys = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '56') });
   const onwardKeys = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '57') });
   const trustSender = ({ signer }) => toHex(signer) === toHex(senderKeys.identityPub);
-  const sender = new WalletRuntime({ store: new MemoryCasStore(), keys: senderKeys, chain });
+  const sender = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: new MemoryCasStore(), keys: senderKeys, chain });
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bend-foreign-protected-'));
   const recipientFile = path.join(tmp, 'recipient.json');
   const inheritedApprovals = [];
@@ -1491,7 +1491,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     if (spendDuringOnwardSigning) sim.spendsByOutpoint.set(spendDuringOnwardSigning, 'aa'.repeat(32));
     return signed;
   } };
-  const openOnward = () => new WalletRuntime({
+  const openOnward = () => new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
     store: new MemoryCasStore(), keys: onwardCustody, chain, protectedCounterparty: trustSender,
   });
   let onward = openOnward();
@@ -1667,7 +1667,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     const sentBeforeJoin = published.length;
     assert.deepEqual((await receiver.publishProtectedBatch({ reference: extension.reference, sendWith: [joinedId] })).sendWithResults,
       [{ txidHex: joinedId, status: 'queued' }]);
-    const copy = new WalletRuntime({ store: new MemoryCasStore(), keys: recipientKeys, chain, protectedCounterparty: trustSender });
+    const copy = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: new MemoryCasStore(), keys: recipientKeys, chain, protectedCounterparty: trustSender });
     const synced = await receiver.exportProtectedSync({ references: [localRoot.reference] });
     await copy.mergeProtectedSync({ envelope: synced });
     const retained = (await receiver.store.load()).metadata.protectedBatches177[extension.reference];
@@ -1695,7 +1695,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   const chain = createPeerChainProvider({ headerStore: headers, peer: sim.peer });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bend-protected-callers-'));
   const filename = path.join(dir, 'wallet.json');
-  const open = () => new WalletRuntime({ store: new FileCasStore(filename), keys: createDelegatedKeyProvider(custody), chain });
+  const open = () => new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: new FileCasStore(filename), keys: createDelegatedKeyProvider(custody), chain });
   let runtime = open();
   let stop = runtime.startProtectedPaymentMonitor({ intervalMs: 60000 });
   const published = [];
@@ -1778,7 +1778,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   const filename = path.join(dir, 'wallet.json');
   let signCalls = 0;
   const keys = { ...custody, signInput(request) { signCalls++; return custody.signInput(request); } };
-  const open = (store = new FileCasStore(filename)) => new WalletRuntime({ store, keys, chain });
+  const open = (store = new FileCasStore(filename)) => new WalletRuntime({approval: { authorize: async () => 'authorized' },  store, keys, chain });
   let runtime = open();
   let stop = runtime.startProtectedPaymentMonitor({ intervalMs: 60000 });
   const published = [];
@@ -1983,7 +1983,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
   const chain = createPeerChainProvider({ headerStore: headers, peer: sim.peer });
   const keys = createLocalKeyProvider({ identityPriv: fromHex('00'.repeat(31) + '65') });
   const store = new MemoryCasStore();
-  const runtime = new WalletRuntime({ store, keys, chain });
+  const runtime = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store, keys, chain });
   const [late, live, drained] = await Promise.all([
     runtime.createReceiveAddress({ expiresAt: 1, label: 'invoice', amount: 800 }),
     runtime.createReceiveAddress({ expiresAt: 1 }),
@@ -2062,7 +2062,7 @@ function createSimChain({ policySatPerKb = 100, policyMinOutput = 1n } = {}) {
     assert.deepEqual((await rec.deepScanRange()).map(({ index }) => index), [drained.index]);
     const backup = await runtime.exportBackup();
     const restoredStore = new MemoryCasStore();
-    const restored = new WalletRuntime({ store: restoredStore, keys, chain });
+    const restored = new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: restoredStore, keys, chain });
     await restored.restoreBackup(backup);
     const invoice = (await restored.listReceiveAddresses()).find(({ index }) => index === late.index);
     assert.equal(invoice.amount, 800);

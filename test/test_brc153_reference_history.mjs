@@ -62,7 +62,7 @@ const origin = 'https://app.example';
     },
   ];
   const store = new MemoryCasStore(walletCore.emptyWalletState(), { brc100ActionsV1: seeded });
-  const list = (args) => new WalletRuntime({ store, keys: {}, chain: {} })
+  const list = (args) => new WalletRuntime({approval: { authorize: async () => 'authorized' },  store, keys: {}, chain: {} })
     .listActions({ origin, labels: [], ...args });
 
   // Forged/duplicate reference labels are replaced by exactly one

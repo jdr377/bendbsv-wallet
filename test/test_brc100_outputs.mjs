@@ -11,7 +11,7 @@ const output = {
   basket: bytes('mybasket'), tags: [bytes('receipt')], status: 'unspent',
 };
 state.outputs.push(output, { ...output, vout: 3, status: 'spent' });
-const runtime = new WalletRuntime({
+const runtime = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
   store: new MemoryCasStore(wallet.encodeWalletState(state)),
   keys: {},
   chain: {},
@@ -42,7 +42,7 @@ assert.deepEqual(await handleBrc100({
 const eleven = wallet.emptyWalletState();
 for (let vout = 0; vout < 11; ++vout) eleven.outputs.push({ ...output, vout });
 const identity = '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
-const appWallet = new WalletRuntime({
+const appWallet = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
   store: new MemoryCasStore(wallet.encodeWalletState(eleven)),
   keys: { identityPub: Uint8Array.from(Buffer.from(identity, 'hex')) },
   chain: {},
@@ -104,7 +104,7 @@ const evidenceChain = {
     return { mode, baseHeight: 1000n, anchor: { height: 1000n, id: anchorId }, headers: [header] };
   },
 };
-const queryEvidence = (chain = evidenceChain, options = {}, approval) => {
+const queryEvidence = (chain = evidenceChain, options = {}, approval = { authorize: async () => 'authorized' }) => {
   const reopened = new WalletRuntime({ store: minedStore, keys: {}, chain, approval });
   return handleBrc100({ method: 'listOutputs', args: {
     basket: 'mybasket', include: 'entire transactions', limit: 1, ...options,
@@ -140,10 +140,10 @@ const storedActions = Array.from({ length: 11 }, (_, index) => ({
   referenceHex: index.toString(16).padStart(2, '0'),
 }));
 const historyStore = new MemoryCasStore(wallet.emptyWalletState(), { brc100ActionsV1: storedActions });
-const actions = (args, approval) => handleBrc100({ method: 'listActions', args }, origin, {
+const actions = (args, approval = { authorize: async () => 'authorized' }) => handleBrc100({ method: 'listActions', args }, origin, {
   ...context, getAuthorizedWallet: () => new WalletRuntime({ store: historyStore, keys: {}, chain: {}, approval }),
 });
-const corrupt = new WalletRuntime({
+const corrupt = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
   store: new MemoryCasStore(wallet.emptyWalletState(), {
     brc100ActionsV1: [{ ...storedActions[0], description: 'bad' }],
   }),
@@ -186,7 +186,7 @@ const longLabels = Array.from({ length: 24 }, (_, i) => ('label' + i).padEnd(295
 const large = new MemoryCasStore(wallet.emptyWalletState(), {
   brc100ActionsV1: storedActions.map(row => ({ ...row, labels: row.labels.concat(longLabels) })),
 });
-const across = await new WalletRuntime({ store: large, keys: {}, chain: {} }).listActions({
+const across = await new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: large, keys: {}, chain: {} }).listActions({
   origin, labels: ['sale'], offset: 2, limit: 2,
 });
 assert.equal(across.totalActions, 6);
@@ -305,7 +305,7 @@ balState.outputs.push(
   { ...output, vout: 0, satoshis: 17n, basket: bytes('savings'), tags: [bytes('receipt')], status: 'unspent' },
   { ...output, vout: 1, satoshis: 99n, basket: bytes('savings'), tags: [bytes('receipt')], status: 'spent' },
 );
-const balRuntime = new WalletRuntime({
+const balRuntime = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
   store: new MemoryCasStore(wallet.encodeWalletState(balState)),
   keys: {},
   chain: {},
@@ -341,7 +341,7 @@ bigBalState.outputs.push(
   { ...output, vout: 0, satoshis: 3000000000n, basket: bytes('savings'), status: 'unspent' },
   { ...output, vout: 1, satoshis: 2000000000n, basket: bytes('savings'), status: 'unspent' },
 );
-const bigBalRuntime = new WalletRuntime({
+const bigBalRuntime = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
   store: new MemoryCasStore(wallet.encodeWalletState(bigBalState)),
   keys: {},
   chain: {},
@@ -375,7 +375,7 @@ const idTagStore = new MemoryCasStore(wallet.encodeWalletState(idTagState));
 const reopenOutputs = (args) => handleBrc100(
   { method: 'listOutputs', args },
   origin,
-  { ...context, getAuthorizedWallet: (site) => site === origin ? new WalletRuntime({ store: idTagStore, keys: {}, chain: {} }) : null },
+  { ...context, getAuthorizedWallet: (site) => site === origin ? new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: idTagStore, keys: {}, chain: {} }) : null },
 );
 const idMatch = await reopenOutputs({ basket: 'savings', tags: ['ID:abc123'], tagQueryMode: 'all', includeTags: true });
 assert.equal(idMatch.totalOutputs, 1);
@@ -413,7 +413,7 @@ const timedStore = new MemoryCasStore(wallet.emptyWalletState(), { brc100Actions
 const reopenActions = (args) => handleBrc100(
   { method: 'listActions', args },
   origin,
-  { ...context, getAuthorizedWallet: (site) => site === origin ? new WalletRuntime({ store: timedStore, keys: {}, chain: {} }) : null },
+  { ...context, getAuthorizedWallet: (site) => site === origin ? new WalletRuntime({approval: { authorize: async () => 'authorized' },  store: timedStore, keys: {}, chain: {} }) : null },
 );
 const ranged = await reopenActions({
   labels: ['action time from 1000', 'action time to 3000', 'pay'],

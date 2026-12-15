@@ -68,7 +68,7 @@ assert.equal(ext170.tip.height, 170n);
 assert.equal(toHex(ext170.tip.cumulativeWork), '000000000000000000000000000000000000000000000000000000ab00ab00ab');
 
 const dummyPriv = new Uint8Array(32); dummyPriv[31] = 1;
-const runtime = new WalletRuntime({
+const runtime = new WalletRuntime({approval: { authorize: async () => 'authorized' }, 
   store: new MemoryCasStore(),
   keys: createLocalKeyProvider({ identityPriv: dummyPriv }),
   chain: new MemoryChainProvider({ baseHeight: 0n, anchor: null, headers: [] }),
