@@ -247,11 +247,19 @@ function projectAction(record, tracked, noSend, options, unsigned = false) {
     status: unsigned ? 'unsigned' : confirmed ? 'completed' : noSend.has(record.id) ? 'nosend' : 'unproven',
   };
   if (options.includeLabels) {
-    let projected = [...labels];
-    if (record.referenceHex) {
-      projected = projected.filter(l => !l.startsWith('reference '));
-      projected.push(`reference ${record.referenceHex}`);
+    // BRC-153: every returned action carries exactly one wallet-authored
+    // `reference <lowercase hex>` label derived from its stable stored
+    // reference. Never fabricate one from the txid or ordinary labels:
+    // a selected action without a valid supplied reference fails the
+    // whole listing (unselected rows never reach this projection).
+    const referenceHex = typeof record.referenceHex === 'string' ? record.referenceHex.toLowerCase() : '';
+    if (!/^(?:[0-9a-f]{2})+$/.test(referenceHex)) {
+      throw new WalletError('missing-reference',
+        'listActions with includeLabels requires a supplied stable action reference for every returned action');
     }
+    let projected = [...labels];
+    projected = projected.filter(l => !l.startsWith('reference '));
+    projected.push(`reference ${referenceHex}`);
     if (options.timeFilterActive && record.createdAtMs != null) {
       const timeLabel = `action time ${record.createdAtMs}`;
       if (!projected.includes(timeLabel)) projected.push(timeLabel);
