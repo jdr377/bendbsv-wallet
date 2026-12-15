@@ -43,6 +43,11 @@ export function base58Decode(str) {
   if (typeof str !== 'string' || str.length === 0) {
     throw new WalletError('invalid-format', 'Base58 string must be non-empty');
   }
+  // Host-side bound before BigInt radix work (generic helper; the P2PKH
+  // paths below are bounded to 35 chars inside Bend).
+  if (str.length > 4096) {
+    throw new WalletError('invalid-format', 'Base58 string too long');
+  }
   let zeros = 0;
   while (zeros < str.length && str[zeros] === '1') zeros += 1;
   let value = 0n;
@@ -107,44 +112,65 @@ export function base58CheckDecode(str) {
   };
 }
 
+// P2PKH address conversion (W6-D, bsv-av1e.30) runs through the checked
+// Bend codec in @bendbsv/core/consumer; this module keeps only host-side
+// argument checks, error presentation, and display/storage concerns. The
+// generic host Base58Check helpers above remain for non-P2PKH payloads
+// (BIP32 extended keys in root_keys.mjs), which have no consumer decoder.
+function bendAddressFn(name) {
+  const fn = consumer[name];
+  if (typeof fn !== 'function') {
+    throw new WalletError('unsupported',
+      `installed @bendbsv/core lacks Bend BRC-16 address conversion (${name}); rebuild the core package`);
+  }
+  return fn;
+}
+
+const ADDRESS_ERROR_MESSAGES = Object.freeze({
+  'address-bad-checksum': 'Base58Check checksum mismatch',
+  'address-wrong-version': 'unsupported P2PKH address version byte',
+  'address-network-mismatch': 'address network does not match requested network',
+  'too-long': 'P2PKH address exceeds 35 characters',
+  'invalid-format': 'invalid P2PKH address',
+  'script-invalid': 'not a canonical P2PKH locking script',
+});
+
+function throwAddressError(result, label) {
+  throw new WalletError(result?.status ?? 'runtime-failed',
+    ADDRESS_ERROR_MESSAGES[result?.status] ?? label);
+}
+
 /**
  * Encode a 33-byte (or 65-byte) SEC public key as a P2PKH Base58Check address.
  */
 export function pubKeyToP2pkhAddress(pubKeyBytes, network = 'mainnet') {
-  const versionByte = NETWORK_VERSION_BYTES[network];
-  if (versionByte === undefined) {
+  if (NETWORK_VERSION_BYTES[network] === undefined) {
     throw new WalletError('bad-argument', `unsupported network '${network}'`);
   }
   if (!(pubKeyBytes instanceof Uint8Array) || (pubKeyBytes.length !== 33 && pubKeyBytes.length !== 65)) {
     throw new WalletError('bad-argument', 'pubKeyBytes must be 33- or 65-byte SEC public key');
   }
   const pkh = unwrap(consumer.hash160(pubKeyBytes), 'hash160(pubKey)').digest;
-  return base58CheckEncode(versionByte, pkh);
+  const res = bendAddressFn('p2pkhAddressEncode')(pkh, network);
+  if (!res || res.status !== 'ok') throwAddressError(res, 'p2pkhAddressEncode(pubKey)');
+  return res.address;
 }
 
 /**
  * Decode a Base58Check P2PKH address into a canonical BRC-16 P2PKH locking script via @bendbsv/core.
  */
 export function p2pkhAddressToLockingScript(address, { network = null } = {}) {
-  const decoded = base58CheckDecode(address);
-  if (decoded.payload.length !== 20) {
-    throw new WalletError('invalid-format', `P2PKH address payload must be 20 bytes, got ${decoded.payload.length}`);
+  if (network !== null && NETWORK_VERSION_BYTES[network] === undefined) {
+    throw new WalletError('bad-argument', `unsupported network '${network}'`);
   }
-  let detectedNetwork = null;
-  if (decoded.versionByte === NETWORK_VERSION_BYTES.mainnet) detectedNetwork = 'mainnet';
-  else if (decoded.versionByte === NETWORK_VERSION_BYTES.testnet) detectedNetwork = 'testnet';
-  else {
-    throw new WalletError('unsupported', `unsupported P2PKH address version byte 0x${decoded.versionByte.toString(16)}`);
-  }
-  if (network && detectedNetwork !== network) {
-    throw new WalletError('invalid-format', `address network '${detectedNetwork}' does not match expected '${network}'`);
-  }
-  const lockingScript = unwrap(consumer.p2pkhLockScript(decoded.payload), 'p2pkhLockScript(address)').script;
+  const decode = bendAddressFn('p2pkhAddressDecode');
+  const res = network === null ? decode(address) : decode(address, network);
+  if (!res || res.status !== 'ok') throwAddressError(res, 'p2pkhAddressDecode(address)');
   return {
     address,
-    network: detectedNetwork,
-    pubKeyHash: decoded.payload,
-    lockingScript,
+    network: res.network,
+    pubKeyHash: res.pubKeyHash,
+    lockingScript: res.lockingScript,
   };
 }
 
@@ -152,22 +178,18 @@ export function p2pkhAddressToLockingScript(address, { network = null } = {}) {
  * Extract P2PKH address from a canonical 25-byte BRC-16 P2PKH locking script, or null if non-P2PKH.
  */
 export function lockingScriptToP2pkhAddress(lockingScript, network = 'mainnet') {
-  const versionByte = NETWORK_VERSION_BYTES[network];
-  if (versionByte === undefined) {
+  if (NETWORK_VERSION_BYTES[network] === undefined) {
     throw new WalletError('bad-argument', `unsupported network '${network}'`);
   }
-  if (
-    !(lockingScript instanceof Uint8Array) ||
-    lockingScript.length !== 25 ||
-    lockingScript[0] !== 0x76 ||
-    lockingScript[1] !== 0xa9 ||
-    lockingScript[2] !== 0x14 ||
-    lockingScript[23] !== 0x88 ||
-    lockingScript[24] !== 0xac
-  ) {
+  if (!(lockingScript instanceof Uint8Array)) {
     return null;
   }
-  return base58CheckEncode(versionByte, lockingScript.subarray(3, 23));
+  const res = bendAddressFn('p2pkhLockingScriptToAddress')(lockingScript, network);
+  if (res && res.status === 'ok') return res.address;
+  // Bend recognition decides canonicality; non-P2PKH scripts stay null on
+  // this host path, every other failure is a typed WalletError.
+  if (res && res.status === 'script-invalid') return null;
+  throwAddressError(res, 'p2pkhLockingScriptToAddress(script)');
 }
 
 /**
