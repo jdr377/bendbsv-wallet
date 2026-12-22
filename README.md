@@ -89,6 +89,14 @@ See [native-c/README.md](native-c/README.md) for the pure C99 reference wallet s
 
 This kit inherits all protocol guarantees, resource bounds, and target limits from the installed `@bendbsv/core/capabilities.json` / `libbendbsv` release. Callers choosing custom adapters remain responsible for authenticated block-header anchors, CSPRNG entropy, secure key storage, and backup/recovery UX.
 
+### Local Store & Platform Limits
+
+- **Installed core verification:** `npm run check:core` verifies every file under `node_modules/@bendbsv/core` against [`core-package-pin.json`](core-package-pin.json). `npm run test:installed` runs the pin check, core wallet tests (including approval and BRC-16 address controls), and the consolidated BRC-155 receive/store/gap suites offline without any patch loader.
+- **`FileCasStore` writer exclusion:** Single-writer exclusion uses a permanent `<store>.lockdb` SQLite sidecar (`BEGIN EXCLUSIVE`, kernel-arbitrated POSIX `fcntl` on Linux/macOS and `LockFileEx` on Windows). It requires Node with `node:sqlite` (`>= 22.5`; exercised on Node `22.23.5` on Linux/WSL2 and Windows/NTFS). Hosts without `node:sqlite` fail closed with `STORE_LOCK_UNSUPPORTED` rather than falling back to an unaware lock scheme.
+- **Supported deployment topology:** One local wallet directory on a local filesystem, one durable writer process at a time. Shared network filesystems (NFS/SMB) and cross-device writers sharing one identity are unsupported.
+- **Crash and corrupt-lock recovery:** Process death (`SIGKILL` / abrupt exit) releases the kernel lock automatically. A corrupt `<store>.lockdb` fails closed with its bytes untouched; offline manual recovery requires stopping all writers, confirming none are live, and removing `<store>.lockdb` (and any SQLite sidecars).
+- **Acceptance scope boundary:** Current acceptance is **offline installed acceptance only**. No power-loss durability claim, live-wallet / mainnet broadcast claim, or browser production qualification claim is made.
+
 
 ## Local mainnet header archive
 

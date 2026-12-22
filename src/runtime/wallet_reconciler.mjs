@@ -3,7 +3,9 @@ import * as wallet from '@bendbsv/core/wallet';
 import { WalletError } from './wallet_runtime.mjs';
 import { buildMinedAtomicBeef } from './atomic_beef.mjs';
 import { bytesToHex, hexToBytes } from './header_store.mjs';
-import { notifyDiscovery, outpointKey } from './derivation_registry.mjs';
+import {
+  notifyDiscovery, outpointKey, readRegistryFromMetadata, writeRegistryToMetadata,
+} from './derivation_registry.mjs';
 
 const VALID_STATUSES = new Set([
   'unsigned', 'nosend', 'nonfinal', 'sending', 'unproven', 'completed', 'failed',
@@ -70,6 +72,97 @@ function readBumpBlockHeight(bumpBytes) {
   }
   if (bumpBytes.length < 9) return null;
   return dv.getBigUint64(1, true);
+}
+
+const RECEIVE_STATE_ATTEMPTS = 4;
+const receiveText = new TextEncoder();
+
+function receiptOutpointBytes(point) {
+  return receiveText.encode(point);
+}
+
+function receiptEntriesInOrder(registry) {
+  return registry.receiveEntries.slice().sort((a, b) => a.index - b.index);
+}
+
+// Outpoints the wallet still holds value for. Spent or chain-spent rows are
+// drained and must not keep an address watched forever.
+function spendableOutpoints(stateBytes) {
+  return new Set(wallet.decodeWalletState(stateBytes).outputs
+    .filter((row) => row.status !== 'spent' && !row.chainSpend)
+    .map((row) => outpointKey(row.txid, row.vout)));
+}
+
+// Project the host registry into the BRC-155 receipt state consumed by the
+// pure Bend transitions. Address, key, timestamps and invoice metadata stay
+// host-side keyed by stable index; only {nextIndex, index, active, seen}
+// crosses. Unknown statuses, malformed clock fields or a counter that does
+// not cover every entry are explicit pre-existing-store errors rather than
+// silent defaults.
+function receiveReceiptState(registry) {
+  const entries = receiptEntriesInOrder(registry)
+    .map((entry) => {
+      if (!Number.isSafeInteger(entry.index) || entry.index < 0) {
+        throw new WalletError('invalid-format', 'receive entry index must be a non-negative integer');
+      }
+      if (entry.status !== 'active' && entry.status !== 'pruned') {
+        throw new WalletError('invalid-format', `unknown receive entry status at index ${entry.index}`);
+      }
+      if (!Array.isArray(entry.seen) || entry.seen.some((point) => typeof point !== 'string')) {
+        throw new WalletError('invalid-format', `invalid seen marks at receive index ${entry.index}`);
+      }
+      if (!Number.isSafeInteger(entry.createdAt) ||
+          (entry.expiresAt != null && !Number.isSafeInteger(entry.expiresAt))) {
+        throw new WalletError('invalid-format', `invalid clock metadata at receive index ${entry.index}`);
+      }
+      return {
+        index: BigInt(entry.index),
+        active: entry.status === 'active',
+        seen: entry.seen.map(receiptOutpointBytes),
+      };
+    });
+  if (!Number.isSafeInteger(registry.nextReceiveIndex) || registry.nextReceiveIndex < 0) {
+    throw new WalletError('invalid-format', 'nextReceiveIndex must be a non-negative safe integer');
+  }
+  const nextIndex = BigInt(registry.nextReceiveIndex);
+  if (entries.some((entry, i) => entry.index >= nextIndex ||
+      (i > 0 && entries[i - 1].index === entry.index))) {
+    throw new WalletError('invalid-format', 'receive entries must be unique and below nextReceiveIndex');
+  }
+  const state = wallet.receiptStateBytes({ nextIndex, entries });
+  if (!state) throw new WalletError('invalid-format', 'cannot encode receive receipt state');
+  return state;
+}
+
+// Apply the Bend result back onto the registry. For prune/deep-resurrect the
+// only decision output is the active flag; index set, counter and seen marks
+// must be preserved exactly or the projection would lose information.
+function applyReceiveReceiptState(registry, state) {
+  const decoded = wallet.decodeReceiptState(state);
+  if (decoded.nextIndex !== BigInt(registry.nextReceiveIndex ?? 0)) {
+    throw new WalletError('invalid-format', 'receipt transition changed the address counter');
+  }
+  const rows = new Map(decoded.entries.map((entry) => [entry.index.toString(), entry]));
+  if (rows.size !== decoded.entries.length || rows.size !== registry.receiveEntries.length) {
+    throw new WalletError('invalid-format', 'receipt transition changed the entry set');
+  }
+  const pruned = [];
+  const reactivated = [];
+  for (const entry of registry.receiveEntries) {
+    const row = rows.get(String(entry.index));
+    if (!row) throw new WalletError('invalid-format', 'receipt transition dropped an address index');
+    const seen = entry.seen.map(receiptOutpointBytes);
+    if (row.seen.length !== seen.length || row.seen.some((point, i) =>
+      point.length !== seen[i].length || point.some((byte, j) => byte !== seen[i][j]))) {
+      throw new WalletError('invalid-format', 'receipt transition changed seen marks');
+    }
+    const status = row.active ? 'active' : 'pruned';
+    if (entry.status === status) continue;
+    if (status === 'pruned') pruned.push(entry.index);
+    else reactivated.push(entry.index);
+    entry.status = status;
+  }
+  return { changed: pruned.length > 0 || reactivated.length > 0, pruned, reactivated };
 }
 
 function cloneAction(rec) {
@@ -180,6 +273,10 @@ export class WalletReconciler {
     store = new MemoryReconcilerStore(),
     spvFlags = 25,
     scriptWork = 4096,
+    // Test-only seam: wrap the generated @bendbsv/core/wallet receive
+    // operations to record or alter their results. Production callers must
+    // leave this at the real module; the runtime never bypasses it on error.
+    receiveBridge = wallet,
   }) {
     if (!runtime || !headerStore) {
       throw new WalletError('bad-argument', 'WalletReconciler requires { runtime, headerStore }');
@@ -190,6 +287,7 @@ export class WalletReconciler {
     this.store = store;
     this.spvFlags = spvFlags;
     this.scriptWork = scriptWork;
+    this.receiveBridge = receiveBridge;
 
     this._loaded = false;
     /** @type {Map<string, ReturnType<typeof cloneAction>>} */
@@ -647,6 +745,8 @@ export class WalletReconciler {
   }
 
   // Called by the host when its proof monitor knows a receipt must be retried.
+  // The seen-mark reversal is the pure Bend op 60 transition; the host only
+  // persists its result. Status is left to the discovery/prune decisions.
   unsee(index, outpoint) {
     const match = typeof outpoint === 'string' && /^([0-9a-f]{64})\.(0|[1-9][0-9]*)$/i.exec(outpoint);
     if (!Number.isSafeInteger(index) || index < 0 || !match || !isReceiveOutpoint(match[1], Number(match[2]))) {
@@ -655,12 +755,41 @@ export class WalletReconciler {
     const key = outpointKey(match[1], Number(match[2]));
     return this._withLock(async () => {
       const snapshot = await this.runtime.store.load();
-      return this.runtime._updateReceiveEntry(snapshot, index, (entry) => {
-        if (!entry.seen.includes(key)) return false;
-        entry.seen = entry.seen.filter((point) => point !== key);
-        entry.status = 'active';
-        return true;
+      const registry = readRegistryFromMetadata(snapshot.metadata, this.runtime._registryDefaults());
+      const entry = registry.receiveEntries.find((row) => row.index === index);
+      if (!entry || !entry.seen.includes(key)) return false;
+      const expected = entry.seen.filter((point) => point !== key);
+      const state = receiveReceiptState(registry);
+      const result = this.receiveBridge.receiveUnsee({
+        state, index: BigInt(index), outpoint: receiveText.encode(key),
       });
+      if (result.status !== 'ok') throw new WalletError(result.status, 'receiveUnsee');
+      const decoded = wallet.decodeReceiptState(result.state);
+      if (decoded.nextIndex !== BigInt(registry.nextReceiveIndex ?? 0) ||
+          decoded.entries.length !== registry.receiveEntries.length) {
+        throw new WalletError('invalid-format', 'unsee transition changed the address set');
+      }
+      const rows = new Map(decoded.entries.map((row) => [row.index.toString(), row]));
+      const wantedBytes = expected.map((point) => receiveText.encode(point));
+      for (const row of registry.receiveEntries) {
+        const next = rows.get(String(row.index));
+        if (!next) throw new WalletError('invalid-format', 'unsee transition dropped an address index');
+        // The selected entry may be reactivated by op 60; every other entry
+        // must keep its exact active flag.
+        if (row.index !== index && next.active !== (row.status === 'active')) {
+          throw new WalletError('invalid-format', 'unsee transition changed an unrelated active flag');
+        }
+        const wanted = row.index === index ? wantedBytes : row.seen.map((point) => receiveText.encode(point));
+        if (next.seen.length !== wanted.length || next.seen.some((point, i) =>
+          point.length !== wanted[i].length || point.some((byte, j) => byte !== wanted[i][j]))) {
+          throw new WalletError('invalid-format', 'unsee transition changed unrelated seen marks');
+        }
+      }
+      entry.seen = expected;
+      entry.status = rows.get(String(index)).active ? 'active' : 'pruned';
+      await this.runtime.store.commitCas(snapshot.version, snapshot.stateBytes, [],
+        writeRegistryToMetadata(snapshot.metadata, registry));
+      return true;
     });
   }
 
@@ -677,14 +806,18 @@ export class WalletReconciler {
     }
     const unique = new Map(rows.map(({ txidHex, vout }) => [outpointKey(txidHex, vout), { txidHex, vout }]));
     const utxos = [...unique.values()];
-    if (!indexer.getSpends || !utxos.length) return { utxos, skippedSpent: 0 };
+    if (!indexer.getSpends || !utxos.length) return { utxos, skippedSpent: 0, spentOutpoints: [] };
     const live = [];
+    const spentOutpoints = [];
     for (let start = 0; start < utxos.length; start += 64) {
       const batch = utxos.slice(start, start + 64);
       const reports = await this.runtime._checkSpends(batch.map(({ txidHex, vout }) => ({ txid: hexToBytes(txidHex), vout })), indexer);
-      live.push(...batch.filter((_, index) => !reports[index].spent));
+      batch.forEach((utxo, index) => {
+        if (reports[index].spent) spentOutpoints.push(outpointKey(utxo.txidHex, utxo.vout));
+        else live.push(utxo);
+      });
     }
-    return { utxos: live, skippedSpent: utxos.length - live.length };
+    return { utxos: live, skippedSpent: utxos.length - live.length, spentOutpoints };
   }
 
   async _walkReceiveAddresses(mode, { origin, onError, onProgress, pruneAgeMs, intervalMs } = {}) {
@@ -695,23 +828,21 @@ export class WalletReconciler {
     }
 
     await this.runtime.refreshChainEvidence();
+    // BRC-155 "older than"/"past": strict comparisons, matching
+    // receive_discovery.is_stale. Equality is not stale.
     const now = Date.now();
-    const stale = (entry) => now - entry.createdAt >= pruneAgeMs || (entry.expiresAt != null && now >= entry.expiresAt);
-    const entries = mode === 'deepScan' ? await this.deepScanRange() : (await this.runtime.listReceiveAddresses())
-      .filter((entry) => entry.status === 'active' && (mode !== 'prune' || stale(entry)));
+    const stale = (entry) => now > entry.createdAt + pruneAgeMs ||
+      (entry.expiresAt != null && now > entry.expiresAt);
+    if (mode === 'prune') return this._pruneReceipts(report, { origin, onError, onProgress, stale });
+    if (mode === 'deepScan') return this._deepScanReceipts(report, { origin, onError, onProgress, intervalMs });
+
+    const entries = (await this.runtime.listReceiveAddresses()).filter((entry) => entry.status === 'active');
     const initial = await this.runtime.store.load();
     const tracked = new Set(wallet.decodeWalletState(initial.stateBytes).outputs.map((row) => outpointKey(row.txid, row.vout)));
-    let lastScanAt = null;
 
     for (const entry of entries) {
       const { address, index } = entry;
       await notifyDiscovery(onProgress, { address, index });
-      if (mode === 'deepScan' && lastScanAt !== null) {
-        const remaining = intervalMs - (Date.now() - lastScanAt);
-        if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
-      }
-      const snapshot = mode === 'prune' ? await this.runtime.store.load() : null;
-      lastScanAt = Date.now();
       const reportError = async (error) => {
         const failure = { address, index, error: errorMessage(error) };
         report.errors.push(failure);
@@ -721,19 +852,9 @@ export class WalletReconciler {
       try {
         const { utxos, skippedSpent } = await this._scanReceiveAddress(address);
         report.skippedSpent += skippedSpent;
-        if (mode === 'prune' && !utxos.length) {
-          const retired = await this.runtime._updateReceiveEntry(snapshot, index, (current) => {
-            if (current.status !== 'active' || current.address !== address || !stale(current)) return false;
-            current.status = 'pruned';
-            return true;
-          });
-          if (retired) report.pruned.push(index);
-          continue;
-        }
-
         for (const utxo of utxos) {
           const point = outpointKey(utxo.txidHex, utxo.vout);
-          if (mode !== 'deepScan' && tracked.has(point) && entry.seen.includes(point)) continue;
+          if (tracked.has(point) && entry.seen.includes(point)) continue;
           let item;
           try {
             item = await this._internalizeReceiveHint(entry, utxo, origin);
@@ -744,15 +865,7 @@ export class WalletReconciler {
           if (!item) continue;
           tracked.add(point);
           report.discovered.push(item);
-          if (mode === 'deepScan' && !report.reactivated.includes(index)) report.reactivated.push(index);
-          this._emit({
-            type: item.blockHeight === null ? 'inbound-pending' : 'inbound-confirmed',
-            txidHex: item.txidHex,
-            previousStatus: null,
-            status: item.blockHeight === null ? 'unproven' : 'completed',
-            blockHeight: item.blockHeight,
-            detail: 'internalized ' + item.satoshis + ' sats to ' + address + ' (index ' + index + ')',
-          });
+          this._emitInternalized(item, entry);
         }
       } catch (error) {
         await reportError(error);
@@ -761,7 +874,214 @@ export class WalletReconciler {
     return report;
   }
 
-  async _internalizeReceiveHint(entry, utxo, origin) {
+  _emitInternalized(item, entry) {
+    this._emit({
+      type: item.blockHeight === null ? 'inbound-pending' : 'inbound-confirmed',
+      txidHex: item.txidHex,
+      previousStatus: null,
+      status: item.blockHeight === null ? 'unproven' : 'completed',
+      blockHeight: item.blockHeight,
+      detail: 'internalized ' + item.satoshis + ' sats to ' + entry.address + ' (index ' + entry.index + ')',
+    });
+  }
+
+  // BRC-155 prune: fresh-scan stale active entries, absorb live UTXOs first,
+  // then let the pure Bend prune decide which entries retire. The host only
+  // supplies staleness (clock), funded flags (untrusted scan) and the durable
+  // ingestion outcome; it never flips status itself.
+  async _pruneReceipts(report, { origin, onError, onProgress, stale }) {
+    const initial = await this.runtime.store.load();
+    const registry = readRegistryFromMetadata(initial.metadata, this.runtime._registryDefaults());
+    const targets = registry.receiveEntries
+      .filter((entry) => entry.status === 'active' && stale(entry))
+      .sort((a, b) => a.index - b.index);
+    const scan = new Map();
+    for (const entry of targets) {
+      await notifyDiscovery(onProgress, { address: entry.address, index: entry.index });
+      try {
+        const { utxos, skippedSpent, spentOutpoints } = await this._scanReceiveAddress(entry.address);
+        report.skippedSpent += skippedSpent;
+        scan.set(entry.index, { address: entry.address, utxos, spentOutpoints });
+      } catch (error) {
+        scan.set(entry.index, { address: entry.address, error });
+        const failure = { address: entry.address, index: entry.index, error: errorMessage(error) };
+        report.errors.push(failure);
+        await notifyDiscovery(onError, failure);
+      }
+    }
+
+    let ingestion = 2;
+    const tracked = new Set(wallet.decodeWalletState(initial.stateBytes).outputs
+      .map((row) => outpointKey(row.txid, row.vout)));
+    for (const entry of targets) {
+      const found = scan.get(entry.index);
+      if (!found || found.error || !found.utxos.length) continue;
+      for (const utxo of found.utxos) {
+        const point = outpointKey(utxo.txidHex, utxo.vout);
+        if (tracked.has(point) && entry.seen.includes(point)) continue;
+        try {
+          const item = await this._internalizeReceiveHint(entry, utxo, origin);
+          if (!item) {
+            ingestion = 0;
+            continue;
+          }
+          tracked.add(point);
+          report.discovered.push(item);
+          this._emitInternalized(item, entry);
+        } catch (error) {
+          ingestion = error?.code === 'CAS_CONFLICT' ? 1 : 0;
+          const failure = { address: entry.address, index: entry.index, error: errorMessage(error) };
+          report.errors.push(failure);
+          await notifyDiscovery(onError, failure);
+        }
+      }
+    }
+
+    const outcome = await this._commitReceiveReceipts((current, snapshot) => {
+      const ordered = receiptEntriesInOrder(current);
+      const staleFlags = new Uint8Array(ordered.length);
+      const fundedFlags = new Uint8Array(ordered.length);
+      const spendable = spendableOutpoints(snapshot.stateBytes);
+      ordered.forEach((entry, i) => {
+        const found = scan.get(entry.index);
+        // Absent fresh evidence is presented as not stale: Bend can never
+        // retire an address on an unscanned or failed-scanned entry.
+        if (entry.status !== 'active' || !found || found.error || !stale(entry)) return;
+        // The scan was positional against the entry seen at walk start. If a
+        // competing writer replaced the identity at this index, its evidence
+        // does not describe the current entry.
+        if (found.address !== entry.address) return;
+        staleFlags[i] = 1;
+        // A durable credit from an earlier interrupted pass is evidence that
+        // survives reopen: never retire an address that still holds value,
+        // even if the untrusted hint now reports it empty.
+        const absorbed = Array.isArray(entry.seen) && entry.seen.some((point) =>
+          spendable.has(point) && !found.spentOutpoints.includes(point));
+        fundedFlags[i] = found.utxos.length || absorbed ? 1 : 0;
+      });
+      const state = receiveReceiptState(current);
+      const result = this.receiveBridge.receivePrune({ state, staleFlags, fundedFlags, ingestion });
+      if (result.status !== 'ok') throw new WalletError(result.status, 'receivePrune');
+      return applyReceiveReceiptState(current, result.state);
+    });
+    report.pruned.push(...outcome.pruned.sort((a, b) => a - b));
+    return report;
+  }
+
+  // BRC-155 deep scan: one Bend decision per pruned entry. Resurrection is
+  // granted only for a funded entry whose ingestion is durable; a failed
+  // internalize still runs the decision and must leave the entry pruned.
+  async _deepScanReceipts(report, { origin, onError, onProgress, intervalMs }) {
+    const initial = await this.runtime.store.load();
+    const registry = readRegistryFromMetadata(initial.metadata, this.runtime._registryDefaults());
+    const targets = registry.receiveEntries
+      .filter((entry) => entry.status === 'pruned')
+      .sort((a, b) => a.index - b.index);
+    const tracked = new Set(wallet.decodeWalletState(initial.stateBytes).outputs
+      .map((row) => outpointKey(row.txid, row.vout)));
+    let lastScanAt = null;
+    for (const target of targets) {
+      await notifyDiscovery(onProgress, { address: target.address, index: target.index });
+      if (lastScanAt !== null) {
+        const remaining = intervalMs - (Date.now() - lastScanAt);
+        if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
+      }
+      lastScanAt = Date.now();
+
+      let funded = false;
+      let ingestion = 2;
+      let spentHere = [];
+      try {
+        const { utxos, skippedSpent, spentOutpoints } = await this._scanReceiveAddress(target.address);
+        report.skippedSpent += skippedSpent;
+        spentHere = spentOutpoints;
+        funded = utxos.length > 0;
+        const seen = new Set(target.seen);
+        for (const utxo of utxos) {
+          const point = outpointKey(utxo.txidHex, utxo.vout);
+          // Already credited and marked: internalize is idempotent, but the
+          // receipt decision still needs the truthful durable verdict.
+          if (tracked.has(point) && seen.has(point)) continue;
+          try {
+            const pending = [];
+            const item = await this._internalizeReceiveHint(target, utxo, origin,
+              { funded, ingestion: 2, spentHere, reactivated: pending });
+            if (!item) {
+              ingestion = 0;
+              continue;
+            }
+            tracked.add(point);
+            seen.add(point);
+            report.reactivated.push(...pending);
+            report.discovered.push(item);
+            this._emitInternalized(item, target);
+          } catch (error) {
+            ingestion = error?.code === 'CAS_CONFLICT' ? 1 : 0;
+            const failure = { address: target.address, index: target.index, error: errorMessage(error) };
+            report.errors.push(failure);
+            await notifyDiscovery(onError, failure);
+          }
+        }
+      } catch (error) {
+        const failure = { address: target.address, index: target.index, error: errorMessage(error) };
+        report.errors.push(failure);
+        await notifyDiscovery(onError, failure);
+        continue;
+      }
+
+      try {
+        const outcome = await this._commitReceiveReceipts((current, snapshot) => {
+          const entry = current.receiveEntries.find((row) => row.index === target.index);
+          if (!entry || entry.status !== 'pruned' || entry.address !== target.address) return { changed: false };
+          // Re-derive funding from the committed snapshot: a crash after the
+          // durable credit but before this decision is recovered without a
+          // second network hint, and a competing writer's fresh credit is not
+          // discarded by stale scan evidence.
+          const spendable = spendableOutpoints(snapshot.stateBytes);
+          const absorbed = Array.isArray(entry.seen) && entry.seen.some((point) =>
+            spendable.has(point) && !spentHere.includes(point));
+          const state = receiveReceiptState(current);
+          const result = this.receiveBridge.receiveDeepResurrect({
+            state,
+            index: BigInt(target.index),
+            funded: funded || absorbed,
+            ingestion: absorbed ? 2 : ingestion,
+          });
+          if (result.status !== 'ok') throw new WalletError(result.status, 'receiveDeepResurrect');
+          return applyReceiveReceiptState(current, result.state);
+        });
+        if (outcome.reactivated) report.reactivated.push(...outcome.reactivated.sort((a, b) => a - b));
+      } catch (error) {
+        const failure = { address: target.address, index: target.index, error: errorMessage(error) };
+        report.errors.push(failure);
+        await notifyDiscovery(onError, failure);
+      }
+    }
+    return report;
+  }
+
+  // Serialized transactional boundary for receipt mutations: reload the
+  // committed snapshot, run the pure Bend decision on it, persist the
+  // candidate, and adopt only after the save returns. A competing writer
+  // (CAS conflict) is retried from its committed version; any other save
+  // failure propagates with the live registry unchanged (BRC-155 R017).
+  async _commitReceiveReceipts(decide) {
+    for (let attempt = 0; attempt < RECEIVE_STATE_ATTEMPTS; attempt += 1) {
+      const snapshot = await this.runtime.store.load();
+      const registry = readRegistryFromMetadata(snapshot.metadata, this.runtime._registryDefaults());
+      const outcome = await decide(registry, snapshot);
+      if (!outcome.changed) return outcome;
+      try {
+        await this.runtime.store.commitCas(snapshot.version, snapshot.stateBytes, [],
+          writeRegistryToMetadata(snapshot.metadata, registry));
+        return outcome;
+      } catch (error) {
+        if (error?.code !== 'CAS_CONFLICT' || attempt === RECEIVE_STATE_ATTEMPTS - 1) throw error;
+      }
+    }
+  }
+
+  async _internalizeReceiveHint(entry, utxo, origin, adopt = null) {
     const txidHex = utxo.txidHex.toLowerCase();
     const mp = await this.peer.proofSource.getMerklePath?.(txidHex);
     let atomicBeef;
@@ -792,6 +1112,28 @@ export class WalletReconciler {
     }
     const res = await this.runtime.internalizeDeposit({
       atomicBeef, outputIndex: utxo.vout, role: 'receive', index: entry.index, spvOptions, origin,
+      // When the caller has a receipt decision to make, run it on the private
+      // candidate so credit+adoption persist in one CAS; a refusal returns
+      // null and the credit commits alone (never lose a verified deposit).
+      adoptReceipt: adopt ? ({ registry, stateBytes }) => {
+        const current = registry.receiveEntries.find((row) => row.index === entry.index);
+        if (!current || current.status !== 'pruned') return null;
+        const spendable = spendableOutpoints(stateBytes);
+        const absorbed = Array.isArray(current.seen) &&
+          current.seen.some((point) => spendable.has(point) && !adopt.spentHere.includes(point));
+        const result = this.receiveBridge.receiveDeepResurrect({
+          state: receiveReceiptState(registry),
+          index: BigInt(entry.index),
+          funded: adopt.funded || absorbed,
+          ingestion: absorbed ? 2 : adopt.ingestion,
+        });
+        if (result.status !== 'ok') return null;
+        const nextRegistry = structuredClone(registry);
+        const outcome = applyReceiveReceiptState(nextRegistry, result.state);
+        if (!outcome.changed) return null;
+        adopt.reactivated.push(...outcome.reactivated);
+        return { registry: nextRegistry };
+      } : null,
     }, true);
     return { txidHex: res.txidHex, vout: res.vout, satoshis: res.satoshis, address: entry.address, index: entry.index, blockHeight };
   }

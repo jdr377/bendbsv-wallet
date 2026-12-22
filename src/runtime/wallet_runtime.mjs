@@ -317,6 +317,20 @@ export class WalletError extends Error {
   }
 }
 
+// Hint-level failures: the indexer row or its proof cannot be used for this
+// address, but they do not invalidate the scan of the other addresses. Anything
+// else (CAS conflict, persistence I/O, invalid transition, permission) and any
+// non-WalletError is fatal to the recovery and is rethrown.
+const UNUSABLE_HINT_STATUSES = new Set([
+  'brc29-mismatch', 'wrong-recipient', 'bad-argument', 'invalid-receipt',
+  'untrusted-anchor', 'missing-dependency', 'unknown-reference',
+  'outpoint-not-spendable', 'unsupported', 'no-output', 'truncated',
+  'trailing', 'bad-byte', 'non-minimal', 'too-long',
+]);
+function unusableHint(error) {
+  return error?.name === 'WalletError' && UNUSABLE_HINT_STATUSES.has(error.status);
+}
+
 function unwrap(result, context) {
   if (!result || result.status !== 'ok') {
     throw new WalletError(result?.status ?? 'runtime-failed', context);
@@ -1679,10 +1693,11 @@ export class WalletRuntime {
     senderIdentityKey = null,
     spvOptions = null,
     origin = this.defaultOrigin,
+    adoptReceipt = null,
   }, discovered = false) {
     await this._requireApproval({ origin, action: 'internalize' });
     const snap = await this.store.load();
-    const registry = readRegistryFromMetadata(snap.metadata, this._registryDefaults());
+    let registry = readRegistryFromMetadata(snap.metadata, this._registryDefaults());
 
     let deriv;
     if (index !== null && index !== undefined) {
@@ -1750,17 +1765,64 @@ export class WalletRuntime {
       const existing = registry.receiveEntries.find((e) => e.index === deriv.index);
       if (existing) {
         existing.everFunded = true;
-        if (discovered) existing.status = 'active';
+        // Status transitions belong to the Bend prune/deep-resurrect decisions;
+        // internalize only records the durable funding and seen mark.
+        if (!Array.isArray(existing.seen)) existing.seen = [];
         if (!existing.seen.includes(opKey)) existing.seen.push(opKey);
+      } else {
+        // The durable credit's entry must exist even during a rebuild scan,
+        // otherwise the seen mark would be dropped by the later projection.
+        const derived = this._deriveIndexedAddress('receive', deriv.index);
+        registry.receiveEntries.push({
+          index: deriv.index,
+          address: derived.address,
+          keyId: derived.deriv.keyId,
+          derivationPrefix: derived.deriv.derivationPrefix,
+          derivationSuffix: derived.deriv.derivationSuffix,
+          lockingScriptHex: derived.lockingScriptHex,
+          scriptHashHex: derived.scriptHashHex,
+          createdAt: Date.now(),
+          status: 'active',
+          everFunded: true,
+          seen: [opKey],
+        });
       }
     } else if (deriv.role === 'change' && deriv.index !== null) {
       if (registry.nextChangeIndex <= deriv.index) {
         registry.nextChangeIndex = deriv.index + 1;
       }
+      const existing = registry.changeEntries.find((e) => e.index === deriv.index);
+      if (existing) {
+        if (!Array.isArray(existing.seen)) existing.seen = [];
+        if (!existing.seen.includes(opKey)) existing.seen.push(opKey);
+      } else {
+        const derived = this._deriveIndexedAddress('change', deriv.index);
+        registry.changeEntries.push({
+          index: deriv.index,
+          address: derived.address,
+          keyId: derived.deriv.keyId,
+          derivationPrefix: derived.deriv.derivationPrefix,
+          derivationSuffix: derived.deriv.derivationSuffix,
+          lockingScriptHex: derived.lockingScriptHex,
+          scriptHashHex: derived.scriptHashHex,
+          createdAt: Date.now(),
+          status: 'active',
+          everFunded: true,
+          seen: [opKey],
+        });
+      }
     }
 
+    let stateBytes = this._observeInternalized(prior ? snap.stateBytes : ok.nextStateBytes, atomicBeef, spv);
+    if (adoptReceipt) {
+      // Run the receipt decision on the private candidate so the credit and
+      // the discovery adoption publish in one save (BRC-155 lines 91-95).
+      // A refusal leaves the candidate unchanged; the credit still commits.
+      const adopted = await adoptReceipt({ registry, stateBytes, snapshot: snap });
+      if (adopted?.registry) registry = adopted.registry;
+      if (adopted?.stateBytes) stateBytes = adopted.stateBytes;
+    }
     const nextMeta = writeRegistryToMetadata(snap.metadata, registry);
-    const stateBytes = this._observeInternalized(prior ? snap.stateBytes : ok.nextStateBytes, atomicBeef, spv);
     await this.store.commitCas(snap.version, stateBytes, [], nextMeta);
     if (typeof this.chain.rememberAtomicBeef === 'function') {
       this.chain.rememberAtomicBeef(txidHex, atomicBeef);
@@ -1904,7 +1966,10 @@ export class WalletRuntime {
    * Recover spendable UTXOs and signing derivations from a fresh device using:
    *  - deterministic BRC-155 full-range scan (0..highestIndex-1) when counters are provided
    *    (either via `backup` or explicit `highestReceiveIndex`/`highestChangeIndex`),
-   *  - best-effort gap-scan (stopping after `gapLimit` empty indices) when counters are absent,
+   *  - best-effort gap-scan driven by the exported Bend completion decision
+   *    (op 69 wallet.receiveGap) when counters are absent: only funded
+   *    identities are recovered and the scan stops after `gapLimit`
+   *    consecutive confirmed-empty indices, never on a failed lookup,
    *  - plus every BRC-29 push payment recorded in `backup.brc29Payments`.
    *
    * Every candidate UTXO is spend-checked via `chainIndexer.getSpends` and SPV-verified
@@ -1920,6 +1985,10 @@ export class WalletRuntime {
     gapLimit = 20,
     force = false,
     onProgress,
+    onError,
+    gapDecision = null,
+    maxGapScanAddresses = 10000,
+    maxGapScanRetries = 3,
     spvFlags = 25,
     scriptWork = 4096,
     origin = this.defaultOrigin,
@@ -1931,8 +2000,10 @@ export class WalletRuntime {
     const recvLimit = highestReceiveIndex ?? backup?.nextReceiveIndex ?? null;
     const chgLimit = highestChangeIndex ?? backup?.nextChangeIndex ?? null;
     if ([recvLimit, chgLimit].some((count) => count !== null && (!Number.isSafeInteger(count) || count < 0)) ||
-        !Number.isSafeInteger(gapLimit) || gapLimit < 1) {
-      throw new WalletError('bad-argument', 'recovery requires non-negative counters and a positive gap limit');
+        !Number.isSafeInteger(gapLimit) || gapLimit < 1 ||
+        !Number.isSafeInteger(maxGapScanAddresses) || maxGapScanAddresses < 1 ||
+        !Number.isSafeInteger(maxGapScanRetries) || maxGapScanRetries < 0) {
+      throw new WalletError('bad-argument', 'recovery requires non-negative counters, a positive gap limit and bounded scan options');
     }
 
     const snap0 = await this.store.load();
@@ -1956,16 +2027,37 @@ export class WalletRuntime {
       });
     };
 
+    // One address scan. The returned observation feeds the gap decision:
+    //   empty       the lookup succeeded with no rows;
+    //   activity    the lookup succeeded with rows - an untrusted hint, even
+    //               when every row is spent, already tracked or unusable;
+    //   unavailable the lookup failed - unknown, never a confirmed empty.
+    // Credit is separate: rows never credit by themselves, and only a durable
+    // internalize adds a seen mark. Hint-level proof/ownership failures are
+    // isolated with onError; store or persistence failures and unknown errors
+    // are rethrown so a broken store can never look like a successful scan.
     const scanAndAbsorb = async ({ address, deriv }) => {
-      const utxos = await chainIndexer.getUtxosByScriptHash(address);
-      if (!Array.isArray(utxos) || utxos.length === 0) return { foundAny: false };
+      let utxos;
+      try {
+        utxos = await chainIndexer.getUtxosByScriptHash(address);
+      } catch (error) {
+        return { observation: 'unavailable', error };
+      }
+      if (!Array.isArray(utxos)) {
+        return { observation: 'unavailable', error: new Error('indexer returned a non-array') };
+      }
+      if (utxos.length === 0) return { observation: 'empty' };
 
       let spentSet = new Set();
       if (typeof chainIndexer.getSpends === 'function') {
-        const spends = await chainIndexer.getSpends(
-          utxos.map((u) => ({ txidHex: u.txidHex, vout: u.vout })),
-        );
-        spentSet = new Set(spends.filter((s) => s && s.spent).map((s) => outpointKey(s.txidHex, s.vout)));
+        try {
+          const spends = await chainIndexer.getSpends(
+            utxos.map((u) => ({ txidHex: u.txidHex, vout: u.vout })),
+          );
+          spentSet = new Set(spends.filter((s) => s && s.spent).map((s) => outpointKey(s.txidHex, s.vout)));
+        } catch (error) {
+          return { observation: 'unavailable', error };
+        }
       }
 
       const tracked = await alreadyTracked();
@@ -1977,140 +2069,178 @@ export class WalletRuntime {
         }
         if (tracked.has(opKey)) continue;
 
-        const [rawTx, mp] = await Promise.all([
-          proofSource.getRawTx(u.txidHex),
-          proofSource.getMerklePath(u.txidHex),
-        ]);
-        if (!(rawTx instanceof Uint8Array) || rawTx.length === 0) continue;
-        if (!mp || !(mp.bumpBytes instanceof Uint8Array) || mp.bumpBytes.length === 0) continue;
+        try {
+          const [rawTx, mp] = await Promise.all([
+            proofSource.getRawTx(u.txidHex),
+            proofSource.getMerklePath(u.txidHex),
+          ]);
+          if (!(rawTx instanceof Uint8Array) || rawTx.length === 0) {
+            await notifyDiscovery(onError, { address, outpoint: opKey, error: 'proof-unavailable: raw transaction' });
+            continue;
+          }
+          if (!mp || !(mp.bumpBytes instanceof Uint8Array) || mp.bumpBytes.length === 0) {
+            await notifyDiscovery(onError, { address, outpoint: opKey, error: 'proof-unavailable: merkle path' });
+            continue;
+          }
 
-        const hashed = consumer.hash256(rawTx);
-        if (hashed.status !== 'ok' || toHex(hashed.digest) !== u.txidHex.toLowerCase()) continue;
+          const hashed = consumer.hash256(rawTx);
+          if (hashed.status !== 'ok' || toHex(hashed.digest) !== u.txidHex.toLowerCase()) {
+            await notifyDiscovery(onError, { address, outpoint: opKey, error: 'proof-mismatch: txid' });
+            continue;
+          }
 
-        const atomicBeef = buildMinedAtomicBeef({
-          txid: hexToBytes(u.txidHex),
-          rawTx,
-          bumpBytes: mp.bumpBytes,
-        });
-        const height = readFirstBumpHeightFromBeef(atomicBeef);
-        if (height === null) continue;
-        const spvAnchor = await headerStore.getSpvAnchorForHeight(height);
-        if (!spvAnchor) continue;
+          const atomicBeef = buildMinedAtomicBeef({
+            txid: hexToBytes(u.txidHex),
+            rawTx,
+            bumpBytes: mp.bumpBytes,
+          });
+          const height = readFirstBumpHeightFromBeef(atomicBeef);
+          if (height === null) {
+            await notifyDiscovery(onError, { address, outpoint: opKey, error: 'proof-unavailable: bump height' });
+            continue;
+          }
+          const spvAnchor = await headerStore.getSpvAnchorForHeight(height);
+          if (!spvAnchor) {
+            await notifyDiscovery(onError, { address, outpoint: opKey, error: 'spv-anchor-unavailable' });
+            continue;
+          }
 
-        const spvOptions = {
-          mode: 'atomic',
-          baseHeight: spvAnchor.baseHeight,
-          anchor: spvAnchor.anchor,
-          headers: spvAnchor.headers,
-          flags: spvFlags,
-          scriptWork,
-          minimumFee: 0n,
-          finality: null,
-        };
+          const spvOptions = {
+            mode: 'atomic',
+            baseHeight: spvAnchor.baseHeight,
+            anchor: spvAnchor.anchor,
+            headers: spvAnchor.headers,
+            flags: spvFlags,
+            scriptWork,
+            minimumFee: 0n,
+            finality: null,
+          };
 
-        const internalized = await this.internalizeDeposit({
-          atomicBeef,
-          outputIndex: u.vout,
-          role: deriv.role === 'change' ? 'change' : 'receive',
-          index: deriv.index,
-          derivationPrefix: deriv.derivationPrefix,
-          derivationSuffix: deriv.derivationSuffix,
-          senderIdentityKey: deriv.role === 'brc29-payment' ? hexToBytes(deriv.counterpartyHex) : null,
-          spvOptions,
-          origin,
-        });
-        recoveredOutputs.push({
-          txidHex: internalized.txidHex,
-          vout: u.vout,
-          satoshis: internalized.satoshis,
-          role: deriv.role,
-          index: deriv.index,
-          address,
-        });
+          const internalized = await this.internalizeDeposit({
+            atomicBeef,
+            outputIndex: u.vout,
+            role: deriv.role === 'change' ? 'change' : 'receive',
+            index: deriv.index,
+            derivationPrefix: deriv.derivationPrefix,
+            derivationSuffix: deriv.derivationSuffix,
+            senderIdentityKey: deriv.role === 'brc29-payment' ? hexToBytes(deriv.counterpartyHex) : null,
+            spvOptions,
+            origin,
+          });
+          // A repeated row in the same scan must not be internalized twice.
+          tracked.add(opKey);
+          recoveredOutputs.push({
+            txidHex: internalized.txidHex,
+            vout: u.vout,
+            satoshis: internalized.satoshis,
+            role: deriv.role,
+            index: deriv.index,
+            address,
+          });
+        } catch (error) {
+          if (!unusableHint(error)) throw error;
+          await notifyDiscovery(onError, {
+            address,
+            outpoint: opKey,
+            error: String(error?.message ?? error),
+          });
+        }
       }
-      return { foundAny: true };
+      return { observation: 'activity' };
     };
 
+    // BRC-155 line 71 counter-less path. The stop rule is the exported Bend
+    // transition (op 69 wallet.receiveGap), not a host counter: each scanned
+    // address contributes one observation and the decision says whether to
+    // continue, publish or refuse. The returned GAP1 progress is the exact
+    // resumable cursor, so the prefix is never rescanned. A partial scan can
+    // never publish: only a 'recovered' decision returns entries, and the
+    // registry rebuild runs after this function returns.
     const scanIndexedRole = async (role, explicitCount) => {
-      let emptyRun = 0;
+      const hits = [];
       let i = 0;
-      let highestObserved = explicitCount != null ? explicitCount : 0;
-      while (explicitCount != null ? i < explicitCount : emptyRun < gapLimit) {
+      let gap = null;
+      if (explicitCount == null) {
+        const snap = await this.store.load();
+        const cur = readRegistryFromMetadata(snap.metadata, this._registryDefaults());
+        const entries = role === 'receive' ? cur.receiveEntries : cur.changeEntries;
+        const next = role === 'receive' ? cur.nextReceiveIndex : cur.nextChangeIndex;
+        const encoder = new TextEncoder();
+        const stateBytes = wallet.receiptStateBytes({
+          nextIndex: BigInt(next),
+          entries: entries.map((e) => ({
+            index: BigInt(e.index),
+            active: e.status !== 'pruned',
+            seen: (Array.isArray(e.seen) ? e.seen : []).map((s) => encoder.encode(s)),
+          })),
+        });
+        if (stateBytes === null) {
+          throw new WalletError('invalid-transition', 'cannot encode receipt state for gap recovery');
+        }
+        gap = { progress: new Uint8Array(), stateBytes, frontier: next, retries: 0 };
+      }
+      while (explicitCount != null ? i < explicitCount : true) {
+        if (explicitCount == null && i >= maxGapScanAddresses) {
+          throw new WalletError('resource-limit',
+            `gap scan exceeded ${maxGapScanAddresses} addresses without completing`);
+        }
         const derived = this._deriveIndexedAddress(role, i);
         await notifyDiscovery(onProgress, { role, index: i, address: derived.address });
         if (role === 'receive') scannedReceive += 1;
         else scannedChange += 1;
-        const { foundAny } = await scanAndAbsorb({ address: derived.address, deriv: derived.deriv });
-        if (foundAny) {
-          emptyRun = 0;
-          if (i + 1 > highestObserved) highestObserved = i + 1;
-        } else {
-          emptyRun += 1;
-        }
-        i += 1;
-      }
-
-      // Persist full recovered range 0..highestObserved-1 so late payments are never orphaned.
-      const snap = await this.store.load();
-      const curReg = readRegistryFromMetadata(snap.metadata, this._registryDefaults());
-      let dirty = false;
-      if (role === 'receive') {
-        if (curReg.nextReceiveIndex < highestObserved) {
-          curReg.nextReceiveIndex = highestObserved;
-          dirty = true;
-        }
-        const existingSet = new Set(curReg.receiveEntries.map((e) => e.index));
-        for (let idx = 0; idx < curReg.nextReceiveIndex; ++idx) {
-          const derived = this._deriveIndexedAddress('receive', idx);
-          if (!existingSet.has(idx)) {
-            curReg.receiveEntries.push({
-              index: idx,
-              address: derived.address,
-              keyId: derived.deriv.keyId,
-              derivationPrefix: derived.deriv.derivationPrefix,
-              derivationSuffix: derived.deriv.derivationSuffix,
-              lockingScriptHex: derived.lockingScriptHex,
-              scriptHashHex: derived.scriptHashHex,
-              createdAt: Date.now(),
-              status: 'active',
-              everFunded: false,
-              seen: [],
-            });
-            dirty = true;
+        const outcome = await scanAndAbsorb({ address: derived.address, deriv: derived.deriv });
+        if (explicitCount != null) {
+          // A counter-supplied recovery claims the exact range 0..N-1: a failed
+          // lookup cannot be recorded as if the address had been scanned.
+          if (outcome.observation === 'unavailable') {
+            throw outcome.error instanceof Error
+              ? outcome.error : new WalletError('missing-dependency', 'scan unavailable');
           }
-          registerDerivationRecord(curReg, { lockingScript: derived.lockingScript, derivation: derived.deriv });
+          if (outcome.observation !== 'empty') hits.push(i);
+          i += 1;
+          continue;
         }
-      } else {
-        if (curReg.nextChangeIndex < highestObserved) {
-          curReg.nextChangeIndex = highestObserved;
-          dirty = true;
+        if (outcome.observation === 'unavailable') {
+          await notifyDiscovery(onError, { address: derived.address, error: `scan-unavailable: ${String(outcome.error?.message ?? outcome.error)}` });
         }
-        const existingSet = new Set(curReg.changeEntries.map((e) => e.index));
-        for (let idx = 0; idx < curReg.nextChangeIndex; ++idx) {
-          const derived = this._deriveIndexedAddress('change', idx);
-          if (!existingSet.has(idx)) {
-            curReg.changeEntries.push({
-              index: idx,
-              address: derived.address,
-              keyId: derived.deriv.keyId,
-              derivationPrefix: derived.deriv.derivationPrefix,
-              derivationSuffix: derived.deriv.derivationSuffix,
-              lockingScriptHex: derived.lockingScriptHex,
-              scriptHashHex: derived.scriptHashHex,
-              createdAt: Date.now(),
-            });
-            dirty = true;
-          }
-          registerDerivationRecord(curReg, { lockingScript: derived.lockingScript, derivation: derived.deriv });
+        const reply = (gapDecision ?? ((request) => wallet.receiveGap(request)))({
+          state: gap.stateBytes,
+          force,
+          progress: gap.progress,
+          gapLimit,
+          observations: wallet.gapObservationBytes([outcome.observation]),
+          frontier: BigInt(Math.max(gap.frontier, i + 1)),
+        });
+        if (reply.status !== 'ok') {
+          throw new WalletError('invalid-transition', `gap decision failed: ${reply.status}`);
         }
+        if (reply.decision === 'recovered') {
+          const recovered = wallet.decodeReceiptState(reply.state);
+          return { scanned: i + 1, hits: recovered.entries.map((e) => Number(e.index)) };
+        }
+        if (reply.decision === 'refused') {
+          throw new WalletError('invalid-transition', 'gap recovery refused by the Bend decision');
+        }
+        const progress = wallet.decodeGapProgress(reply.progress);
+        const advanced = Number(progress.cursor) > i;
+        gap.retries = advanced ? 0 : gap.retries + 1;
+        if (gap.retries > maxGapScanRetries) {
+          throw new WalletError('missing-dependency',
+            `gap scan made no progress after ${maxGapScanRetries} retries at index ${i}`);
+        }
+        gap.progress = reply.progress;
+        gap.frontier = Math.max(gap.frontier, i + 1);
+        i = Number(progress.cursor);
       }
-      if (dirty) {
-        await this.store.commitCas(snap.version, snap.stateBytes, [], writeRegistryToMetadata(snap.metadata, curReg));
-      }
+      return { scanned: i, hits };
     };
 
-    await scanIndexedRole('receive', recvLimit);
-    await scanIndexedRole('change', chgLimit);
+    // The registry as of the start of the scan: entries added later are
+    // concurrent allocations and must survive a forced rebuild.
+    const scanStartReg = readRegistryFromMetadata(
+      (await this.store.load()).metadata, this._registryDefaults());
+    const receiveScan = await scanIndexedRole('receive', recvLimit);
+    const changeScan = await scanIndexedRole('change', chgLimit);
 
     // Scan persisted BRC-29 push payments (requires backup metadata!)
     for (const p of reg.brc29Payments ?? []) {
@@ -2121,6 +2251,85 @@ export class WalletRuntime {
         derivationSuffix: p.derivationSuffix,
       });
       await scanAndAbsorb({ address: p.address, deriv });
+    }
+
+    // One registry rebuild after every scan (BRC-155 line 71). With an
+    // explicit counter the full 0..N-1 range is re-added; without one the
+    // gap scan recovers only the funded identities, each keeping its durable
+    // index (never renumbered). Derivation records stay keyed by every
+    // scanned index: bookkeeping is separate from the discovery entries.
+    // The frontier is policy (the pin only says nextIndex is the counter
+    // worth syncing) and never falls below a recovered or concurrently
+    // allocated identity.
+    {
+      const snap = await this.store.load();
+      const curReg = readRegistryFromMetadata(snap.metadata, this._registryDefaults());
+      const rebuild = (role, explicitCount, scan) => {
+        const entriesKey = role === 'receive' ? 'receiveEntries' : 'changeEntries';
+        const nextKey = role === 'receive' ? 'nextReceiveIndex' : 'nextChangeIndex';
+        const start = new Set((role === 'receive'
+          ? scanStartReg.receiveEntries : scanStartReg.changeEntries).map((e) => e.index));
+        const current = curReg[entriesKey];
+        const existing = new Map(current.map((e) => [e.index, e]));
+        const wanted = explicitCount != null
+          ? Array.from({ length: explicitCount }, (_, i) => i)
+          : scan.hits;
+        const base = force ? [] : current.slice();
+        const baseSet = new Set(base.map((e) => e.index));
+        for (const idx of wanted) {
+          if (baseSet.has(idx)) continue;
+          const derived = this._deriveIndexedAddress(role, idx);
+          base.push({
+            index: idx,
+            address: derived.address,
+            keyId: derived.deriv.keyId,
+            derivationPrefix: derived.deriv.derivationPrefix,
+            derivationSuffix: derived.deriv.derivationSuffix,
+            lockingScriptHex: derived.lockingScriptHex,
+            scriptHashHex: derived.scriptHashHex,
+            createdAt: Date.now(),
+            status: 'active',
+            everFunded: false,
+            seen: [],
+          });
+          baseSet.add(idx);
+        }
+        // An allocation committed while the scan was running is preserved.
+        for (const entry of current) {
+          if (start.has(entry.index) || baseSet.has(entry.index)) continue;
+          base.push(entry);
+          baseSet.add(entry.index);
+        }
+        // Preserve durable marks and normalize every entry to the full schema
+        // (older change entries carried no status/everFunded/seen fields).
+        for (const entry of base) {
+          const old = existing.get(entry.index);
+          if (old) {
+            entry.seen = Array.isArray(old.seen) ? old.seen.slice() : [];
+            entry.everFunded = old.everFunded === true;
+            if (!force) entry.status = old.status ?? 'active';
+          }
+          if (entry.status === undefined) entry.status = 'active';
+          if (entry.everFunded === undefined) entry.everFunded = false;
+          if (!Array.isArray(entry.seen)) entry.seen = [];
+          if (force && wanted.includes(entry.index)) entry.status = 'active';
+        }
+        base.sort((a, b) => a.index - b.index);
+        let frontier = explicitCount != null
+          ? explicitCount
+          : (scan.hits.length ? scan.hits[scan.hits.length - 1] + 1 : 0);
+        if (!force) frontier = Math.max(frontier, curReg[nextKey]);
+        for (const entry of base) frontier = Math.max(frontier, entry.index + 1);
+        curReg[entriesKey] = base;
+        curReg[nextKey] = frontier;
+        for (let idx = 0; idx < scan.scanned; ++idx) {
+          const derived = this._deriveIndexedAddress(role, idx);
+          registerDerivationRecord(curReg, { lockingScript: derived.lockingScript, derivation: derived.deriv });
+        }
+      };
+      rebuild('receive', recvLimit, receiveScan);
+      rebuild('change', chgLimit, changeScan);
+      await this.store.commitCas(snap.version, snap.stateBytes, [], writeRegistryToMetadata(snap.metadata, curReg));
     }
 
     const balanceSatoshis = await this.getBalance(null, origin);

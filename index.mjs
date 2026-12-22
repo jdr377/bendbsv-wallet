@@ -42,7 +42,7 @@ export {
 } from './src/runtime/wallet_reconciler.mjs';
 
 export { MemoryCasStore } from './src/adapters/store_memory_cas.mjs';
-export { FileCasStore } from './src/adapters/store_file_cas.mjs';
+export { FileCasStore, StoreBusyError, StoreOwnershipError } from './src/adapters/store_file_cas.mjs';
 export { IndexedDbCasStore } from './src/adapters/store_indexeddb_cas.mjs';
 
 export { MemoryHeaderStore } from './src/adapters/header_store_memory.mjs';

@@ -489,16 +489,22 @@ const BOB_PUB = createLocalKeyProvider({ identityPriv: BOB_ID_PRIV }).identityPu
 
   // (4a) Create an unsigned draft directly in WST1, register as 'unsigned', then abort -> succeeds & releases UTXO!
   const snap0 = casStore.load();
-  const draftCreated = walletCore.createAction({
+  const request = {
     state: snap0.stateBytes,
     reference: 'unsigned-ref-1',
-    draftTx: PARENT_RAW_TX,
+    // Spend parent output 0 with an empty unlocking script. Return 4500 sats.
+    draftTx: concat(fromHex('0200000001'), PARENT_TXID,
+      fromHex('0000000000ffffffff01941100000000000019'), PARENT_SCRIPT, fromHex('00000000')),
     inputBeef: INPUT_BEEF,
     spv: await chain.getSpvOptions('beef'),
     sources: [{ txid: PARENT_TXID, outputs: [{ satoshis: 5000n, lockingScript: PARENT_SCRIPT }] }],
     reserved: [{ txid: PARENT_TXID, vout: 0 }],
     newOutputs: [],
-  });
+  };
+  // The parent itself spends a coinbase prevout, not the reserved output.
+  assert.equal(walletCore.createAction({ ...request, draftTx: PARENT_RAW_TX }).status,
+    'outpoint-not-spendable');
+  const draftCreated = walletCore.createAction(request);
   assert.equal(draftCreated.status, 'ok');
   casStore.commitCas(snap0.version, draftCreated.nextStateBytes);
   assert.equal(await runtime.getBalance('default'), 0n); // reserved!
