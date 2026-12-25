@@ -577,6 +577,7 @@ export function createBrc116ApprovalPolicy({
       reason: res.reason,
       missingProtocols: res.missingProtocols,
       manifestWarnings: manifestEntry?.warnings ?? [],
+      ...(request.disclosureWarning ? { disclosureWarning: request.disclosureWarning } : {}),
       now,
     });
 

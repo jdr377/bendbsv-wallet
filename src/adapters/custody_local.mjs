@@ -127,6 +127,46 @@ export function createLocalKeyProvider({ identityPriv, fundingPriv, privilegedPr
       }), 'decryptCounterpartyKeyLinkage');
     },
 
+    encryptCounterpartyPayload72({
+      counterparty, verifier, revelationTime, ivLinkage, privileged = false,
+    }) {
+      if (!wallet.linkage?.encryptCounterpartyPayload72) {
+        throw new WalletError('missing-dependency', 'BRC-72 payload encryption requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.encryptCounterpartyPayload72({
+        proverPriv: activePriv(privileged), counterparty, verifier, revelationTime, ivLinkage,
+      }), 'encryptCounterpartyPayload72');
+    },
+
+    decryptCounterpartyPayload72(opts) {
+      if (!wallet.linkage?.decryptCounterpartyPayload72) {
+        throw new WalletError('missing-dependency', 'BRC-72 payload decryption requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.decryptCounterpartyPayload72({
+        ...opts, verifierPriv: activePriv(opts.privileged),
+      }), 'decryptCounterpartyPayload72');
+    },
+
+    encryptSpecificPayload72({
+      counterparty, verifier, securityLevel, protocolName, keyId, ivLinkage, privileged = false,
+    }) {
+      if (!wallet.linkage?.encryptSpecificPayload72) {
+        throw new WalletError('missing-dependency', 'BRC-72 payload encryption requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.encryptSpecificPayload72({
+        proverPriv: activePriv(privileged), counterparty, verifier, securityLevel, protocolName, keyId, ivLinkage,
+      }), 'encryptSpecificPayload72');
+    },
+
+    decryptSpecificPayload72(opts) {
+      if (!wallet.linkage?.decryptSpecificPayload72) {
+        throw new WalletError('missing-dependency', 'BRC-72 payload decryption requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.decryptSpecificPayload72({
+        ...opts, verifierPriv: activePriv(opts.privileged),
+      }), 'decryptSpecificPayload72');
+    },
+
     brc103Operation(operation, inputs = {}) {
       if (!wallet.brc103) return { status: 'missing-dependency' };
       const { localPriv: _ignored, ...safeInputs } = inputs ?? {};

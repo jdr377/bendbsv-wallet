@@ -165,6 +165,55 @@ export function createCompanionSignerDevice({
       }), 'device decryptCounterpartyKeyLinkage');
     },
 
+    decryptSpecificKeyLinkage(opts) {
+      if (!wallet.linkage?.decryptSpecific) {
+        throw new WalletError('missing-dependency', 'BRC-69/72 key linkage requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.decryptSpecific({
+        ...opts, verifierPriv: activePriv(opts.privileged),
+      }), 'device decryptSpecificKeyLinkage');
+    },
+
+    encryptCounterpartyPayload72({
+      counterparty, verifier, revelationTime, ivLinkage, privileged = false,
+    }) {
+      if (!wallet.linkage?.encryptCounterpartyPayload72) {
+        throw new WalletError('missing-dependency', 'BRC-72 payload encryption requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.encryptCounterpartyPayload72({
+        proverPriv: activePriv(privileged), counterparty, verifier, revelationTime, ivLinkage,
+      }), 'device encryptCounterpartyPayload72');
+    },
+
+    decryptCounterpartyPayload72(opts) {
+      if (!wallet.linkage?.decryptCounterpartyPayload72) {
+        throw new WalletError('missing-dependency', 'BRC-72 payload decryption requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.decryptCounterpartyPayload72({
+        ...opts, verifierPriv: activePriv(opts.privileged),
+      }), 'device decryptCounterpartyPayload72');
+    },
+
+    encryptSpecificPayload72({
+      counterparty, verifier, securityLevel, protocolName, keyId, ivLinkage, privileged = false,
+    }) {
+      if (!wallet.linkage?.encryptSpecificPayload72) {
+        throw new WalletError('missing-dependency', 'BRC-72 payload encryption requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.encryptSpecificPayload72({
+        proverPriv: activePriv(privileged), counterparty, verifier, securityLevel, protocolName, keyId, ivLinkage,
+      }), 'device encryptSpecificPayload72');
+    },
+
+    decryptSpecificPayload72(opts) {
+      if (!wallet.linkage?.decryptSpecificPayload72) {
+        throw new WalletError('missing-dependency', 'BRC-72 payload decryption requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.decryptSpecificPayload72({
+        ...opts, verifierPriv: activePriv(opts.privileged),
+      }), 'device decryptSpecificPayload72');
+    },
+
     brc103Operation(operation, inputs = {}) {
       if (!wallet.brc103) return { status: 'missing-dependency' };
       const { localPriv: _ignored, ...safeInputs } = inputs ?? {};
@@ -303,11 +352,26 @@ export function createDelegatedKeyProvider(device) {
     createSignature: (opts) => device.createSignature(opts),
     verifySignature: (opts) => device.verifySignature(opts),
     revealSpecificKeyLinkage: (opts) => device.revealSpecificKeyLinkage(opts),
+    ...(typeof device.decryptSpecificKeyLinkage === 'function' && {
+      decryptSpecificKeyLinkage: (opts) => device.decryptSpecificKeyLinkage(opts),
+    }),
     ...(typeof device.revealCounterpartyKeyLinkage === 'function' && {
       revealCounterpartyKeyLinkage: (opts) => device.revealCounterpartyKeyLinkage(opts),
     }),
     ...(typeof device.decryptCounterpartyKeyLinkage === 'function' && {
       decryptCounterpartyKeyLinkage: (opts) => device.decryptCounterpartyKeyLinkage(opts),
+    }),
+    ...(typeof device.encryptCounterpartyPayload72 === 'function' && {
+      encryptCounterpartyPayload72: (opts) => device.encryptCounterpartyPayload72(opts),
+    }),
+    ...(typeof device.decryptCounterpartyPayload72 === 'function' && {
+      decryptCounterpartyPayload72: (opts) => device.decryptCounterpartyPayload72(opts),
+    }),
+    ...(typeof device.encryptSpecificPayload72 === 'function' && {
+      encryptSpecificPayload72: (opts) => device.encryptSpecificPayload72(opts),
+    }),
+    ...(typeof device.decryptSpecificPayload72 === 'function' && {
+      decryptSpecificPayload72: (opts) => device.decryptSpecificPayload72(opts),
     }),
     ...(typeof device.brc103Operation === 'function' && {
       brc103Operation: (op, inputs) => device.brc103Operation(op, inputs),

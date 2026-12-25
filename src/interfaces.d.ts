@@ -144,6 +144,25 @@ export interface KeyProvider {
     privileged?: boolean;
   }): Record<string, unknown>;
   decryptCounterpartyKeyLinkage?(options: Record<string, unknown>): Record<string, unknown>;
+  decryptSpecificKeyLinkage?(options: Record<string, unknown>): Record<string, unknown>;
+  encryptCounterpartyPayload72?(options: {
+    counterparty: Uint8Array | string;
+    verifier: Uint8Array | string;
+    revelationTime: string;
+    ivLinkage: Uint8Array | string;
+    privileged?: boolean;
+  }): Record<string, unknown>;
+  decryptCounterpartyPayload72?(options: Record<string, unknown>): Record<string, unknown>;
+  encryptSpecificPayload72?(options: {
+    counterparty: Uint8Array | string;
+    verifier: Uint8Array | string;
+    securityLevel: 0 | 1 | 2;
+    protocolName: string;
+    keyId: string;
+    ivLinkage: Uint8Array | string;
+    privileged?: boolean;
+  }): Record<string, unknown>;
+  decryptSpecificPayload72?(options: Record<string, unknown>): Record<string, unknown>;
   brc103Operation?(operation: string, inputs?: Record<string, unknown>): { status: string; [key: string]: unknown };
   brc104Operation?(operation: string, inputs?: Record<string, unknown>): { status: string; [key: string]: unknown };
 }

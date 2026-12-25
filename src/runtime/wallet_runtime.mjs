@@ -2715,6 +2715,7 @@ export class WalletRuntime {
       privileged: priv,
       privilegedReason: args.privilegedReason,
       seekPermission: args.seekPermission,
+      disclosureWarning: 'BRC-69 Method 1 reveals the pair-wide root ECDH shared point across all protocols and key IDs (past and future) and allows the verifier to derive BRC-2 encryption keys for known labels and ciphertexts; decryption cannot be revoked.',
     });
     if (typeof this.keys.revealCounterpartyKeyLinkage !== 'function') {
       throw new WalletError('missing-dependency', 'KeyProvider does not expose revealCounterpartyKeyLinkage');
