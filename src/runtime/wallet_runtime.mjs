@@ -2,6 +2,8 @@ import * as consumer from '@bendbsv/core/consumer';
 import * as wallet from '@bendbsv/core/wallet';
 import { CertificateRuntime } from './certificate_runtime.mjs';
 import { ProtectedPayments } from './protected_payments.mjs';
+import { createAuthPeer } from './auth_peer.mjs';
+import { createAuthFetch } from './auth_http.mjs';
 import {
   pubKeyToP2pkhAddress,
   p2pkhAddressToLockingScript,
@@ -491,9 +493,13 @@ export class WalletRuntime {
   }
 
   async _requireApproval(request) {
+    const enriched = {
+      method: request.method ?? request.action,
+      ...request,
+    };
     let decision;
     try {
-      decision = await this.approval.authorize(request);
+      decision = await this.approval.authorize(enriched);
     } catch (error) {
       // A failing approval provider is a refusal, never consent and never
       // a raw provider error leaking past the permission gate.
@@ -503,6 +509,24 @@ export class WalletRuntime {
       throw new WalletError('permission-denied', `${request.action} (${decision}) for ${request.origin}`);
     }
     return decision;
+  }
+
+  /** Create a BRC-103 mutual-auth peer bound to this wallet's custody boundary (Bend OP 73/74). */
+  createAuthPeer(options = {}) {
+    return createAuthPeer({
+      keys: this.keys,
+      entropy: this.entropy,
+      ...options,
+    });
+  }
+
+  /** Create a BRC-104 authenticated HTTP fetch client bound to this wallet's custody boundary (Bend OP 73/74). */
+  createAuthFetch(options = {}) {
+    return createAuthFetch({
+      keys: this.keys,
+      entropy: this.entropy,
+      ...options,
+    });
   }
 
   /**
@@ -928,7 +952,7 @@ export class WalletRuntime {
     const amount = recipients?.reduce((total, output) => total + output.satoshis, 0n) ?? null;
     if (amount !== null) {
       await this._requireApproval({
-        origin, action: 'createPayment', satoshis: amount,
+        origin, method: 'createAction', action: 'createPayment', satoshis: amount,
         ...(payment?.labels?.length && { labels: payment.labels }),
         ...((reviewPayment || payment) ? { reference } : {}),
       });
@@ -979,7 +1003,7 @@ export class WalletRuntime {
       required,
     }, allowUnconfirmed);
     if (distribution) {
-      await this._requireApproval({ origin, action: 'createPayment', basket, satoshis: built.inputTotal });
+      await this._requireApproval({ origin, method: 'createAction', action: 'createPayment', basket, satoshis: built.inputTotal });
     }
 
     const draftOutputs = parseRawTxOutputs(built.rawTx);
@@ -1303,7 +1327,7 @@ export class WalletRuntime {
     const { record, draft, state, refBytes } = this._preparedSend(snapshot, reference, origin);
     const amount = BigInt(record.amount);
     const fee = BigInt(record.fee);
-    await this._requireApproval({ origin, action: 'createPayment', satoshis: amount, reference, labels: record.history?.labels });
+    await this._requireApproval({ origin, method: 'signAction', action: 'createPayment', satoshis: amount, reference, labels: record.history?.labels });
     const recipientLock = record.address ? p2pkhAddressToLockingScript(record.address, { network: this.network }).lockingScript : null;
     const registry = readRegistryFromMetadata(snapshot.metadata, this._registryDefaults());
     const { outpoints } = unwrap(consumer.txInputOutpoints(draft.rawTx), 'read prepared payment inputs');
@@ -1617,7 +1641,15 @@ export class WalletRuntime {
     if ((description !== undefined || labels.length) && !validActionDescription(description)) {
       throw new WalletError('bad-argument', 'invalid imported action description');
     }
-    const request = { origin, action: 'internalize', ...(reference ? { reference } : {}), ...(labels.length && { labels }) };
+    const basketInsert = outputs?.find?.((o) => o?.protocol === 'basket-insertion' || o?.protocol === 'basket insertion');
+    const request = {
+      origin,
+      method: 'internalizeAction',
+      action: 'internalize',
+      ...(basketInsert?.basket ? { basket: basketInsert.basket } : {}),
+      ...(reference ? { reference } : {}),
+      ...(labels.length && { labels }),
+    };
     await this._requireApproval(request);
 
     const verify = async () => {
@@ -2394,7 +2426,7 @@ export class WalletRuntime {
     if (!wallet.listActions) throw new WalletError('missing-dependency', 'action history requires a current wallet core');
     const timeFilterActive = labels.some(isBrc114TimeControl);
     const ordinaryQueryLabels = labels.filter(l => !isBrc114TimeControl(l));
-    const request = { origin, action: 'listActions', labels: ordinaryQueryLabels, seekPermission, ...fields };
+    const request = { origin, method: 'listActions', action: 'listActions', labels: ordinaryQueryLabels, seekPermission, ...fields };
     const permission = await this._requireApproval(request);
     const snap = await this.refreshChainEvidence();
     const state = wallet.decodeWalletState(snap.stateBytes);
@@ -2468,7 +2500,7 @@ export class WalletRuntime {
     if (offset < 0 && wallet.encodeListOutputsQuery({ offset: -1 })[1] !== 2) {
       throw new WalletError('unsupported', 'installed core lacks newest-first output queries');
     }
-    const request = { origin, action: 'listOutputs', basket, includeEntireTransactions, includeLabels, seekPermission };
+    const request = { origin, method: 'listOutputs', action: 'listOutputs', basket, includeEntireTransactions, includeLabels, seekPermission };
     const permission = await this.approval.authorize(request);
     const snap = permission === 'authorized' ? await this.refreshChainEvidence() : await this.store.load();
     const st = wallet.decodeWalletState(snap.stateBytes);
@@ -2523,7 +2555,7 @@ export class WalletRuntime {
         ['default', 'change', 'internal-vault'].includes(basket)) {
       throw new WalletError('bad-argument', 'invalid application basket or output');
     }
-    const request = { origin, action: 'relinquishOutput', basket, output };
+    const request = { origin, method: 'relinquishOutput', action: 'relinquishOutput', basket, output };
     await this._requireApproval(request);
     const txid = hexToBytes(match[1]).reverse();
     const snap = await this.store.load();
@@ -2633,7 +2665,10 @@ export class WalletRuntime {
   async getPublicKey(args = {}, origin = this.defaultOrigin) {
     const priv = this._checkBrc100Privilege(args.privileged, args.privilegedReason);
     if (args.identityKey === true) {
-      await this._requireApproval({ origin, action: 'getPublicKey', identityKey: true, privileged: priv });
+      await this._requireApproval({
+        origin, method: 'getPublicKey', action: 'getPublicKey',
+        identityKey: true, privileged: priv, privilegedReason: args.privilegedReason, seekPermission: args.seekPermission,
+      });
       if (priv) {
         if (!this.keys.privilegedPub) throw new WalletError('unsupported', 'privileged keyring is not configured');
         return { publicKey: toHex(this.keys.privilegedPub) };
@@ -2644,7 +2679,9 @@ export class WalletRuntime {
     const counterparty = this._normalizeBrc100Counterparty(args.counterparty, 'self');
     const forSelf = args.forSelf === true;
     await this._requireApproval({
-      origin, action: 'getPublicKey', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+      origin, method: 'getPublicKey', action: 'getPublicKey',
+      protocolID: [securityLevel, protocolName], keyID: keyId, counterparty,
+      privileged: priv, privilegedReason: args.privilegedReason, seekPermission: args.seekPermission,
     });
     const pub = this.keys.derivePublicKey({
       securityLevel, protocolName, keyId, counterparty, forSelf, privileged: priv,
@@ -2653,15 +2690,54 @@ export class WalletRuntime {
   }
 
   async revealCounterpartyKeyLinkage(args = {}, origin = this.defaultOrigin) {
-    this._checkBrc100Privilege(args.privileged, args.privilegedReason);
-    this._normalizeBrc100Counterparty(args.counterparty, null);
-    this._normalizeBrc100Counterparty(args.verifier, null);
+    const priv = this._checkBrc100Privilege(args.privileged, args.privilegedReason);
+    const counterparty = this._normalizeBrc100Counterparty(args.counterparty, null);
+    const verifier = this._normalizeBrc100Counterparty(args.verifier, null);
+    if (!(counterparty instanceof Uint8Array) || !(verifier instanceof Uint8Array)) {
+      throw new WalletError('bad-argument', 'counterparty and verifier must be compressed 33-byte public keys');
+    }
     // BRC-44 §BRC-29 payment namespace (0044.md:31-33): fail closed on root linkage
-    // when payment keys derive from the wallet identity root.
-    throw new WalletError(
-      'permission-denied',
-      'BRC-44 forbids counterparty root key linkage revelation because it exposes the payment namespace',
-    );
+    // unless a live BRC-116 permission engine explicitly authorizes it with a valid,
+    // non-expired, non-revoked protocol/privileged grant.
+    if (this.approval?.isBrc116 !== true) {
+      throw new WalletError(
+        'permission-denied',
+        'BRC-44 forbids counterparty root key linkage revelation because it exposes the payment namespace',
+      );
+    }
+    await this._requireApproval({
+      origin,
+      method: 'revealCounterpartyKeyLinkage',
+      action: 'revealCounterpartyKeyLinkage',
+      protocolID: [2, 'counterparty key linkage'],
+      counterparty,
+      verifier,
+      privileged: priv,
+      privilegedReason: args.privilegedReason,
+      seekPermission: args.seekPermission,
+    });
+    if (typeof this.keys.revealCounterpartyKeyLinkage !== 'function') {
+      throw new WalletError('missing-dependency', 'KeyProvider does not expose revealCounterpartyKeyLinkage');
+    }
+    const epochSeconds = typeof this.approval.now === 'function' ? Number(this.approval.now()) : Math.floor(Date.now() / 1000);
+    const revelationTime = args.revelationTime ?? new Date(epochSeconds * 1000).toISOString();
+    const rev = this.keys.revealCounterpartyKeyLinkage({
+      counterparty,
+      verifier,
+      revelationTime,
+      nonceR: this.entropy.randomBytes(32),
+      ivLinkage: this.entropy.randomBytes(32),
+      ivProof: this.entropy.randomBytes(32),
+      privileged: priv,
+    });
+    return {
+      prover: rev.prover,
+      verifier: rev.verifier,
+      counterparty: rev.counterparty,
+      revelationTime: rev.revelationTime,
+      encryptedLinkage: Array.from(rev.encryptedLinkage),
+      encryptedLinkageProof: Array.from(rev.encryptedLinkageProof),
+    };
   }
 
   async revealSpecificKeyLinkage(args = {}, origin = this.defaultOrigin) {
@@ -2673,7 +2749,9 @@ export class WalletRuntime {
       throw new WalletError('bad-argument', 'counterparty and verifier must be compressed 33-byte public keys');
     }
     await this._requireApproval({
-      origin, action: 'revealSpecificKeyLinkage', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+      origin, method: 'revealSpecificKeyLinkage', action: 'revealSpecificKeyLinkage',
+      protocolID: [securityLevel, protocolName], keyID: keyId, counterparty, verifier,
+      privileged: priv, privilegedReason: args.privilegedReason, seekPermission: args.seekPermission,
     });
     const rev = this.keys.revealSpecificKeyLinkage({
       counterparty, verifier, securityLevel, protocolName, keyId,
@@ -2699,7 +2777,9 @@ export class WalletRuntime {
     const counterparty = this._normalizeBrc100Counterparty(args.counterparty, 'self');
     const plaintext = args.plaintext instanceof Uint8Array ? args.plaintext : Uint8Array.from(args.plaintext ?? []);
     await this._requireApproval({
-      origin, action: 'encrypt', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+      origin, method: 'encrypt', action: 'encrypt',
+      protocolID: [securityLevel, protocolName], keyID: keyId, counterparty,
+      privileged: priv, privilegedReason: args.privilegedReason, seekPermission: args.seekPermission,
     });
     const ciphertext = this.keys.encrypt({
       securityLevel, protocolName, keyId, counterparty,
@@ -2714,7 +2794,9 @@ export class WalletRuntime {
     const counterparty = this._normalizeBrc100Counterparty(args.counterparty, 'self');
     const ciphertext = args.ciphertext instanceof Uint8Array ? args.ciphertext : Uint8Array.from(args.ciphertext ?? []);
     await this._requireApproval({
-      origin, action: 'decrypt', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+      origin, method: 'decrypt', action: 'decrypt',
+      protocolID: [securityLevel, protocolName], keyID: keyId, counterparty,
+      privileged: priv, privilegedReason: args.privilegedReason, seekPermission: args.seekPermission,
     });
     const plaintext = this.keys.decrypt({
       securityLevel, protocolName, keyId, counterparty, ciphertext, privileged: priv,
@@ -2728,7 +2810,9 @@ export class WalletRuntime {
     const counterparty = this._normalizeBrc100Counterparty(args.counterparty, 'self');
     const data = args.data instanceof Uint8Array ? args.data : Uint8Array.from(args.data ?? []);
     await this._requireApproval({
-      origin, action: 'createHmac', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+      origin, method: 'createHmac', action: 'createHmac',
+      protocolID: [securityLevel, protocolName], keyID: keyId, counterparty,
+      privileged: priv, privilegedReason: args.privilegedReason, seekPermission: args.seekPermission,
     });
     const hmac = this.keys.createHmac({
       securityLevel, protocolName, keyId, counterparty, data, privileged: priv,
@@ -2743,7 +2827,9 @@ export class WalletRuntime {
     const data = args.data instanceof Uint8Array ? args.data : Uint8Array.from(args.data ?? []);
     const hmac = args.hmac instanceof Uint8Array ? args.hmac : Uint8Array.from(args.hmac ?? []);
     await this._requireApproval({
-      origin, action: 'verifyHmac', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+      origin, method: 'verifyHmac', action: 'verifyHmac',
+      protocolID: [securityLevel, protocolName], keyID: keyId, counterparty,
+      privileged: priv, privilegedReason: args.privilegedReason, seekPermission: args.seekPermission,
     });
     return this.keys.verifyHmac({
       securityLevel, protocolName, keyId, counterparty, data, hmac, privileged: priv,
@@ -2759,7 +2845,9 @@ export class WalletRuntime {
       ? (args.hashToDirectlySign instanceof Uint8Array ? args.hashToDirectlySign : Uint8Array.from(args.hashToDirectlySign))
       : undefined;
     await this._requireApproval({
-      origin, action: 'createSignature', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+      origin, method: 'createSignature', action: 'createSignature',
+      protocolID: [securityLevel, protocolName], keyID: keyId, counterparty,
+      privileged: priv, privilegedReason: args.privilegedReason, seekPermission: args.seekPermission,
     });
     const signature = this.keys.createSignature({
       securityLevel, protocolName, keyId, counterparty, data, hashToDirectlySign, privileged: priv,
@@ -2778,7 +2866,9 @@ export class WalletRuntime {
       : undefined;
     const signature = args.signature instanceof Uint8Array ? args.signature : Uint8Array.from(args.signature ?? []);
     await this._requireApproval({
-      origin, action: 'verifySignature', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+      origin, method: 'verifySignature', action: 'verifySignature',
+      protocolID: [securityLevel, protocolName], keyID: keyId, counterparty,
+      privileged: priv, privilegedReason: args.privilegedReason, seekPermission: args.seekPermission,
     });
     return this.keys.verifySignature({
       securityLevel, protocolName, keyId, counterparty, forSelf,
@@ -2797,7 +2887,10 @@ export class WalletRuntime {
     if (!Number.isInteger(limit) || limit < 1 || limit > 10000 || !Number.isInteger(offset) || offset < 0) {
       throw new WalletError('bad-argument', 'invalid discovery pagination');
     }
-    await this._requireApproval({ origin, action: 'discoverByIdentityKey', identityKey: args.identityKey, seekPermission });
+    await this._requireApproval({
+      origin, method: 'discoverByIdentityKey', action: 'discoverByIdentityKey',
+      identityKey: args.identityKey, verifier: args.identityKey, seekPermission,
+    });
     if (this.discovery?.discoverByIdentityKey) {
       return this.discovery.discoverByIdentityKey({ identityKey: args.identityKey, limit, offset, seekPermission }, origin);
     }
@@ -2816,7 +2909,10 @@ export class WalletRuntime {
     if (!Number.isInteger(limit) || limit < 1 || limit > 10000 || !Number.isInteger(offset) || offset < 0) {
       throw new WalletError('bad-argument', 'invalid discovery pagination');
     }
-    await this._requireApproval({ origin, action: 'discoverByAttributes', attributes: args.attributes, seekPermission });
+    await this._requireApproval({
+      origin, method: 'discoverByAttributes', action: 'discoverByAttributes',
+      attributes: args.attributes, fields: Object.keys(args.attributes), seekPermission,
+    });
     if (this.discovery?.discoverByAttributes) {
       return this.discovery.discoverByAttributes({ attributes: args.attributes, limit, offset, seekPermission }, origin);
     }

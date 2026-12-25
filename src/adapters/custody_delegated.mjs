@@ -145,6 +145,61 @@ export function createCompanionSignerDevice({
       }), 'device revealSpecificKeyLinkage');
     },
 
+    revealCounterpartyKeyLinkage({
+      counterparty, verifier, revelationTime, nonceR, ivLinkage, ivProof, privileged = false,
+    }) {
+      if (!wallet.linkage?.revealCounterparty) {
+        throw new WalletError('missing-dependency', 'BRC-69/94 counterparty key linkage requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.revealCounterparty({
+        proverPriv: activePriv(privileged), counterparty, verifier, revelationTime, nonceR, ivLinkage, ivProof,
+      }), 'device revealCounterpartyKeyLinkage');
+    },
+
+    decryptCounterpartyKeyLinkage(opts) {
+      if (!wallet.linkage?.decryptCounterparty) {
+        throw new WalletError('missing-dependency', 'BRC-69/94 counterparty key linkage requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.decryptCounterparty({
+        ...opts, verifierPriv: activePriv(opts.privileged),
+      }), 'device decryptCounterpartyKeyLinkage');
+    },
+
+    brc103Operation(operation, inputs = {}) {
+      if (!wallet.brc103) return { status: 'missing-dependency' };
+      const { localPriv: _ignored, ...safeInputs } = inputs ?? {};
+      switch (operation) {
+        case 'initiateHandshake':
+        case 'receiveInitialRequest':
+        case 'receiveInitialResponse':
+        case 'sendCertificateRequest':
+        case 'receiveCertificateRequest':
+        case 'sendCertificateResponse':
+        case 'receiveCertificateResponse':
+        case 'sendGeneral':
+        case 'receiveGeneral':
+          return wallet.brc103[operation]({ ...safeInputs, localPriv: idPriv });
+        case 'setRevocationView':
+          return wallet.brc103.setRevocationView(safeInputs);
+        default:
+          return { status: 'unsupported' };
+      }
+    },
+
+    brc104Operation(operation, inputs = {}) {
+      if (!wallet.brc104) return { status: 'missing-dependency' };
+      const { localPriv: _ignored, ...safeInputs } = inputs ?? {};
+      switch (operation) {
+        case 'signHttpRequest':
+        case 'verifyHttpRequest':
+        case 'signHttpResponse':
+        case 'verifyHttpResponse':
+          return wallet.brc104[operation]({ ...safeInputs, localPriv: idPriv });
+        default:
+          return { status: 'unsupported' };
+      }
+    },
+
     signInput({
       draftTx, inputIndex, sourceSatoshis, sourceLockingScript,
       expectedRecipientScript = null, expectedRecipientSatoshis = null, expectedOutputs = null,
@@ -248,6 +303,18 @@ export function createDelegatedKeyProvider(device) {
     createSignature: (opts) => device.createSignature(opts),
     verifySignature: (opts) => device.verifySignature(opts),
     revealSpecificKeyLinkage: (opts) => device.revealSpecificKeyLinkage(opts),
+    ...(typeof device.revealCounterpartyKeyLinkage === 'function' && {
+      revealCounterpartyKeyLinkage: (opts) => device.revealCounterpartyKeyLinkage(opts),
+    }),
+    ...(typeof device.decryptCounterpartyKeyLinkage === 'function' && {
+      decryptCounterpartyKeyLinkage: (opts) => device.decryptCounterpartyKeyLinkage(opts),
+    }),
+    ...(typeof device.brc103Operation === 'function' && {
+      brc103Operation: (op, inputs) => device.brc103Operation(op, inputs),
+    }),
+    ...(typeof device.brc104Operation === 'function' && {
+      brc104Operation: (op, inputs) => device.brc104Operation(op, inputs),
+    }),
     signInput: (req) => device.signInput(req),
     ...(typeof device.signProtectedLifecycle === 'function' && {
       signProtectedLifecycle: (request) => device.signProtectedLifecycle(request),

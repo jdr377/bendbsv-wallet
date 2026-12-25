@@ -24,7 +24,7 @@
   },
   "scripts": {
     "check:core": "node scripts/check_installed_core.mjs",
-    "test": "node test/run_all.mjs && node test/test_header_store.mjs && node test/test_reconciler.mjs && node test/test_peer_adapters.mjs && node test/test_recoverable_flow.mjs && node test/test_brc100_outputs.mjs && node test/test_brc100_complete.mjs && node test/test_wave6_approval.mjs && node test/test_address_bend.mjs && node test/test_brc153_reference_history.mjs",
+    "test": "node test/run_all.mjs && node test/test_header_store.mjs && node test/test_reconciler.mjs && node test/test_peer_adapters.mjs && node test/test_recoverable_flow.mjs && node test/test_brc100_outputs.mjs && node test/test_brc100_complete.mjs && node test/test_wave6_approval.mjs && node test/test_address_bend.mjs && node test/test_brc153_reference_history.mjs && node test/test_brc116_permissions.mjs && node test/test_brc103_104_auth.mjs",
     "test:receive": "node test/test_receive_bridge.mjs && node test/test_receive_projection.mjs && node test/test_bend_receive_transitions.mjs && node test/test_receive_store_contract.mjs && node test/test_receive_crash.mjs && node test/test_store_writer_ownership.mjs && node test/test_store_writer_exclusion.mjs && node test/test_receive_single_save.mjs && node test/test_receive_gap_oracle.mjs && node test/test_receive_gap_decision.mjs",
     "test:installed": "npm run check:core && npm test && npm run test:receive",
     "demo": "node demo/server.mjs",

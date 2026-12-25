@@ -64,7 +64,14 @@ export class CertificateRuntime {
     if (await this.policy.authorize(request) !== 'authorized') {
       throw new WalletError('permission-denied', action);
     }
-    await this.wallet._requireApproval(request);
+    const certType = scope.type ?? (Array.isArray(scope.types) ? scope.types[0] : undefined);
+    const verifier = scope.verifier ?? scope.certifier ?? (Array.isArray(scope.certifiers) ? scope.certifiers[0] : undefined);
+    await this.wallet._requireApproval({
+      ...request,
+      method: action,
+      ...(certType !== undefined ? { certType } : {}),
+      ...(verifier !== undefined ? { verifier } : {}),
+    });
   }
 
   async revocation(certificate) {

@@ -60,7 +60,28 @@ export { create1SatStackPeer } from './src/adapters/peer_1sat_stack.mjs';
 export { createDirectArcPeer } from './src/adapters/peer_direct_arc.mjs';
 export { createCompositePeer } from './src/adapters/peer_composite.mjs';
 
-export { createApprovalPolicy } from './src/adapters/approval_policy.mjs';
+export {
+  createApprovalPolicy,
+  createBrc116ApprovalPolicy,
+  ADMIN_TOKEN_BASKETS,
+  normalizeOriginator,
+  parseManifest,
+  scanManifestDescriptions,
+  validateManifestUrl,
+} from './src/adapters/approval_policy.mjs';
+export {
+  createAuthPeer,
+  encodeVerifiableCertificate,
+  serializeAuthMessage,
+  deserializeAuthMessage,
+} from './src/runtime/auth_peer.mjs';
+export {
+  BRC104_HEADERS,
+  buildBrc104AuthHeaders,
+  extractBrc104Headers,
+  createAuthFetch,
+  createAuthHttpHandler,
+} from './src/runtime/auth_http.mjs';
 export { webCryptoEntropy, deterministicEntropy } from './src/adapters/entropy.mjs';
 
 export { createBrowserExtensionWallet } from './src/recipes/browser_extension.mjs';

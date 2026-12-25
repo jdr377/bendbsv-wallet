@@ -1,3 +1,12 @@
+export {
+  createBrc116ApprovalPolicy,
+  ADMIN_TOKEN_BASKETS,
+  normalizeOriginator,
+  parseManifest,
+  scanManifestDescriptions,
+  validateManifestUrl,
+} from './brc116_permissions.mjs';
+
 /**
  * Originator-scoped ApprovalPolicy adapter (default deny for unknown origins).
  */

@@ -107,6 +107,61 @@ export function createLocalKeyProvider({ identityPriv, fundingPriv, privilegedPr
       }), 'decryptSpecificKeyLinkage');
     },
 
+    revealCounterpartyKeyLinkage({
+      counterparty, verifier, revelationTime, nonceR, ivLinkage, ivProof, privileged = false,
+    }) {
+      if (!wallet.linkage?.revealCounterparty) {
+        throw new WalletError('missing-dependency', 'BRC-69/94 counterparty key linkage requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.revealCounterparty({
+        proverPriv: activePriv(privileged), counterparty, verifier, revelationTime, nonceR, ivLinkage, ivProof,
+      }), 'revealCounterpartyKeyLinkage');
+    },
+
+    decryptCounterpartyKeyLinkage(opts) {
+      if (!wallet.linkage?.decryptCounterparty) {
+        throw new WalletError('missing-dependency', 'BRC-69/94 counterparty key linkage requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.decryptCounterparty({
+        ...opts, verifierPriv: activePriv(opts.privileged),
+      }), 'decryptCounterpartyKeyLinkage');
+    },
+
+    brc103Operation(operation, inputs = {}) {
+      if (!wallet.brc103) return { status: 'missing-dependency' };
+      const { localPriv: _ignored, ...safeInputs } = inputs ?? {};
+      switch (operation) {
+        case 'initiateHandshake':
+        case 'receiveInitialRequest':
+        case 'receiveInitialResponse':
+        case 'sendCertificateRequest':
+        case 'receiveCertificateRequest':
+        case 'sendCertificateResponse':
+        case 'receiveCertificateResponse':
+        case 'sendGeneral':
+        case 'receiveGeneral':
+          return wallet.brc103[operation]({ ...safeInputs, localPriv: idPriv });
+        case 'setRevocationView':
+          return wallet.brc103.setRevocationView(safeInputs);
+        default:
+          return { status: 'unsupported' };
+      }
+    },
+
+    brc104Operation(operation, inputs = {}) {
+      if (!wallet.brc104) return { status: 'missing-dependency' };
+      const { localPriv: _ignored, ...safeInputs } = inputs ?? {};
+      switch (operation) {
+        case 'signHttpRequest':
+        case 'verifyHttpRequest':
+        case 'signHttpResponse':
+        case 'verifyHttpResponse':
+          return wallet.brc104[operation]({ ...safeInputs, localPriv: idPriv });
+        default:
+          return { status: 'unsupported' };
+      }
+    },
+
     signInput({ draftTx, inputIndex, sourceSatoshis, sourceLockingScript, derivation = null }) {
       const keyRes = resolveSigningKey(idPriv, fundPriv, fundingPub, derivation, sourceLockingScript);
       if (keyRes.status !== 'ok') return { status: keyRes.status };

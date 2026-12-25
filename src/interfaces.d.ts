@@ -134,6 +134,18 @@ export interface KeyProvider {
     outputs: Array<Record<string, unknown>>;
     spv: SpvOptions;
   }): unknown;
+  revealCounterpartyKeyLinkage?(options: {
+    counterparty: Uint8Array | string;
+    verifier: Uint8Array | string;
+    revelationTime: string;
+    nonceR: Uint8Array | string;
+    ivLinkage: Uint8Array | string;
+    ivProof: Uint8Array | string;
+    privileged?: boolean;
+  }): Record<string, unknown>;
+  decryptCounterpartyKeyLinkage?(options: Record<string, unknown>): Record<string, unknown>;
+  brc103Operation?(operation: string, inputs?: Record<string, unknown>): { status: string; [key: string]: unknown };
+  brc104Operation?(operation: string, inputs?: Record<string, unknown>): { status: string; [key: string]: unknown };
 }
 
 export interface ChainProvider {
@@ -828,22 +840,280 @@ export declare function createCompositePeer(options: {
 
 export interface ApprovalRequest {
   origin: string;
+  method?: string;
   labels?: string[];
   seekPermission?: boolean;
   includeLabels?: boolean;
   action: 'listOutputs' | 'relinquishOutput' | 'listActions' | 'createPayment' | 'createReceiveAddress' | 'abortAction' | 'internalize' | 'signMessage' | 'encryptMessage'
-    | 'acquireCertificate' | 'listCertificates' | 'proveCertificate' | 'relinquishCertificate';
+    | 'acquireCertificate' | 'listCertificates' | 'proveCertificate' | 'relinquishCertificate'
+    | 'getPublicKey' | 'revealCounterpartyKeyLinkage' | 'revealSpecificKeyLinkage'
+    | 'encrypt' | 'decrypt' | 'createHmac' | 'verifyHmac' | 'createSignature' | 'verifySignature'
+    | 'discoverByIdentityKey' | 'discoverByAttributes';
+  protocolID?: [0 | 1 | 2, string];
+  keyID?: string;
+  counterparty?: 'self' | 'anyone' | Uint8Array | string;
   basket?: string | null;
+  certType?: string;
+  verifier?: Uint8Array | string;
+  fields?: readonly string[];
   output?: string;
   satoshis?: bigint;
   reference?: string;
+  privileged?: boolean;
+  privilegedReason?: string;
+  identityKey?: boolean | string;
   protectedRoots?: Array<{ txidHex: string; mode: 'timestamp' | 'blockheight'; deadline: bigint; foreign: boolean }>;
   protectedTokens?: Array<ProtectedTokenOutpoint & { assetId: string; units: bigint }>;
 }
 
 export interface ApprovalPolicy {
+  readonly isBrc116?: boolean;
   authorize(request: ApprovalRequest): Promise<'authorized' | 'prompt-required' | 'denied'> | ('authorized' | 'prompt-required' | 'denied');
 }
+
+/* ============================================================================
+ * BRC-116 / BRC-73 / BRC-43 Live Permission Engine (OP 75)
+ * ============================================================================ */
+
+export type Brc116Clock = bigint | number | (() => bigint | number) | { now(): bigint | number };
+
+export type Brc116GrantScope =
+  | { kind: 'protocol'; protocolID: [0 | 1 | 2, string]; counterparty?: 'self' | 'anyone' | Uint8Array | string }
+  | { kind: 'basket'; basket: string }
+  | { kind: 'certificate'; certType: string; verifier: Uint8Array | string; fields: string[] }
+  | { kind: 'certificate-legacy'; certType: string; verifier: Uint8Array | string }
+  | { kind: 'spending'; authorizedSatoshis: bigint | number };
+
+export interface Brc116GrantRecord {
+  id: string;
+  originator: string;
+  expiry: bigint;
+  revoked: boolean;
+  scope: Brc116GrantScope;
+  tokenBasket: string;
+  createdAt: bigint;
+}
+
+export interface Brc116PromptContext {
+  request: ApprovalRequest;
+  method: string;
+  originator: string;
+  op: Record<string, unknown>;
+  decision: 'prompt-required';
+  route: 'none' | 'renewal' | 'pact' | 'peer-grouped' | 'grouped' | 'individual';
+  reason: string;
+  missingProtocols: string[];
+  manifestWarnings: string[];
+  now: bigint;
+}
+
+export type Brc116PromptReply =
+  | 'authorized'
+  | 'denied'
+  | boolean
+  | {
+      decision?: 'authorized' | 'denied';
+      grant?: { scope: Brc116GrantScope; expiry?: bigint | number | null };
+      grants?: Array<{ scope: Brc116GrantScope; expiry?: bigint | number | null }>;
+      renewGrantId?: string;
+      expiry?: bigint | number | null;
+      whitelist?: Array<{ counterparty: 'self' | 'anyone' | Uint8Array | string; protocolName: string }>;
+      once?: boolean;
+      nonce?: string;
+    };
+
+export interface Brc116ApprovalPolicy extends ApprovalPolicy {
+  readonly isBrc116: true;
+  now(): bigint;
+  evaluate(request: ApprovalRequest & { op?: Record<string, unknown>; originator?: string }): Record<string, unknown>;
+  grant(spec: { id?: string; originator: string; scope: Brc116GrantScope; expiry?: bigint | number | null }): Brc116GrantRecord;
+  renew(grantId: string, newExpiry?: bigint | number | null): Brc116GrantRecord;
+  revoke(grantId: string): Brc116GrantRecord;
+  listGrants(filter?: { originator?: string | null; includeRevoked?: boolean }): Brc116GrantRecord[];
+  getSpentLedger(originator?: string | null): Array<{ originator: string; satoshis: bigint }>;
+  getTotalSpent(originator: string): bigint;
+  resetSpendLedger(originator?: string | null): void;
+  registerManifest(originator: string, rawManifest: string | Record<string, unknown>, options?: { url?: string | null; strict?: boolean }): {
+    originator: string;
+    namespace: 'metanet' | 'babbage' | null;
+    deprecatedNamespace: boolean;
+    warnings: string[];
+    suspicious: boolean;
+    manifest: Record<string, unknown> | null;
+    parsedManifest: Record<string, unknown> | null;
+  };
+  parseManifest(input: string | Record<string, unknown>): Record<string, unknown>;
+  scanManifestDescriptions(rawManifest: Record<string, unknown>): string[];
+  validateManifestUrl(originator: string, urlString: string): { ok: boolean; reason?: string; normalizedOriginator?: string };
+  exportState(): Record<string, unknown>;
+  importState(snapshot: Record<string, unknown>): void;
+}
+
+export declare const ADMIN_TOKEN_BASKETS: Readonly<{
+  protocol: 'admin protocol-permission';
+  basket: 'admin basket-access';
+  certificate: 'admin certificate-access';
+  'certificate-legacy': 'admin certificate-access';
+  spending: 'admin spending-authorization';
+}>;
+
+export declare function normalizeOriginator(origin: string): string;
+export declare function parseManifest(input: string | Record<string, unknown>): Record<string, unknown>;
+export declare function scanManifestDescriptions(rawManifest: Record<string, unknown>): string[];
+export declare function validateManifestUrl(originator: string, urlString: string): { ok: boolean; reason?: string; normalizedOriginator?: string };
+
+export declare function createBrc116ApprovalPolicy(options?: {
+  clock?: Brc116Clock;
+  grants?: Array<{ id?: string; originator: string; scope: Brc116GrantScope; expiry?: bigint | number | null; revoked?: boolean }>;
+  events?: Array<Record<string, unknown>>;
+  spendLedger?: Array<{ originator: string; satoshis: bigint | number }>;
+  registry?: Array<{ namespace: 'protocol' | 'basket' | 'label' | number; category?: 'asset' | 'infrastructure' | 'reserved' | number; schemeId: string }>;
+  whitelist?: Array<{ counterparty: 'self' | 'anyone' | Uint8Array | string; protocolName: string }>;
+  manifestRegistry?: Map<string, Record<string, unknown>> | Record<string, Record<string, unknown>> | ((originator: string) => Record<string, unknown> | null) | null;
+  adminOrigins?: string[];
+  groupedEnabled?: boolean;
+  pactEnabled?: boolean;
+  seekingDisabled?: boolean;
+  rejectSuspiciousManifests?: boolean;
+  defaultGrantTtl?: bigint | number;
+  onPrompt?: ((context: Brc116PromptContext) => Brc116PromptReply | Promise<Brc116PromptReply>) | null;
+  onPersist?: ((snapshot: Record<string, unknown>) => void | Promise<void>) | null;
+}): Brc116ApprovalPolicy;
+
+/* ============================================================================
+ * BRC-103 Mutual Auth Peer & BRC-104 Authenticated HTTP Transport (OP 73 / OP 74)
+ * ============================================================================ */
+
+export interface AuthCertPolicy {
+  certifiers?: Array<Uint8Array | string>;
+  types?: Array<{ typeId: Uint8Array | string; fields?: string[] }>;
+  revocation?: {
+    observations?: Array<{ txid: Uint8Array | string; vout: number; status: 'unknown' | 'unspent' | 'spent' }>;
+    allowDisabledTypes?: Array<Uint8Array | string>;
+  };
+}
+
+export interface AuthPeerOptions {
+  keys?: KeyProvider | null;
+  runtime?: WalletRuntime | null;
+  entropy?: EntropyProvider | null;
+  clock?: Brc116Clock;
+  sessionTtl?: bigint | number;
+  maxClockSkew?: bigint | number;
+  requestedCertificates?: AuthCertPolicy | null;
+  onCertificatesRequested?: ((policy: Record<string, unknown>, context: { peerIdentityKey: Uint8Array; sessionNonce?: Uint8Array }) => Array<Uint8Array | { certificateBinary: Uint8Array; keyringForVerifier: Record<string, string | Uint8Array> }> | Promise<Array<Uint8Array | { certificateBinary: Uint8Array; keyringForVerifier: Record<string, string | Uint8Array> }>>) | null;
+  onCertificatesVerified?: ((certs: Array<{ certificateBinary: Uint8Array; revealedFields: Record<string, string> }>, context: { peerIdentityKey: Uint8Array }) => void | Promise<void>) | null;
+  initialState?: Uint8Array;
+}
+
+export interface AuthPeer {
+  readonly identityKey: Uint8Array;
+  readonly identityKeyHex: string;
+  getStateBytes(): Uint8Array;
+  getTimePolicy(): { now: bigint; sessionTtl: bigint; maxClockSkew: bigint };
+  getSession(peerIdentityKey: Uint8Array | string): {
+    peerIdentityKey: Uint8Array;
+    peerIdentityKeyHex: string;
+    sessionNonce: Uint8Array;
+    peerNonce: Uint8Array | null;
+    authenticated: boolean;
+    verifiedCertificates: Array<{ certificateBinary: Uint8Array; revealedFields: Record<string, string> }>;
+  } | null;
+  hasSession(peerIdentityKey: Uint8Array | string): boolean;
+  initiateHandshake(options?: { expectedPeer?: Uint8Array | string | null; certPolicy?: AuthCertPolicy | null }): { sessionNonce: Uint8Array; message: Record<string, unknown> };
+  receiveInitialRequest(request: Record<string, unknown>, options?: { serverPolicy?: AuthCertPolicy | null; certsToSend?: Array<Uint8Array | { certificateBinary: Uint8Array; keyringForVerifier: Record<string, string | Uint8Array> }> | null }): Promise<{ sessionNonce: Uint8Array; peerIdentityKey: Uint8Array; peerIdentityKeyHex: string; message: Record<string, unknown> }>;
+  receiveInitialResponse(response: Record<string, unknown>): Promise<{ peerIdentityKey: Uint8Array; peerIdentityKeyHex: string; sessionNonce: Uint8Array; verifiedCertificates: Array<{ certificateBinary: Uint8Array; revealedFields: Record<string, string> }>; requestedCertificates: Record<string, unknown> | null }>;
+  sendCertificateRequest(options: { peerIdentityKey?: Uint8Array | string | null; sessionNonce?: Uint8Array | string | null; certPolicy: AuthCertPolicy }): { message: Record<string, unknown> };
+  receiveCertificateRequest(message: Record<string, unknown>): { peerIdentityKey: Uint8Array; peerIdentityKeyHex: string; requestedCertificates: Record<string, unknown> };
+  sendCertificateResponse(options: { peerIdentityKey?: Uint8Array | string | null; sessionNonce?: Uint8Array | string | null; certificates?: Array<Uint8Array | { certificateBinary: Uint8Array; keyringForVerifier: Record<string, string | Uint8Array> }> }): { message: Record<string, unknown> };
+  receiveCertificateResponse(message: Record<string, unknown>): Promise<{ peerIdentityKey: Uint8Array; peerIdentityKeyHex: string; verifiedCertificates: Array<{ certificateBinary: Uint8Array; revealedFields: Record<string, string> }> }>;
+  sendGeneral(options: { peerIdentityKey?: Uint8Array | string | null; sessionNonce?: Uint8Array | string | null; payload: Uint8Array | string }): { message: Record<string, unknown> };
+  receiveGeneral(message: Record<string, unknown>): { peerIdentityKey: Uint8Array; peerIdentityKeyHex: string; payload: Uint8Array; text(): string };
+  setRevocationView(options: { peerIdentityKey?: Uint8Array | string | null; sessionNonce?: Uint8Array | string | null; revocation: NonNullable<AuthCertPolicy['revocation']> }): { ok: true };
+  signHttpRequest(options: Record<string, unknown>): { auth: Record<string, unknown>; preimage: Uint8Array; signedHeaders: Array<[string, string]>; requestId: Uint8Array };
+  verifyHttpRequest(options: Record<string, unknown>): { peerIdentityKey: Uint8Array; peerIdentityKeyHex: string; signedPath: string; signedHeaders: Array<[string, string]> };
+  signHttpResponse(options: Record<string, unknown>): { auth: Record<string, unknown>; preimage: Uint8Array; signedHeaders: Array<[string, string]> };
+  verifyHttpResponse(options: Record<string, unknown>): { peerIdentityKey: Uint8Array; peerIdentityKeyHex: string; statusCode: number; signedHeaders: Array<[string, string]> };
+}
+
+export declare function createAuthPeer(options?: AuthPeerOptions): AuthPeer;
+export declare function encodeVerifiableCertificate(cert: Uint8Array | { certificateBinary: Uint8Array; keyringForVerifier?: Record<string, string | Uint8Array> }): Uint8Array;
+export declare function serializeAuthMessage(msg: Record<string, unknown>): Record<string, unknown>;
+export declare function deserializeAuthMessage(raw: Record<string, unknown>): Record<string, unknown>;
+
+export declare const BRC104_HEADERS: Readonly<{
+  VERSION: 'x-bsv-auth-version';
+  MESSAGE_TYPE: 'x-bsv-auth-message-type';
+  IDENTITY_KEY: 'x-bsv-auth-identity-key';
+  NONCE: 'x-bsv-auth-nonce';
+  YOUR_NONCE: 'x-bsv-auth-your-nonce';
+  REQUEST_ID: 'x-bsv-auth-request-id';
+  SIGNATURE: 'x-bsv-auth-signature';
+}>;
+
+export declare function buildBrc104AuthHeaders(auth: Record<string, unknown>): Array<[string, string]>;
+export declare function extractBrc104Headers(rawOrHeaders: unknown): {
+  hasAuth: boolean;
+  auth: Record<string, unknown> | null;
+  appHeaders: Array<[string, string]>;
+  allHeaders: Array<[string, string]>;
+};
+
+export interface AuthFetchResponse {
+  ok: boolean;
+  status: number;
+  headers: Headers;
+  rawHeaders: Array<[string, string]>;
+  signedHeaders: Array<[string, string]>;
+  peerIdentityKey: Uint8Array;
+  peerIdentityKeyHex: string;
+  verifiedCertificates: Array<{ certificateBinary: Uint8Array; revealedFields: Record<string, string> }>;
+  body: Uint8Array;
+  bytes(): Promise<Uint8Array>;
+  text(): Promise<string>;
+  json(): Promise<unknown>;
+}
+
+export interface AuthFetchFunction {
+  (url: string | URL, init?: {
+    method?: string;
+    headers?: HeadersInit | Array<[string, string]>;
+    body?: Uint8Array | ArrayBuffer | string | null;
+    expectedPeer?: Uint8Array | string | null;
+    certPolicy?: AuthCertPolicy | null;
+    forceHandshake?: boolean;
+  }): Promise<AuthFetchResponse>;
+  readonly peer: AuthPeer;
+  handshake(originUrl: string | URL, options?: { expectedPeer?: Uint8Array | string | null; certPolicy?: AuthCertPolicy | null }): Promise<Record<string, unknown>>;
+  requestCertificates(originUrl: string | URL, certPolicy: AuthCertPolicy): Promise<{ peerIdentityKey: Uint8Array; peerIdentityKeyHex: string; verifiedCertificates: Array<{ certificateBinary: Uint8Array; revealedFields: Record<string, string> }> }>;
+  clearSession(originUrl: string | URL): void;
+}
+
+export declare function createAuthFetch(options?: AuthPeerOptions & {
+  peer?: AuthPeer | null;
+  fetchImpl?: typeof fetch;
+  authPath?: string;
+}): AuthFetchFunction;
+
+export declare function createAuthHttpHandler(options: AuthPeerOptions & {
+  peer?: AuthPeer | null;
+  authPath?: string;
+  requireCertificates?: boolean;
+  handler: (ctx: {
+    method: string;
+    path: string;
+    query: string | null;
+    headers: Array<[string, string]>;
+    signedHeaders: Array<[string, string]>;
+    body: Uint8Array;
+    bodyText: string;
+    json(): unknown;
+    peerIdentityKey: Uint8Array;
+    peerIdentityKeyHex: string;
+    verifiedCertificates: Array<{ certificateBinary: Uint8Array; revealedFields: Record<string, string> }>;
+    req: unknown;
+  }) => { status?: number; headers?: Record<string, string> | Array<[string, string]>; body?: Uint8Array | string | null; json?: unknown } | Promise<{ status?: number; headers?: Record<string, string> | Array<[string, string]>; body?: Uint8Array | string | null; json?: unknown }>;
+}): ((req: unknown, res: unknown) => Promise<void>) & { readonly peer: AuthPeer };
 
 export interface EntropyProvider {
   randomBytes(length: number): Uint8Array;
@@ -1237,4 +1507,6 @@ export declare class WalletRuntime {
   verifyMessage(options: { envelope: Uint8Array; message: Uint8Array | string }): Uint8Array;
   encryptMessage(options: { recipientPub: Uint8Array; plaintext: Uint8Array | string; origin?: string }): Promise<Uint8Array>;
   decryptMessage(envelope: Uint8Array): { senderPub: Uint8Array; plaintext: Uint8Array };
+  createAuthPeer(options?: Omit<AuthPeerOptions, 'keys' | 'runtime'>): AuthPeer;
+  createAuthFetch(options?: Omit<AuthPeerOptions, 'keys' | 'runtime'> & { peer?: AuthPeer | null; fetchImpl?: typeof fetch; authPath?: string }): AuthFetchFunction;
 }
