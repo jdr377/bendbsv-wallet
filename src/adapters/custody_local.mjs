@@ -13,21 +13,98 @@ function mustOk(res, label) {
 /**
  * Local software BRC-42/43 KeyProvider backed by @bendbsv/core.
  */
-export function createLocalKeyProvider({ identityPriv, fundingPriv }) {
+export function createLocalKeyProvider({ identityPriv, fundingPriv, privilegedPriv = null }) {
   const idPriv = Uint8Array.from(identityPriv);
   const identityPub = mustOk(consumer.publicKeyFromPrivate(idPriv), 'identityPub').publicKey;
   const fundPriv = mustOk(fundingKey(idPriv, identityPub, fundingPriv), 'distinct funding key required').privateKey;
   const fundingPub = mustOk(consumer.publicKeyFromPrivate(fundPriv), 'fundingPub').publicKey;
+  const privKey = privilegedPriv ? Uint8Array.from(privilegedPriv) : null;
+  const privilegedPub = privKey ? mustOk(consumer.publicKeyFromPrivate(privKey), 'privilegedPub').publicKey : null;
+
+  function activePriv(privileged) {
+    if (!privileged) return idPriv;
+    if (!privKey) throw new WalletError('unsupported', 'privileged keyring is not configured');
+    return privKey;
+  }
 
   return {
     kind: 'local',
     get identityPub() { return identityPub.slice(); },
     get fundingPub() { return fundingPub.slice(); },
+    get privilegedPub() { return privilegedPub ? privilegedPub.slice() : null; },
 
-    derivePublicKey({ securityLevel, protocolName, keyId, counterparty = 'self', forSelf = false }) {
+    derivePublicKey({ securityLevel, protocolName, keyId, counterparty = 'self', forSelf = false, privileged = false }) {
       return mustOk(wallet.brc43Derive({
-        securityLevel, protocolName, keyId, counterparty, forSelf, wantPrivate: false, privateKey: idPriv,
+        securityLevel, protocolName, keyId, counterparty, forSelf, wantPrivate: false, privateKey: activePriv(privileged),
       }), 'brc43Derive').publicKey;
+    },
+
+    encrypt({ securityLevel, protocolName, keyId, counterparty = 'self', iv, plaintext, privileged = false }) {
+      return mustOk(wallet.brc2Encrypt({
+        securityLevel, protocolName, keyId, counterparty, iv, plaintext, privateKey: activePriv(privileged),
+      }), 'brc2Encrypt').ciphertext;
+    },
+
+    decrypt({ securityLevel, protocolName, keyId, counterparty = 'self', ciphertext, privileged = false }) {
+      return mustOk(wallet.brc2Decrypt({
+        securityLevel, protocolName, keyId, counterparty, ciphertext, privateKey: activePriv(privileged),
+      }), 'brc2Decrypt').plaintext;
+    },
+
+    createHmac({ securityLevel, protocolName, keyId, counterparty = 'self', data, privileged = false }) {
+      return mustOk(wallet.brc2CreateHmac({
+        securityLevel, protocolName, keyId, counterparty, data, privateKey: activePriv(privileged),
+      }), 'brc2CreateHmac').hmac;
+    },
+
+    verifyHmac({ securityLevel, protocolName, keyId, counterparty = 'self', data, hmac, privileged = false }) {
+      const res = wallet.brc2VerifyHmac({
+        securityLevel, protocolName, keyId, counterparty, data, hmac, privateKey: activePriv(privileged),
+      });
+      if (res.status === 'ok') return { valid: true };
+      throw new WalletError(res.status, 'brc2VerifyHmac');
+    },
+
+    createSignature({
+      securityLevel, protocolName, keyId, counterparty = 'anyone',
+      data = undefined, hashToDirectlySign = undefined, privileged = false,
+    }) {
+      return mustOk(wallet.brc3CreateSignature({
+        securityLevel, protocolName, keyId, counterparty, data, hashToDirectlySign, privateKey: activePriv(privileged),
+      }), 'brc3CreateSignature').signature;
+    },
+
+    verifySignature({
+      securityLevel, protocolName, keyId, counterparty = 'self', forSelf = false,
+      data = undefined, hashToDirectlyVerify = undefined, signature, privileged = false,
+    }) {
+      const res = wallet.brc3VerifySignature({
+        securityLevel, protocolName, keyId, counterparty, forSelf,
+        data, hashToDirectlyVerify, signature, privateKey: activePriv(privileged),
+      });
+      if (res.status === 'ok') return { valid: true };
+      throw new WalletError(res.status, 'brc3VerifySignature');
+    },
+
+    revealSpecificKeyLinkage({
+      counterparty, verifier, securityLevel, protocolName, keyId, ivLinkage, ivProof, privileged = false,
+    }) {
+      if (!wallet.linkage?.revealSpecific) {
+        throw new WalletError('missing-dependency', 'BRC-69/72 key linkage requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.revealSpecific({
+        proverPriv: activePriv(privileged), counterparty, verifier,
+        securityLevel, protocolName, keyId, ivLinkage, ivProof,
+      }), 'revealSpecificKeyLinkage');
+    },
+
+    decryptSpecificKeyLinkage(opts) {
+      if (!wallet.linkage?.decryptSpecific) {
+        throw new WalletError('missing-dependency', 'BRC-69/72 key linkage requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.decryptSpecific({
+        ...opts, verifierPriv: activePriv(opts.privileged),
+      }), 'decryptSpecificKeyLinkage');
     },
 
     signInput({ draftTx, inputIndex, sourceSatoshis, sourceLockingScript, derivation = null }) {

@@ -5,10 +5,15 @@ import { reverseHex } from '../src/adapters/net_http.mjs';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const directMethods = new Set(['getNetwork', 'getHeight', 'getHeaderForHeight', 'getPublicKey',
-  'listOutputs', 'listActions', 'relinquishOutput', 'acquireCertificate', 'listCertificates',
-  'proveCertificate', 'relinquishCertificate']);
-const emptyMethods = new Set(['getVersion', 'isAuthenticated', 'getNetwork', 'getHeight']);
+const directMethods = new Set([
+  'getNetwork', 'getHeight', 'getHeaderForHeight', 'getPublicKey',
+  'revealCounterpartyKeyLinkage', 'revealSpecificKeyLinkage',
+  'encrypt', 'decrypt', 'createHmac', 'verifyHmac', 'createSignature', 'verifySignature',
+  'listOutputs', 'listActions', 'relinquishOutput',
+  'acquireCertificate', 'listCertificates', 'proveCertificate', 'relinquishCertificate',
+  'discoverByIdentityKey', 'discoverByAttributes',
+]);
+const emptyMethods = new Set(['getVersion', 'isAuthenticated', 'waitForAuthentication', 'getNetwork', 'getHeight']);
 const basketArgs = new Set(['basket', 'limit', 'offset', 'tags', 'tagQueryMode', 'seekPermission', 'includeTags', 'includeLabels', 'includeCustomInstructions', 'include', 'includeEntireTransactions']);
 
 export function failure(code, message, kind) {
@@ -240,44 +245,71 @@ function paymentRequest(args, network) {
       !paymentDescription(description) || !Array.isArray(outputs)) {
     throw invalid('Invalid BRC-100 createAction arguments.');
   }
-  if (Object.keys(args).some((key) => !fields.includes(key)) ||
-      lockTime !== 0) {
-    throw unsupported('Nonzero lock time and additional createAction fields are unavailable.');
+  if (Object.keys(args).some((key) => !fields.includes(key))) {
+    throw unsupported('Additional createAction fields are unavailable.');
+  }
+  if (!Number.isSafeInteger(lockTime) || lockTime < 0 || lockTime > 0xffffffff) {
+    throw invalid('Invalid transaction lockTime.');
   }
   if (outputs.length < 1 || outputs.length > limits.buildRecipients) {
     throw invalid('Provide a supported number of payment outputs.');
   }
   if (!Number.isSafeInteger(version) || version < 0 || version > 0xffffffff) throw invalid('Invalid transaction version.');
-  const flags = new Map([
-    ['signAndProcess', undefined], ['acceptDelayedBroadcast', true], ['noSend', false], ['randomizeOutputs', undefined],
-    ['returnTXIDOnly', undefined],
-  ]);
+  const boolFlags = new Set(['signAndProcess', 'acceptDelayedBroadcast', 'noSend', 'randomizeOutputs', 'returnTXIDOnly']);
   for (const [key, value] of Object.entries(options)) {
-    if (!flags.has(key)) throw unsupported('This createAction option is not implemented.');
-    if (typeof value !== 'boolean') throw invalid('Invalid createAction option.');
-    const required = flags.get(key);
-    if (required !== undefined && value !== required) throw unsupported('This createAction option is not implemented.');
+    if (boolFlags.has(key)) {
+      if (typeof value !== 'boolean') throw invalid('Invalid createAction option.');
+      continue;
+    }
+    if (key === 'trustSelf') {
+      if (value !== 'known') throw invalid('Invalid createAction trustSelf option.');
+      continue;
+    }
+    if (key === 'knownTxids' || key === 'sendWith') {
+      if (!Array.isArray(value) || !value.every((t) => typeof t === 'string' && /^[0-9a-fA-F]{64}$/.test(t))) {
+        throw invalid('Invalid createAction txid list option.');
+      }
+      continue;
+    }
+    if (key === 'noSendChange') {
+      if (!Array.isArray(value) || !value.every((op) => typeof op === 'string' && /^[0-9a-fA-F]{64}\.[0-9]{1,10}$/.test(op))) {
+        throw invalid('Invalid createAction noSendChange option.');
+      }
+      continue;
+    }
+    throw unsupported('This createAction option is not implemented.');
   }
   const recipients = outputs.map((output) => {
     if (!output || typeof output !== 'object' || Array.isArray(output)) throw invalid('Invalid payment output.');
-    const { lockingScript, satoshis, outputDescription } = output;
-    if (Object.keys(output).some((key) => !['lockingScript', 'satoshis', 'outputDescription'].includes(key))) {
-      throw unsupported('Tracked recipient baskets, instructions and tags are unavailable.');
+    const { lockingScript, satoshis, outputDescription, basket, customInstructions, tags } = output;
+    if (Object.keys(output).some((key) => !['lockingScript', 'satoshis', 'outputDescription', 'basket', 'customInstructions', 'tags'].includes(key))) {
+      throw unsupported('Unknown createAction output field.');
     }
     if (!Number.isSafeInteger(satoshis) || satoshis < 1 || satoshis > 2100000000000000 ||
         !paymentDescription(outputDescription) || typeof lockingScript !== 'string' ||
         lockingScript.length > limits.dataBytes * 2 || !/^(?:[a-f0-9]{2})*$/i.test(lockingScript)) {
       throw invalid('Invalid payment output.');
     }
+    if (basket !== undefined) checkApplicationBasket(basket, { allowChange: false });
+    if (customInstructions !== undefined && (typeof customInstructions !== 'string' || encoder.encode(customInstructions).length > 1000)) {
+      throw invalid('Invalid output customInstructions.');
+    }
+    if (tags !== undefined && (!Array.isArray(tags) || tags.length > limits.buildRecipients || !tags.every(validText))) {
+      throw invalid('Invalid output tags.');
+    }
     const script = Uint8Array.from(lockingScript.match(/../g) ?? [], (byte) => parseInt(byte, 16));
     return {
       lockingScript: script, satoshis: BigInt(satoshis), outputDescription,
       address: lockingScriptToP2pkhAddress(script, network),
+      ...(basket !== undefined ? { basket } : {}),
+      ...(customInstructions !== undefined ? { customInstructions } : {}),
+      ...(tags !== undefined ? { tags } : {}),
     };
   });
   const funding = callerFunding(inputs, inputBEEF);
   return {
-    description, recipients, version, callerFunding: funding, labels: actionLabels(labels),
+    description, recipients, version, lockTime, callerFunding: funding, labels: actionLabels(labels),
+    noSend: options.noSend === true,
     randomizeOutputs: options.randomizeOutputs ?? true,
     defer: options.signAndProcess === false || inputs.some((input) => input.unlockingScriptLength !== undefined),
     returnTXIDOnly: options.returnTXIDOnly === true,
@@ -365,12 +397,11 @@ function signRequest(args) {
     return { inputIndex, unlockingScript: script, sequenceNumber };
   });
   for (const [key, value] of Object.entries(options)) {
-    if (key === 'returnTXIDOnly' && typeof value === 'boolean') continue;
-    if (key === 'acceptDelayedBroadcast' && value === true) continue;
-    if (key === 'noSend' && value === false) continue;
+    if ((key === 'returnTXIDOnly' || key === 'acceptDelayedBroadcast' || key === 'noSend') && typeof value === 'boolean') continue;
+    if (key === 'sendWith' && Array.isArray(value) && value.every((t) => typeof t === 'string' && /^[0-9a-fA-F]{64}$/.test(t))) continue;
     throw unsupported('This signAction option is not implemented.');
   }
-  return { reference: draftReference(reference), callerSpends, returnTXIDOnly: options.returnTXIDOnly === true };
+  return { reference: draftReference(reference), callerSpends, returnTXIDOnly: options.returnTXIDOnly === true, noSend: options.noSend === true };
 }
 
 function withCertificateBytes(record) {
@@ -385,6 +416,38 @@ function withCertificateBytes(record) {
 
 function certificateForPage(record) {
   return { ...record, certificateBinary: Array.from(record.certificateBinary) };
+}
+
+function mapRuntimeError(error) {
+  if (error?.isError && Number.isInteger(error.code)) throw error;
+  const st = error?.status;
+  if (st === 'bad-argument' || st === 'invalid-format' || st === 'too-long' || st === 'truncated') {
+    throw invalid(error?.message || 'Invalid BRC-100 operation arguments.');
+  }
+  if (st === 'unsupported' || st === 'missing-dependency') {
+    throw unsupported(error?.message || 'This BRC-100 operation is not supported by the current wallet configuration.');
+  }
+  if (st === 'permission-denied' || st === 'crypto-invalid' || st === 'auth-failed') {
+    throw failure(1, error?.message || 'Wallet operation failed permission or cryptographic verification.');
+  }
+  throw error;
+}
+
+function checkAllowedKeys(args, allowed) {
+  if (Object.hasOwn(args, 'wantPrivate')) {
+    throw unsupported('Private key export is forbidden by BRC-42/BRC-100.');
+  }
+  if (Object.keys(args).some((k) => !allowed.has(k))) {
+    throw invalid('Unexpected BRC-100 method argument field.');
+  }
+}
+
+function checkByteArray(value, name, exactLen = null) {
+  if (!Array.isArray(value) || value.length > limits.dataBytes ||
+      (exactLen !== null && value.length !== exactLen) ||
+      value.some((b) => !Number.isInteger(b) || b < 0 || b > 255)) {
+    throw invalid(`Invalid BRC-100 ${name} byte array.`);
+  }
 }
 
 export async function handleBrc100(request, origin, { version, getAuthorizedWallet, requestConnection, createPayment, signPayment, abortPayment, importAction }) {
@@ -405,18 +468,25 @@ export async function handleBrc100(request, origin, { version, getAuthorizedWall
     }
     return { version };
   }
-  if (!directMethods.has(method) && method !== 'isAuthenticated' &&
+  if (!directMethods.has(method) && method !== 'isAuthenticated' && method !== 'waitForAuthentication' &&
       !(method === 'createAction' && createPayment) && !(method === 'signAction' && signPayment) &&
       !(method === 'abortAction' && abortPayment) && !(method === 'internalizeAction' && importAction)) {
     throw unsupported('This BRC-100 operation is not implemented through this connection.');
   }
-  const runtime = await getAuthorizedWallet(origin);
+  let runtime = await getAuthorizedWallet(origin);
   if (!runtime) {
+    if (method === 'waitForAuthentication') {
+      if (typeof requestConnection === 'function') await requestConnection(origin);
+      runtime = await getAuthorizedWallet(origin);
+      if (runtime) return { authenticated: true };
+      throw failure(1, 'Wallet authentication was declined or cancelled.', 'authentication-required');
+    }
     if (method === 'isAuthenticated') await requestConnection(origin);
     throw failure(1, 'Unlock BendBSV Wallet and connect this site in the extension.', 'authentication-required');
   }
   switch (method) {
     case 'isAuthenticated':
+    case 'waitForAuthentication':
       return { authenticated: true };
     case 'getNetwork':
       return { network: runtime.network === 'mainnet' ? 'mainnet' : 'testnet' };
@@ -433,14 +503,100 @@ export async function handleBrc100(request, origin, { version, getAuthorizedWall
       if (!header) throw failure(1, 'The verified header is not available in this wallet.');
       return { header: bytesToHex(header) };
     }
-    case 'getPublicKey':
-      if (args.identityKey !== true || Object.keys(args).some((key) => !['identityKey', 'seekPermission'].includes(key))) {
-        throw unsupported('This wallet supports identity-key retrieval.');
-      }
+    case 'getPublicKey': {
+      checkAllowedKeys(args, new Set(['identityKey', 'protocolID', 'keyID', 'counterparty', 'forSelf', 'privileged', 'privilegedReason', 'seekPermission']));
       if (args.seekPermission !== undefined && typeof args.seekPermission !== 'boolean') {
         throw invalid('Invalid seekPermission value.');
       }
-      return { publicKey: bytesToHex(runtime.getIdentityKey()) };
+      if (args.identityKey === true && !args.privileged) {
+        return { publicKey: bytesToHex(runtime.getIdentityKey()) };
+      }
+      try {
+        return await runtime.getPublicKey(args, origin);
+      } catch (error) { mapRuntimeError(error); }
+    }
+    case 'revealCounterpartyKeyLinkage': {
+      checkAllowedKeys(args, new Set(['counterparty', 'verifier', 'privileged', 'privilegedReason']));
+      try {
+        return await runtime.revealCounterpartyKeyLinkage(args, origin);
+      } catch (error) { mapRuntimeError(error); }
+    }
+    case 'revealSpecificKeyLinkage': {
+      checkAllowedKeys(args, new Set(['counterparty', 'verifier', 'protocolID', 'keyID', 'privileged', 'privilegedReason']));
+      try {
+        return await runtime.revealSpecificKeyLinkage(args, origin);
+      } catch (error) { mapRuntimeError(error); }
+    }
+    case 'encrypt': {
+      checkAllowedKeys(args, new Set(['plaintext', 'protocolID', 'keyID', 'counterparty', 'privileged', 'privilegedReason', 'seekPermission']));
+      checkByteArray(args.plaintext, 'plaintext');
+      try {
+        return await runtime.encrypt(args, origin);
+      } catch (error) { mapRuntimeError(error); }
+    }
+    case 'decrypt': {
+      checkAllowedKeys(args, new Set(['ciphertext', 'protocolID', 'keyID', 'counterparty', 'privileged', 'privilegedReason', 'seekPermission']));
+      checkByteArray(args.ciphertext, 'ciphertext');
+      try {
+        return await runtime.decrypt(args, origin);
+      } catch (error) { mapRuntimeError(error); }
+    }
+    case 'createHmac': {
+      checkAllowedKeys(args, new Set(['data', 'protocolID', 'keyID', 'counterparty', 'privileged', 'privilegedReason', 'seekPermission']));
+      checkByteArray(args.data, 'data');
+      try {
+        return await runtime.createHmac(args, origin);
+      } catch (error) { mapRuntimeError(error); }
+    }
+    case 'verifyHmac': {
+      checkAllowedKeys(args, new Set(['data', 'hmac', 'protocolID', 'keyID', 'counterparty', 'privileged', 'privilegedReason', 'seekPermission']));
+      checkByteArray(args.data, 'data');
+      checkByteArray(args.hmac, 'hmac', 32);
+      try {
+        return await runtime.verifyHmac(args, origin);
+      } catch (error) { mapRuntimeError(error); }
+    }
+    case 'createSignature': {
+      checkAllowedKeys(args, new Set(['data', 'hashToDirectlySign', 'protocolID', 'keyID', 'counterparty', 'privileged', 'privilegedReason', 'seekPermission']));
+      const hasData = args.data !== undefined;
+      const hasHash = args.hashToDirectlySign !== undefined;
+      if (hasData === hasHash) throw invalid('Supply exactly one of data or hashToDirectlySign.');
+      if (hasData) checkByteArray(args.data, 'data');
+      if (hasHash) checkByteArray(args.hashToDirectlySign, 'hashToDirectlySign', 32);
+      try {
+        return await runtime.createSignature(args, origin);
+      } catch (error) { mapRuntimeError(error); }
+    }
+    case 'verifySignature': {
+      checkAllowedKeys(args, new Set(['data', 'hashToDirectlyVerify', 'signature', 'protocolID', 'keyID', 'counterparty', 'forSelf', 'privileged', 'privilegedReason', 'seekPermission']));
+      const hasData = args.data !== undefined;
+      const hasHash = args.hashToDirectlyVerify !== undefined;
+      if (hasData === hasHash) throw invalid('Supply exactly one of data or hashToDirectlyVerify.');
+      if (hasData) checkByteArray(args.data, 'data');
+      if (hasHash) checkByteArray(args.hashToDirectlyVerify, 'hashToDirectlyVerify', 32);
+      checkByteArray(args.signature, 'signature');
+      try {
+        return await runtime.verifySignature(args, origin);
+      } catch (error) { mapRuntimeError(error); }
+    }
+    case 'discoverByIdentityKey': {
+      checkAllowedKeys(args, new Set(['identityKey', 'limit', 'offset', 'seekPermission']));
+      if (args.seekPermission !== undefined && typeof args.seekPermission !== 'boolean') {
+        throw invalid('Invalid seekPermission value.');
+      }
+      try {
+        return await runtime.discoverByIdentityKey(args, origin);
+      } catch (error) { mapRuntimeError(error); }
+    }
+    case 'discoverByAttributes': {
+      checkAllowedKeys(args, new Set(['attributes', 'limit', 'offset', 'seekPermission']));
+      if (args.seekPermission !== undefined && typeof args.seekPermission !== 'boolean') {
+        throw invalid('Invalid seekPermission value.');
+      }
+      try {
+        return await runtime.discoverByAttributes(args, origin);
+      } catch (error) { mapRuntimeError(error); }
+    }
     case 'createAction':
       return createPayment(runtime, origin, paymentRequest(args, runtime.network));
     case 'internalizeAction':

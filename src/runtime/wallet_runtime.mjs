@@ -358,12 +358,14 @@ export class WalletRuntime {
     headerStore = null,
     approval = null,
     certificatePolicy = null,
+    discovery = null,
     protectedAuthorityStore = null,
     protectedCounterparty = null,
     protectedTokenOverlay = null,
     entropy = null,
     defaultOrigin = 'wallet://local',
     network = 'mainnet',
+    version = 'bendbsv-2.0.0',
     keyScheme = 'brc75-v1',
     profileIndex = 0,
     defaultSatPerKb = 100,
@@ -392,6 +394,8 @@ export class WalletRuntime {
     };
     this.defaultOrigin = defaultOrigin;
     this.network = network;
+    this.version = version;
+    this.discovery = discovery;
     this.keyScheme = keyScheme;
     this.profileIndex = profileIndex;
     this.defaultSatPerKb = defaultSatPerKb;
@@ -917,6 +921,7 @@ export class WalletRuntime {
     reviewPayment = null,
     includeAtomicBeef = false,
     version = 2,
+    lockTime = 0,
     payment = null,
   }) {
     const recipients = payment?.recipients ?? (distribution ? null : [{ lockingScript: recipientLock, satoshis: BigInt(amountSatoshis) }]);
@@ -963,7 +968,7 @@ export class WalletRuntime {
     const outputScripts = ownedCount ? destinations.map((entry) => entry.lockingScript) : [recipientLock];
     const { built, selected, inputBeef, explicitSources } = await this._fundDraft(candidates, {
       version,
-      locktime: 0,
+      locktime: lockTime,
       satPerKb: effectiveSatPerKb,
       dustFloor: effectiveMinOut,
       maxAttempts: 8,
@@ -1004,6 +1009,19 @@ export class WalletRuntime {
       if (!output) throw new WalletError('runtime-failed', 'could not locate dedicated funding in wallet draft');
       recipientOutputIndex = output.index;
       newOutputs.push({ outputIndex: recipientOutputIndex, basket: 'default' });
+    }
+    if (payment?.recipients) {
+      for (let i = 0; i < payment.recipients.length; i += 1) {
+        const rec = payment.recipients[i];
+        if (rec.basket) {
+          newOutputs.push({
+            outputIndex: i,
+            basket: rec.basket,
+            tags: rec.tags ?? [],
+            customInstructions: rec.customInstructions ?? null,
+          });
+        }
+      }
     }
 
     if (required && (!spv.canonicalHeaders || explicitSources.length)) {
@@ -1235,7 +1253,7 @@ export class WalletRuntime {
     return { destination: address ?? toHex(lockingScript), satoshis: satoshis.toString(), outputDescription };
   }
 
-  async createPayment({ reference, recipients, callerFunding, description, labels = [], origin, peer, version, reviewPayment,
+  async createPayment({ reference, recipients, callerFunding, description, labels = [], origin, peer, version, lockTime = 0, noSend = false, reviewPayment,
     randomizeOutputs = false, defer = false, includeAtomicBeef = true }) {
     if (!reference || typeof reviewPayment !== 'function' || !recipients?.length ||
         (!defer && callerFunding?.inputs.some((input) => input.unlockingScript === undefined))) {
@@ -1256,7 +1274,7 @@ export class WalletRuntime {
       }
     }
     return this._executeSpend({
-      reference, origin, peer, version, autoBroadcast: false, includeAtomicBeef,
+      reference, origin, peer, version, lockTime, noSend, autoBroadcast: false, includeAtomicBeef,
       payment: { recipients: ordered, callerFunding, description, labels, defer },
       reviewPayment: (quote) => reviewPayment({
         ...quote, description, outputs: ordered.map(this._paymentOutputPreview),
@@ -2577,5 +2595,239 @@ export class WalletRuntime {
 
   decryptMessage(envelope) {
     return this.keys.decryptMessage(envelope);
+  }
+
+  _normalizeBrc100Counterparty(counterparty, fallback = 'self') {
+    const cp = counterparty === undefined ? fallback : counterparty;
+    if (cp === 'self' || cp === 'anyone') return cp;
+    if (cp instanceof Uint8Array && cp.length === 33) return cp;
+    if (typeof cp === 'string' && /^0[23][0-9a-fA-F]{64}$/.test(cp)) return hexToBytes(cp);
+    throw new WalletError('bad-argument', 'invalid BRC-100 counterparty');
+  }
+
+  _checkBrc100ProtocolAndKey(protocolID, keyID) {
+    if (!Array.isArray(protocolID) || protocolID.length !== 2 ||
+        !Number.isInteger(protocolID[0]) || protocolID[0] < 0 || protocolID[0] > 2 ||
+        typeof protocolID[1] !== 'string' || typeof keyID !== 'string' || !keyID.length) {
+      throw new WalletError('bad-argument', 'invalid BRC-43 protocolID or keyID');
+    }
+    const norm = protocolID[1].trim().toLowerCase().replace(/\s+/g, ' ');
+    if (norm.startsWith('admin')) {
+      throw new WalletError('permission-denied', 'BRC-44 reserves admin* protocols for wallet internal use');
+    }
+    return { securityLevel: protocolID[0], protocolName: protocolID[1], keyId: keyID, normalized: norm };
+  }
+
+  _checkBrc100Privilege(privileged, privilegedReason) {
+    if (privileged !== undefined && typeof privileged !== 'boolean') {
+      throw new WalletError('bad-argument', 'invalid privileged flag');
+    }
+    if (privileged === true) {
+      if (typeof privilegedReason !== 'string' || privilegedReason.length < 5 || privilegedReason.length > 50) {
+        throw new WalletError('bad-argument', 'privileged operations require a 5..50 character privilegedReason');
+      }
+    }
+    return privileged === true;
+  }
+
+  async getPublicKey(args = {}, origin = this.defaultOrigin) {
+    const priv = this._checkBrc100Privilege(args.privileged, args.privilegedReason);
+    if (args.identityKey === true) {
+      await this._requireApproval({ origin, action: 'getPublicKey', identityKey: true, privileged: priv });
+      if (priv) {
+        if (!this.keys.privilegedPub) throw new WalletError('unsupported', 'privileged keyring is not configured');
+        return { publicKey: toHex(this.keys.privilegedPub) };
+      }
+      return { publicKey: toHex(this.getIdentityKey()) };
+    }
+    const { securityLevel, protocolName, keyId } = this._checkBrc100ProtocolAndKey(args.protocolID, args.keyID);
+    const counterparty = this._normalizeBrc100Counterparty(args.counterparty, 'self');
+    const forSelf = args.forSelf === true;
+    await this._requireApproval({
+      origin, action: 'getPublicKey', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+    });
+    const pub = this.keys.derivePublicKey({
+      securityLevel, protocolName, keyId, counterparty, forSelf, privileged: priv,
+    });
+    return { publicKey: toHex(pub) };
+  }
+
+  async revealCounterpartyKeyLinkage(args = {}, origin = this.defaultOrigin) {
+    this._checkBrc100Privilege(args.privileged, args.privilegedReason);
+    this._normalizeBrc100Counterparty(args.counterparty, null);
+    this._normalizeBrc100Counterparty(args.verifier, null);
+    // BRC-44 §BRC-29 payment namespace (0044.md:31-33): fail closed on root linkage
+    // when payment keys derive from the wallet identity root.
+    throw new WalletError(
+      'permission-denied',
+      'BRC-44 forbids counterparty root key linkage revelation because it exposes the payment namespace',
+    );
+  }
+
+  async revealSpecificKeyLinkage(args = {}, origin = this.defaultOrigin) {
+    const priv = this._checkBrc100Privilege(args.privileged, args.privilegedReason);
+    const { securityLevel, protocolName, keyId } = this._checkBrc100ProtocolAndKey(args.protocolID, args.keyID);
+    const counterparty = this._normalizeBrc100Counterparty(args.counterparty, null);
+    const verifier = this._normalizeBrc100Counterparty(args.verifier, null);
+    if (!(counterparty instanceof Uint8Array) || !(verifier instanceof Uint8Array)) {
+      throw new WalletError('bad-argument', 'counterparty and verifier must be compressed 33-byte public keys');
+    }
+    await this._requireApproval({
+      origin, action: 'revealSpecificKeyLinkage', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+    });
+    const rev = this.keys.revealSpecificKeyLinkage({
+      counterparty, verifier, securityLevel, protocolName, keyId,
+      ivLinkage: this.entropy.randomBytes(32),
+      ivProof: this.entropy.randomBytes(32),
+      privileged: priv,
+    });
+    return {
+      prover: rev.prover,
+      verifier: rev.verifier,
+      counterparty: rev.counterparty,
+      protocolID: rev.protocolID,
+      keyID: rev.keyID,
+      encryptedLinkage: Array.from(rev.encryptedLinkage),
+      encryptedLinkageProof: Array.from(rev.encryptedLinkageProof),
+      proofType: rev.proofType,
+    };
+  }
+
+  async encrypt(args = {}, origin = this.defaultOrigin) {
+    const priv = this._checkBrc100Privilege(args.privileged, args.privilegedReason);
+    const { securityLevel, protocolName, keyId } = this._checkBrc100ProtocolAndKey(args.protocolID, args.keyID);
+    const counterparty = this._normalizeBrc100Counterparty(args.counterparty, 'self');
+    const plaintext = args.plaintext instanceof Uint8Array ? args.plaintext : Uint8Array.from(args.plaintext ?? []);
+    await this._requireApproval({
+      origin, action: 'encrypt', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+    });
+    const ciphertext = this.keys.encrypt({
+      securityLevel, protocolName, keyId, counterparty,
+      iv: this.entropy.randomBytes(32), plaintext, privileged: priv,
+    });
+    return { ciphertext: Array.from(ciphertext) };
+  }
+
+  async decrypt(args = {}, origin = this.defaultOrigin) {
+    const priv = this._checkBrc100Privilege(args.privileged, args.privilegedReason);
+    const { securityLevel, protocolName, keyId } = this._checkBrc100ProtocolAndKey(args.protocolID, args.keyID);
+    const counterparty = this._normalizeBrc100Counterparty(args.counterparty, 'self');
+    const ciphertext = args.ciphertext instanceof Uint8Array ? args.ciphertext : Uint8Array.from(args.ciphertext ?? []);
+    await this._requireApproval({
+      origin, action: 'decrypt', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+    });
+    const plaintext = this.keys.decrypt({
+      securityLevel, protocolName, keyId, counterparty, ciphertext, privileged: priv,
+    });
+    return { plaintext: Array.from(plaintext) };
+  }
+
+  async createHmac(args = {}, origin = this.defaultOrigin) {
+    const priv = this._checkBrc100Privilege(args.privileged, args.privilegedReason);
+    const { securityLevel, protocolName, keyId } = this._checkBrc100ProtocolAndKey(args.protocolID, args.keyID);
+    const counterparty = this._normalizeBrc100Counterparty(args.counterparty, 'self');
+    const data = args.data instanceof Uint8Array ? args.data : Uint8Array.from(args.data ?? []);
+    await this._requireApproval({
+      origin, action: 'createHmac', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+    });
+    const hmac = this.keys.createHmac({
+      securityLevel, protocolName, keyId, counterparty, data, privileged: priv,
+    });
+    return { hmac: Array.from(hmac) };
+  }
+
+  async verifyHmac(args = {}, origin = this.defaultOrigin) {
+    const priv = this._checkBrc100Privilege(args.privileged, args.privilegedReason);
+    const { securityLevel, protocolName, keyId } = this._checkBrc100ProtocolAndKey(args.protocolID, args.keyID);
+    const counterparty = this._normalizeBrc100Counterparty(args.counterparty, 'self');
+    const data = args.data instanceof Uint8Array ? args.data : Uint8Array.from(args.data ?? []);
+    const hmac = args.hmac instanceof Uint8Array ? args.hmac : Uint8Array.from(args.hmac ?? []);
+    await this._requireApproval({
+      origin, action: 'verifyHmac', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+    });
+    return this.keys.verifyHmac({
+      securityLevel, protocolName, keyId, counterparty, data, hmac, privileged: priv,
+    });
+  }
+
+  async createSignature(args = {}, origin = this.defaultOrigin) {
+    const priv = this._checkBrc100Privilege(args.privileged, args.privilegedReason);
+    const { securityLevel, protocolName, keyId } = this._checkBrc100ProtocolAndKey(args.protocolID, args.keyID);
+    const counterparty = this._normalizeBrc100Counterparty(args.counterparty, 'anyone');
+    const data = args.data !== undefined ? (args.data instanceof Uint8Array ? args.data : Uint8Array.from(args.data)) : undefined;
+    const hashToDirectlySign = args.hashToDirectlySign !== undefined
+      ? (args.hashToDirectlySign instanceof Uint8Array ? args.hashToDirectlySign : Uint8Array.from(args.hashToDirectlySign))
+      : undefined;
+    await this._requireApproval({
+      origin, action: 'createSignature', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+    });
+    const signature = this.keys.createSignature({
+      securityLevel, protocolName, keyId, counterparty, data, hashToDirectlySign, privileged: priv,
+    });
+    return { signature: Array.from(signature) };
+  }
+
+  async verifySignature(args = {}, origin = this.defaultOrigin) {
+    const priv = this._checkBrc100Privilege(args.privileged, args.privilegedReason);
+    const { securityLevel, protocolName, keyId } = this._checkBrc100ProtocolAndKey(args.protocolID, args.keyID);
+    const counterparty = this._normalizeBrc100Counterparty(args.counterparty, 'self');
+    const forSelf = args.forSelf === true;
+    const data = args.data !== undefined ? (args.data instanceof Uint8Array ? args.data : Uint8Array.from(args.data)) : undefined;
+    const hashToDirectlyVerify = args.hashToDirectlyVerify !== undefined
+      ? (args.hashToDirectlyVerify instanceof Uint8Array ? args.hashToDirectlyVerify : Uint8Array.from(args.hashToDirectlyVerify))
+      : undefined;
+    const signature = args.signature instanceof Uint8Array ? args.signature : Uint8Array.from(args.signature ?? []);
+    await this._requireApproval({
+      origin, action: 'verifySignature', protocolID: [securityLevel, protocolName], keyID: keyId, privileged: priv,
+    });
+    return this.keys.verifySignature({
+      securityLevel, protocolName, keyId, counterparty, forSelf,
+      data, hashToDirectlyVerify, signature, privileged: priv,
+    });
+  }
+
+  async discoverByIdentityKey(args = {}, origin = this.defaultOrigin) {
+    if (typeof args.identityKey !== 'string' || !/^0[23][0-9a-fA-F]{64}$/.test(args.identityKey)) {
+      throw new WalletError('bad-argument', 'invalid identityKey');
+    }
+    const limit = args.limit ?? 10;
+    const offset = args.offset ?? 0;
+    // BRC-100 lines 1398/2402: omitted seekPermission defaults to false on discovery.
+    const seekPermission = args.seekPermission === true;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 10000 || !Number.isInteger(offset) || offset < 0) {
+      throw new WalletError('bad-argument', 'invalid discovery pagination');
+    }
+    await this._requireApproval({ origin, action: 'discoverByIdentityKey', identityKey: args.identityKey, seekPermission });
+    if (this.discovery?.discoverByIdentityKey) {
+      return this.discovery.discoverByIdentityKey({ identityKey: args.identityKey, limit, offset, seekPermission }, origin);
+    }
+    return { totalCertificates: 0, certificates: [] };
+  }
+
+  async discoverByAttributes(args = {}, origin = this.defaultOrigin) {
+    if (!args.attributes || typeof args.attributes !== 'object' || Array.isArray(args.attributes) ||
+        !Object.keys(args.attributes).length) {
+      throw new WalletError('bad-argument', 'attributes must be a non-empty string map');
+    }
+    const limit = args.limit ?? 10;
+    const offset = args.offset ?? 0;
+    // BRC-100 lines 1441/2441: omitted seekPermission defaults to false on discovery.
+    const seekPermission = args.seekPermission === true;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 10000 || !Number.isInteger(offset) || offset < 0) {
+      throw new WalletError('bad-argument', 'invalid discovery pagination');
+    }
+    await this._requireApproval({ origin, action: 'discoverByAttributes', attributes: args.attributes, seekPermission });
+    if (this.discovery?.discoverByAttributes) {
+      return this.discovery.discoverByAttributes({ attributes: args.attributes, limit, offset, seekPermission }, origin);
+    }
+    return { totalCertificates: 0, certificates: [] };
+  }
+
+  getNetwork() {
+    return { network: this.network === 'mainnet' ? 'mainnet' : 'testnet' };
+  }
+
+  getVersion() {
+    return { version: this.version };
   }
 }
