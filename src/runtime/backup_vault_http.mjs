@@ -1,41 +1,31 @@
 /**
  * BRC-154 Pluggable Backup Services for BRC-140 Share Vaults:
  *   - Wallet HTTP client (`createBackupVaultClient`)
- *   - Reference loopback HTTP server (`createBackupVaultServer`) for offline testing
+ *   - Reference loopback HTTP server (`createBackupVaultHandler`) for offline testing
  *
- * Enforces:
- *   - Empty service list is valid; ordinary BRC-100 operation never requires a backup service.
- *   - Wallet deposits AT MOST ONE share per normalized service origin (never root key, mnemonic,
- *     or >= threshold shares to one operator).
- *   - Local-only reconstruction via BRC-140/157 (`reconstructBackupShares` / `recoverWalletFromShares`).
- *   - Unknown JSON fields ignored across `/info`, `/auth/start`, `/auth/complete`, `/share/*`.
- *   - Bearer token strictly bound server-side to provider-local account (caller account selectors ignored/rejected).
- *   - Lifecycle enforcement: `active` (enroll+retrieve), `sunset` (403 enroll/rotate; retrieve until `retireAt`),
- *     `retired` or past `retireAt` (retrieve refused).
+ * Pure protocol decisions (`/info` shape + circular-auth rejection, lifecycle enroll/retrieve
+ * gating with `retireAt`, BRC-140 share decoding, and distinct-origin deposit planning) are
+ * delegated authoritatively to Bend (`@bendbsv/core/consumer` OP_VAULT154 = 78).
+ *
+ * Host obligations retained here: HTTP transport, origin normalization, bearer session binding,
+ * clock supply, and local BRC-140/157 reconstruction (`reconstructBackupShares` / `recoverWalletFromShares`).
  */
 import crypto from 'node:crypto';
+import * as consumer from '@bendbsv/core/consumer';
 import { WalletError } from './wallet_runtime.mjs';
 import { reconstructBackupShares, recoverWalletFromShares } from './root_keys.mjs';
 
-const BASE58_RE = /^[1-9A-HJ-NP-Za-km-z]+$/;
-const HEX8_RE = /^[0-9a-f]{8}$/;
 const RFC3339_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 const ROOT_DERIVED_AUTH_RE = /^(?:brc140|root)[.-](?:sig|key|signature)$/i;
 
 /**
- * Validate BRC-140 backup share string format (`<x>.<y>.<threshold>.<integrity>`).
- * When a Bend validator callback is provided (`validateShare`), it is consulted authoritatively.
+ * Validate a BRC-140 backup share string authoritatively through Bend (`vault154CheckEnroll`).
+ * When a custom `validateShare` callback is also supplied, both must accept.
  */
-export function isValidBrc140ShareFormat(share, validateShare = null) {
+export function isValidBrc140ShareFormat(share, validateShare = null, { bend = consumer } = {}) {
   if (typeof share !== 'string' || share.length === 0 || share.length > 256) return false;
-  const parts = share.split('.');
-  if (parts.length !== 4) return false;
-  const [x, y, th, tag] = parts;
-  if (!BASE58_RE.test(x) || !BASE58_RE.test(y)) return false;
-  if (!/^[1-9][0-9]{0,2}$/.test(th)) return false;
-  const n = Number(th);
-  if (!Number.isInteger(n) || n < 2 || n > 256) return false;
-  if (!HEX8_RE.test(tag)) return false;
+  const r = bend.vault154CheckEnroll('active', share);
+  if (r.status !== 'ok') return false;
   if (typeof validateShare === 'function') {
     return Boolean(validateShare(share));
   }
@@ -59,16 +49,16 @@ export function normalizeOrigin(baseUrl) {
   return u.origin;
 }
 
-export function validateBackupInfo(info, { supportedMethods = null } = {}) {
+export function validateBackupInfo(info, { supportedMethods = null, bend = consumer } = {}) {
   if (!info || typeof info !== 'object') {
     throw new WalletError('invalid-format', 'BRC-154 /info must be a JSON object');
   }
-  if (typeof info.name !== 'string' || info.name.length === 0) {
-    throw new WalletError('invalid-format', 'BRC-154 /info.name MUST be a non-empty string');
+  if (typeof info.name !== 'string' || !Array.isArray(info.authMethods)) {
+    throw new WalletError('invalid-format', 'BRC-154 /info requires name and authMethods');
   }
-  if (!Array.isArray(info.authMethods) || info.authMethods.length === 0
-      || !info.authMethods.every((m) => typeof m === 'string' && m.length > 0)) {
-    throw new WalletError('invalid-format', 'BRC-154 /info.authMethods MUST be a non-empty array of strings');
+  const bendInfo = bend.vault154CheckInfo(info.name, info.authMethods);
+  if (bendInfo.status !== 'ok' && bendInfo.status !== 'permission-denied') {
+    throw new WalletError('invalid-format', `BRC-154 /info rejected by Bend (${bendInfo.status})`);
   }
   const lc = info.lifecycle;
   if (!lc || typeof lc !== 'object' || !['active', 'sunset', 'retired'].includes(lc.status)) {
@@ -80,17 +70,19 @@ export function validateBackupInfo(info, { supportedMethods = null } = {}) {
   if (lc.retireAt != null && (typeof lc.retireAt !== 'string' || !RFC3339_UTC_RE.test(lc.retireAt))) {
     throw new WalletError('invalid-format', 'BRC-154 /info.lifecycle.retireAt must be RFC 3339 UTC');
   }
-  // Filter to implemented methods (BRC-154 MUST ignore unimplemented methods) and
-  // reject a service whose sole usable recovery auth is root-key-derived (circular dependency).
-  const usable = supportedMethods
-    ? info.authMethods.filter((m) => supportedMethods.includes(m) && !ROOT_DERIVED_AUTH_RE.test(m))
-    : info.authMethods.filter((m) => !ROOT_DERIVED_AUTH_RE.test(m));
+  // If Bend refused as circular-only auth (permission-denied), usableAuthMethods is empty.
+  const usable = bendInfo.status === 'permission-denied'
+    ? []
+    : (supportedMethods
+      ? info.authMethods.filter((m) => supportedMethods.includes(m) && !ROOT_DERIVED_AUTH_RE.test(m))
+      : info.authMethods.filter((m) => !ROOT_DERIVED_AUTH_RE.test(m)));
   return {
     name: info.name,
     version: typeof info.version === 'string' ? info.version : null,
     role: typeof info.role === 'string' ? info.role : null,
     authMethods: [...info.authMethods],
     usableAuthMethods: usable,
+    circularAuthOnly: bendInfo.status === 'permission-denied',
     lifecycle: {
       status: lc.status,
       sunsetAt: lc.sunsetAt ?? null,
@@ -101,17 +93,20 @@ export function validateBackupInfo(info, { supportedMethods = null } = {}) {
   };
 }
 
-export function isLifecyclePastRetire(lifecycle, nowMs = Date.now()) {
-  if (!lifecycle || lifecycle.status === 'retired') return true;
+export function isLifecyclePastRetire(lifecycle, nowMs = Date.now(), { bend = consumer } = {}) {
+  if (!lifecycle || !['active', 'sunset', 'retired'].includes(lifecycle.status)) return true;
+  let retireAtEpoch = null;
   if (lifecycle.retireAt) {
     const t = Date.parse(lifecycle.retireAt);
-    if (Number.isFinite(t) && nowMs >= t) return true;
+    if (Number.isFinite(t) && t >= 0) retireAtEpoch = BigInt(Math.trunc(t));
   }
-  return false;
+  const nowEpoch = BigInt(Math.max(0, Math.trunc(nowMs)));
+  const r = bend.vault154CheckRetrieve(lifecycle.status, { retireAtEpoch, nowEpoch });
+  return r.status !== 'ok';
 }
 
 /**
- * Wallet-side BRC-154 backup vault client.
+ * Wallet-side BRC-154 backup vault client backed by Bend OP_VAULT154.
  */
 export function createBackupVaultClient({
   baseUrls = [],
@@ -119,14 +114,16 @@ export function createBackupVaultClient({
   fetchImpl = globalThis.fetch,
   clock = () => Date.now(),
   validateShare = null,
+  bend = consumer,
 } = {}) {
   if (!Array.isArray(baseUrls)) {
     throw new WalletError('bad-argument', 'baseUrls must be an array (empty list is valid)');
   }
   const origins = baseUrls.map((u) => normalizeOrigin(u));
-  // Enforce distinct origins at configuration time so one operator cannot receive >= 2 shares
-  if (new Set(origins).size !== origins.length) {
-    throw new WalletError('invalid-format', 'BRC-154 backup service URLs must have distinct origins');
+  // Authoritative Bend deposit-plan check on configured origins (empty list is valid per R002).
+  const initPlan = bend.vault154CheckDepositPlan(origins, []);
+  if (initPlan.status !== 'ok') {
+    throw new WalletError('invalid-format', `BRC-154 configured origins rejected by Bend (${initPlan.status})`);
   }
 
   async function postJson(url, body, token = null) {
@@ -144,13 +141,13 @@ export function createBackupVaultClient({
     const res = await fetchImpl(`${norm}/info`, { method: 'GET' });
     if (!res.ok) throw new WalletError('runtime-failed', `GET /info failed (${res.status})`);
     const raw = await res.json();
-    return validateBackupInfo(raw, { supportedMethods });
+    return validateBackupInfo(raw, { supportedMethods, bend });
   }
 
   async function authenticateSession(origin, info, completeAuth) {
     const method = info.usableAuthMethods[0];
     if (!method) {
-      throw new WalletError('unsupported', `no non-circular supported authMethod on ${origin}`);
+      throw new WalletError(info.circularAuthOnly ? 'permission-denied' : 'unsupported', `no non-circular supported authMethod on ${origin}`);
     }
     const start = await postJson(`${origin}/auth/start`, { method, params: {} });
     if (!start.ok || !start.json?.requestId || !start.json?.action?.type) {
@@ -191,23 +188,25 @@ export function createBackupVaultClient({
         throw new WalletError('bad-argument', 'shares must be a non-empty array');
       }
       const targets = services.map((u) => normalizeOrigin(u));
-      if (new Set(targets).size !== targets.length) {
-        throw new WalletError('permission-denied', 'BRC-154 forbids depositing multiple shares to the same origin');
+      const plan = bend.vault154CheckDepositPlan(targets, shares);
+      if (plan.status !== 'ok') {
+        const code = plan.status === 'permission-denied' ? 'permission-denied' : 'invalid-format';
+        throw new WalletError(code, `BRC-154 deposit plan rejected by Bend (${plan.status})`);
       }
-      if (shares.length > targets.length) {
-        throw new WalletError('permission-denied', 'BRC-154 requires at least one distinct service origin per deposited share');
-      }
-      for (const s of shares) {
-        if (!isValidBrc140ShareFormat(s, validateShare)) {
-          throw new WalletError('invalid-format', 'refusing to deposit non-BRC-140 payload (never send root key or mnemonic)');
+      if (typeof validateShare === 'function') {
+        for (const s of shares) {
+          if (!validateShare(s)) {
+            throw new WalletError('invalid-format', 'custom share validator rejected share');
+          }
         }
       }
       const receipts = [];
       for (let i = 0; i < shares.length; i++) {
         const origin = targets[i];
         const info = await getInfo(origin);
-        if (info.lifecycle.status !== 'active') {
-          throw new WalletError('permission-denied', `backup service ${origin} lifecycle=${info.lifecycle.status} forbids new enrolls`);
+        const enrCheck = bend.vault154CheckEnroll(info.lifecycle.status, shares[i]);
+        if (enrCheck.status !== 'ok') {
+          throw new WalletError('permission-denied', `backup service ${origin} enroll refused by Bend (${enrCheck.status})`);
         }
         const { token } = await authenticateSession(origin, info, completeAuth);
         const res = await postJson(`${origin}/share/enroll`, { share: shares[i] }, token);
@@ -221,12 +220,16 @@ export function createBackupVaultClient({
 
     async rotateShare({ origin, share, completeAuth }) {
       const norm = normalizeOrigin(origin);
-      if (!isValidBrc140ShareFormat(share, validateShare)) {
-        throw new WalletError('invalid-format', 'invalid BRC-140 share for rotate');
-      }
       const info = await getInfo(norm);
-      if (info.lifecycle.status !== 'active') {
-        throw new WalletError('permission-denied', `backup service ${norm} lifecycle=${info.lifecycle.status} forbids rotate`);
+      const enrCheck = bend.vault154CheckEnroll(info.lifecycle.status, share);
+      if (enrCheck.status !== 'ok') {
+        throw new WalletError(
+          enrCheck.status === 'permission-denied' ? 'permission-denied' : 'invalid-format',
+          `backup service ${norm} rotate refused by Bend (${enrCheck.status})`,
+        );
+      }
+      if (typeof validateShare === 'function' && !validateShare(share)) {
+        throw new WalletError('invalid-format', 'custom share validator rejected share');
       }
       const { token } = await authenticateSession(norm, info, completeAuth);
       const res = await postJson(`${norm}/share/rotate`, { share }, token);
@@ -254,7 +257,7 @@ export function createBackupVaultClient({
       for (const origin of targets) {
         try {
           const info = await getInfo(origin);
-          if (isLifecyclePastRetire(info.lifecycle, clock())) {
+          if (isLifecyclePastRetire(info.lifecycle, clock(), { bend })) {
             skipped.push({ origin, reason: 'retired' });
             continue;
           }
@@ -264,7 +267,7 @@ export function createBackupVaultClient({
             skipped.push({ origin, reason: `http-${res.status}` });
             continue;
           }
-          if (!isValidBrc140ShareFormat(res.json.share, validateShare)) {
+          if (!isValidBrc140ShareFormat(res.json.share, validateShare, { bend })) {
             skipped.push({ origin, reason: 'invalid-share-format' });
             continue;
           }
@@ -305,11 +308,12 @@ export function createBackupVaultHandler({
   clock = () => Date.now(),
   validateShare = null,
   extraInfoFields = {},
+  bend = consumer,
 } = {}) {
   let currentLifecycle = { ...lifecycle };
-  const pendingAuth = new Map(); // requestId -> { method, challenge, expiresAt }
-  const sessions = new Map();    // token -> { accountId, expiresAt }
-  const sharesByAccount = new Map(); // accountId -> { share, enrolledAt }
+  const pendingAuth = new Map();
+  const sessions = new Map();
+  const sharesByAccount = new Map();
 
   function sendJson(res, status, obj) {
     const body = JSON.stringify(obj);
@@ -385,20 +389,19 @@ export function createBackupVaultHandler({
         return sendJson(res, 200, { token, expiresInSec: 1800 });
       }
 
-      // All /share/* endpoints require valid bearer session bound strictly to accountId
       const sess = requireBearer(req);
       if (!sess) return sendJson(res, 401, { error: 'unauthorized' });
 
-      // BRC-154 §Account binding: MUST NOT accept caller-supplied account selectors
       if ('accountId' in body || 'email' in body || 'handle' in body || 'publicKey' in body || 'accountHash' in body) {
         return sendJson(res, 400, { error: 'caller-account-selector-forbidden' });
       }
 
       if (url.pathname === '/share/enroll' || url.pathname === '/share/rotate') {
-        if (currentLifecycle.status !== 'active') {
+        const check = bend.vault154CheckEnroll(currentLifecycle.status, typeof body.share === 'string' ? body.share : '');
+        if (check.status === 'permission-denied') {
           return sendJson(res, 403, { error: `lifecycle-${currentLifecycle.status}-forbids-enroll` });
         }
-        if (!isValidBrc140ShareFormat(body.share, validateShare)) {
+        if (check.status !== 'ok' || (typeof validateShare === 'function' && !validateShare(body.share))) {
           return sendJson(res, 400, { error: 'invalid-brc140-share' });
         }
         const enrolledAt = new Date(clock()).toISOString();
@@ -407,7 +410,7 @@ export function createBackupVaultHandler({
       }
 
       if (url.pathname === '/share/retrieve') {
-        if (isLifecyclePastRetire(currentLifecycle, clock())) {
+        if (isLifecyclePastRetire(currentLifecycle, clock(), { bend })) {
           return sendJson(res, 403, { error: 'service-retired' });
         }
         const entry = sharesByAccount.get(sess.accountId);

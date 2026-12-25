@@ -179,7 +179,17 @@ async function main() {
     });
     assert.equal(afterDel.status, 404);
 
-    console.log('BRC154_WALLET_OK zero_vaults=ok multi_origin=ok account_binding=ok lifecycle_sunset_retired=ok local_recover=ok rotate_delete=ok');
+    // 6. Bend-bypass control: bypassing vault154CheckDepositPlan lets duplicate origins pass config!
+    const fakeBend = {
+      vault154CheckDepositPlan: () => ({ status: 'ok' }),
+      vault154CheckInfo: () => ({ status: 'ok' }),
+      vault154CheckEnroll: () => ({ status: 'ok' }),
+      vault154CheckRetrieve: () => ({ status: 'ok', allowed: true }),
+    };
+    const bypassed = createBackupVaultClient({ baseUrls: [v1.origin, v1.origin], bend: fakeBend });
+    assert.equal(bypassed.configuredOrigins.length, 2, 'Bend-bypass control proves Bend deposit-plan gate is load-bearing');
+
+    console.log('BRC154_WALLET_OK zero_vaults=ok multi_origin=ok account_binding=ok lifecycle_sunset_retired=ok local_recover=ok rotate_delete=ok bend_bypass_control=ok');
   } finally {
     await Promise.all([v1.close(), v2.close(), v3.close()]);
   }

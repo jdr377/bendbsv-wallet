@@ -39,6 +39,29 @@ export {
   argon2id,
 } from './src/runtime/argon2id.mjs';
 export {
+  BRC38_FILE_EXTENSION,
+  BRC39_DEFAULT_FILENAME,
+  BRC39_MEDIA_TYPE,
+  BRC39_CANONICAL_DEFAULTS,
+  assessBrc39PasswordStrength,
+  exportBrc38Document,
+  importBrc38Document,
+  exportBrc39Wallet,
+  importBrc39Wallet,
+} from './src/runtime/wallet_data_brc38_39.mjs';
+export {
+  BRC40_ENTITY_ORDER,
+  createBrc40SyncProducer,
+  createBrc40SyncConsumer,
+} from './src/runtime/sync_brc40.mjs';
+export {
+  GASP_LOCAL_PROFILE,
+  outpointKeyHex,
+  createLocalGaspBloom,
+  createGaspPeer,
+  runGaspSyncSession,
+} from './src/runtime/gasp_brc76.mjs';
+export {
   BRC29_PROTOCOL,
   BRC29_SECURITY_LEVEL,
   BRC155_RECEIVE_PREFIX,
