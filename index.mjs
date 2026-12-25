@@ -20,7 +20,24 @@ export {
   KEY_SCHEMES,
   deriveRootKeyFromMnemonic,
   generateMnemonicWallet,
+  splitBackupShares,
+  reconstructBackupShares,
+  splitEntropyBackupShares,
+  recoverWalletFromShares,
 } from './src/runtime/root_keys.mjs';
+export {
+  isValidBrc140ShareFormat,
+  normalizeOrigin,
+  validateBackupInfo,
+  isLifecyclePastRetire,
+  createBackupVaultClient,
+  createBackupVaultHandler,
+} from './src/runtime/backup_vault_http.mjs';
+export {
+  blake2b,
+  normalizeBrc39Password,
+  argon2id,
+} from './src/runtime/argon2id.mjs';
 export {
   BRC29_PROTOCOL,
   BRC29_SECURITY_LEVEL,

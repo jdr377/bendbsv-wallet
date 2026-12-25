@@ -96,12 +96,148 @@ export function deriveRootKeyFromMnemonic({
   }
 
   const identityPub = unwrap(consumer.publicKeyFromPrivate(identityPriv), 'publicKeyFromPrivate(root)').publicKey;
+  const hasPassphrase = typeof passphrase === 'string'
+    ? passphrase.length > 0
+    : (passphrase instanceof Uint8Array && passphrase.length > 0);
   return {
     keyScheme,
     profileIndex,
     identityPriv,
     identityPub,
     identityPubHex: bytesToHex(identityPub),
+    ...(hasPassphrase && {
+      passphraseWarning: 'A non-empty BIP-39 passphrase acts as an independent third secret that neither the mnemonic nor BRC-140 backup shares can recover.',
+    }),
+  };
+}
+
+/**
+ * Split a 32-byte secp256k1 private key (or BRC-157 padded entropy key) into
+ * BRC-140 threshold backup shares (`<x>.<y>.<threshold>.<integrity>`).
+ * Draws a fresh 64-byte CSPRNG seed and fresh per-point/per-attempt tape blocks.
+ */
+export function splitBackupShares({
+  key,
+  threshold = 2,
+  totalShares = 3,
+  entropy = null,
+} = {}) {
+  if (!(key instanceof Uint8Array) || key.length !== 32) {
+    throw new WalletError('bad-argument', 'key must be a 32-byte Uint8Array');
+  }
+  if (!Number.isInteger(threshold) || !Number.isInteger(totalShares)
+      || threshold < 2 || totalShares < 2 || threshold > totalShares || totalShares > 255) {
+    throw new WalletError('bad-argument', 'BRC-140 requires integer 2 <= threshold <= totalShares <= 255');
+  }
+  const rng = entropy?.randomBytes ? (n) => entropy.randomBytes(n) : defaultRandomBytes;
+  const seed = rng(64);
+  const blockCount = 2 * (threshold - 1) + 5 * totalShares;
+  const tape = rng(blockCount * 32);
+  const res = unwrap(
+    consumer.splitRecoveryShares({ key, n: threshold, m: totalShares, seed, tape }),
+    'splitRecoveryShares',
+  );
+  const integrityTag = res.shares[0].split('.')[3];
+  return {
+    shares: res.shares,
+    threshold,
+    totalShares,
+    integrityTag,
+    integrityTagNote: '4-byte HASH160 public checksum only; does not prove key ownership (BRC-140).',
+  };
+}
+
+/**
+ * Reconstruct a 32-byte private key from a quorum of BRC-140 backup shares.
+ */
+export function reconstructBackupShares(shares) {
+  if (!Array.isArray(shares) || shares.length < 2) {
+    throw new WalletError('bad-argument', 'at least 2 BRC-140 shares are required');
+  }
+  const key = unwrap(consumer.reconstructRecoveryShares(shares), 'reconstructRecoveryShares').key;
+  const parts = String(shares[0]).split('.');
+  return {
+    key,
+    threshold: Number(parts[2]),
+    integrityTag: parts[3],
+  };
+}
+
+/**
+ * BRC-157: split 16..32-byte wallet entropy into BRC-140 shares (left-zero-padded
+ * to a fixed-width 32-byte big-endian entropy key; never used for signing).
+ */
+export function splitEntropyBackupShares({
+  entropyBytes,
+  threshold = 2,
+  totalShares = 3,
+  entropy = null,
+} = {}) {
+  if (!(entropyBytes instanceof Uint8Array) || ![16, 20, 24, 28, 32].includes(entropyBytes.length)) {
+    throw new WalletError('bad-argument', 'BRC-157 entropyBytes must be 16, 20, 24, 28, or 32 bytes');
+  }
+  const entropyKey = new Uint8Array(32);
+  entropyKey.set(entropyBytes, 32 - entropyBytes.length);
+  const split = splitBackupShares({ key: entropyKey, threshold, totalShares, entropy });
+  return {
+    ...split,
+    entropyLength: entropyBytes.length,
+  };
+}
+
+/**
+ * BRC-157: recover entropy, identical BIP-39 mnemonic, and m/0'/<profileIndex>' root key
+ * from a BRC-140 share quorum (honoring recorded entropyLength or BRC-157 fallback).
+ */
+export function recoverWalletFromShares({
+  shares,
+  entropyLength = null,
+  passphrase = '',
+  profileIndex = 0,
+} = {}) {
+  if (!Array.isArray(shares) || shares.length < 2) {
+    throw new WalletError('bad-argument', 'at least 2 BRC-140 shares are required for recovery');
+  }
+  if (!Number.isInteger(profileIndex) || profileIndex < 0 || profileIndex >= HARDENED_OFFSET) {
+    throw new WalletError('bad-argument', 'profileIndex must be a non-negative 31-bit integer');
+  }
+  const { key: entropyKey, integrityTag } = reconstructBackupShares(shares);
+  const entropyBytes = unwrap(
+    consumer.recoverEntropy(integrityTag, entropyKey, entropyLength),
+    'recoverEntropy',
+  ).entropy;
+  const mnemonic = unwrap(
+    consumer.recoverMnemonic(integrityTag, entropyKey, entropyLength),
+    'recoverMnemonic',
+  ).mnemonic;
+  const seed = unwrap(
+    consumer.seedFromRecoveryShares({ shares, width: entropyLength, passphrase }),
+    'seedFromRecoveryShares',
+  ).seed;
+  const masterXprv = unwrap(consumer.hdMaster(seed), 'hdMaster').xprv;
+  const level0 = unwrap(consumer.hdDeriveChild(masterXprv, HARDENED_OFFSET + 0), "hdDeriveChild(0')").key;
+  const profileXprv = unwrap(
+    consumer.hdDeriveChild(level0, HARDENED_OFFSET + profileIndex),
+    `hdDeriveChild(${profileIndex}')`,
+  ).key;
+  const identityPriv = extractPrivateKeyFromXprv(profileXprv);
+  const identityPub = unwrap(consumer.publicKeyFromPrivate(identityPriv), 'publicKeyFromPrivate(root)').publicKey;
+  const hasPassphrase = typeof passphrase === 'string'
+    ? passphrase.length > 0
+    : (passphrase instanceof Uint8Array && passphrase.length > 0);
+  return {
+    keyScheme: KEY_SCHEMES.BRC157_V1,
+    profileIndex,
+    entropy: entropyBytes,
+    entropyLength: entropyBytes.length,
+    mnemonic,
+    integrityTag,
+    identityPriv,
+    identityPub,
+    identityPubHex: bytesToHex(identityPub),
+    ...(hasPassphrase && {
+      passphraseWarning: 'A non-empty BIP-39 passphrase acts as an independent third secret that neither the mnemonic nor BRC-140 backup shares can recover.',
+    }),
   };
 }
 

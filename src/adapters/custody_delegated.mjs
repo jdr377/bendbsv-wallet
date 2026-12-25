@@ -214,6 +214,15 @@ export function createCompanionSignerDevice({
       }), 'device decryptSpecificPayload72');
     },
 
+    schnorrProve({ counterparty, nonceR, privileged = false }) {
+      if (!wallet.linkage?.schnorrProve) {
+        throw new WalletError('missing-dependency', 'BRC-94 Schnorr prover requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.schnorrProve({
+        proverPriv: activePriv(privileged), counterparty, nonceR,
+      }), 'device schnorrProve');
+    },
+
     brc103Operation(operation, inputs = {}) {
       if (!wallet.brc103) return { status: 'missing-dependency' };
       const { localPriv: _ignored, ...safeInputs } = inputs ?? {};
@@ -372,6 +381,9 @@ export function createDelegatedKeyProvider(device) {
     }),
     ...(typeof device.decryptSpecificPayload72 === 'function' && {
       decryptSpecificPayload72: (opts) => device.decryptSpecificPayload72(opts),
+    }),
+    ...(typeof device.schnorrProve === 'function' && {
+      schnorrProve: (opts) => device.schnorrProve(opts),
     }),
     ...(typeof device.brc103Operation === 'function' && {
       brc103Operation: (op, inputs) => device.brc103Operation(op, inputs),

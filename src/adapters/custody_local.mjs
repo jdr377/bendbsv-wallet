@@ -167,6 +167,15 @@ export function createLocalKeyProvider({ identityPriv, fundingPriv, privilegedPr
       }), 'decryptSpecificPayload72');
     },
 
+    schnorrProve({ counterparty, nonceR, privileged = false }) {
+      if (!wallet.linkage?.schnorrProve) {
+        throw new WalletError('missing-dependency', 'BRC-94 Schnorr prover requires current @bendbsv/core');
+      }
+      return mustOk(wallet.linkage.schnorrProve({
+        proverPriv: activePriv(privileged), counterparty, nonceR,
+      }), 'schnorrProve');
+    },
+
     brc103Operation(operation, inputs = {}) {
       if (!wallet.brc103) return { status: 'missing-dependency' };
       const { localPriv: _ignored, ...safeInputs } = inputs ?? {};
