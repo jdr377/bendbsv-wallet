@@ -1529,3 +1529,24 @@ export declare class WalletRuntime {
   createAuthPeer(options?: Omit<AuthPeerOptions, 'keys' | 'runtime'>): AuthPeer;
   createAuthFetch(options?: Omit<AuthPeerOptions, 'keys' | 'runtime'> & { peer?: AuthPeer | null; fetchImpl?: typeof fetch; authPath?: string }): AuthFetchFunction;
 }
+
+export type Brc14Format = 'binary' | 'hex' | 'asm' | 'sasm';
+export declare const BRC14_FORMATS: readonly Brc14Format[];
+export declare const BRC14_SASM_COLLISION_TOKENS: readonly string[];
+export interface Brc14FormatOptions {
+  bend?: Record<string, (...args: unknown[]) => unknown>;
+}
+export declare function scriptToHex(script: Uint8Array, options?: Brc14FormatOptions): string;
+export declare function hexToScript(hex: string, options?: Brc14FormatOptions): Uint8Array;
+export declare function scriptToAsm(script: Uint8Array, options?: Brc14FormatOptions): string;
+export declare function asmToScript(asm: string, options?: Brc14FormatOptions): Uint8Array;
+export declare function scriptToSasm(script: Uint8Array, options?: Brc14FormatOptions): string;
+export declare function sasmToScript(sasm: string, options?: Brc14FormatOptions): Uint8Array;
+export declare function convertScriptFormat(
+  input: Uint8Array | string,
+  options: Brc14FormatOptions & { from: Brc14Format; to: 'binary' },
+): Uint8Array;
+export declare function convertScriptFormat(
+  input: Uint8Array | string,
+  options: Brc14FormatOptions & { from: Brc14Format; to: 'hex' | 'asm' | 'sasm' },
+): string;
