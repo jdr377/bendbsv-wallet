@@ -39,6 +39,26 @@ export {
   validateTrueReturnOutput,
 } from './src/runtime/return_templates.mjs';
 export {
+  encodePushDropLock,
+  decodePushDropLock,
+  validatePushDropOutput,
+  encodePushDropUnlock,
+  decodePushDropUnlock,
+  signPushDropInput,
+} from './src/runtime/pushdrop.mjs';
+export {
+  encodeBrc36Binary,
+  decodeBrc36Binary,
+  encodeBrc36Json,
+  decodeBrc36Json,
+  validateBrc36Structure,
+  verifyBrc36Binary,
+  verifyBrc36Json,
+  encodeBrc37Json,
+  decodeBrc37Json,
+  verifyBrc37Json,
+} from './src/runtime/outpoints_brc36_37.mjs';
+export {
   KEY_SCHEMES,
   deriveRootKeyFromMnemonic,
   generateMnemonicWallet,

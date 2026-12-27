@@ -1589,3 +1589,91 @@ export declare function validateTrueReturnOutput(
   script: Uint8Array,
   options?: Brc14FormatOptions,
 ): Uint8Array[];
+
+/** BRC-48 Pay to Push Drop locking/unlocking templates & >= 1 satoshi output validator. */
+export declare function encodePushDropLock(
+  publicKey: Uint8Array,
+  fields: Uint8Array[],
+  options?: Brc14FormatOptions,
+): Uint8Array;
+export declare function decodePushDropLock(
+  script: Uint8Array,
+  options?: Brc14FormatOptions,
+): { publicKey: Uint8Array; fields: Uint8Array[] };
+export declare function validatePushDropOutput(
+  satoshis: bigint | number,
+  script: Uint8Array,
+  options?: Brc14FormatOptions,
+): { publicKey: Uint8Array; fields: Uint8Array[] };
+export declare function encodePushDropUnlock(
+  derSignature: Uint8Array,
+  sighashType?: number,
+  options?: Brc14FormatOptions,
+): Uint8Array;
+export declare function decodePushDropUnlock(
+  script: Uint8Array,
+  options?: Brc14FormatOptions,
+): { sighashType: number; signature: Uint8Array };
+export declare function signPushDropInput(
+  params: {
+    rawTx: Uint8Array;
+    inputIndex: number;
+    sourceSatoshis: bigint | number;
+    lockingScript: Uint8Array;
+    sighashScope?: number;
+    signDigest: (digest: Uint8Array) => Uint8Array | Promise<Uint8Array>;
+  },
+  options?: Brc14FormatOptions,
+): Promise<{
+  unlockingScript: Uint8Array;
+  digest: Uint8Array;
+  signature: Uint8Array;
+  sighashType: number;
+  publicKey: Uint8Array;
+  fields: Uint8Array[];
+}>;
+
+/** BRC-36 portable outpoint & BRC-37 basket/customInstructions codecs and verifiers. */
+export interface WalletBrc36Record {
+  /** 32-byte TXID in internal (wire) byte order. */
+  txid: Uint8Array;
+  vout: number;
+  satoshis: bigint | number;
+  lockingScript?: Uint8Array | null;
+  tx: Uint8Array;
+}
+export interface WalletBrc36Decoded {
+  txid: Uint8Array;
+  vout: number;
+  satoshis: bigint;
+  lockingScript: Uint8Array | null;
+  tx: Uint8Array;
+}
+export interface WalletBrc36Verified {
+  txid: Uint8Array;
+  vout: number;
+  satoshis: bigint;
+  lockingScript: Uint8Array;
+}
+export interface WalletBrc37Record extends WalletBrc36Record {
+  basket: string;
+  customInstructions?: string | null;
+}
+export interface WalletBrc37Decoded extends WalletBrc36Decoded {
+  basket: string;
+  customInstructions: string | null;
+}
+export interface WalletBrc37Verified extends WalletBrc36Verified {
+  basket: string;
+  customInstructions: string | null;
+}
+export declare function encodeBrc36Binary(record: WalletBrc36Record, options?: Brc14FormatOptions): Uint8Array;
+export declare function decodeBrc36Binary(bytes: Uint8Array, options?: Brc14FormatOptions): WalletBrc36Decoded;
+export declare function encodeBrc36Json(record: WalletBrc36Record, options?: Brc14FormatOptions): string;
+export declare function decodeBrc36Json(json: string | Uint8Array, options?: Brc14FormatOptions): WalletBrc36Decoded;
+export declare function validateBrc36Structure(record: WalletBrc36Record, options?: Brc14FormatOptions): WalletBrc36Verified;
+export declare function verifyBrc36Binary(bytes: Uint8Array, spvOptions: Record<string, unknown>, options?: Brc14FormatOptions): WalletBrc36Verified;
+export declare function verifyBrc36Json(json: string | Uint8Array, spvOptions: Record<string, unknown>, options?: Brc14FormatOptions): WalletBrc36Verified;
+export declare function encodeBrc37Json(record: WalletBrc37Record, options?: Brc14FormatOptions): string;
+export declare function decodeBrc37Json(json: string | Uint8Array, options?: Brc14FormatOptions): WalletBrc37Decoded;
+export declare function verifyBrc37Json(json: string | Uint8Array, spvOptions: Record<string, unknown>, options?: Brc14FormatOptions): WalletBrc37Verified;
