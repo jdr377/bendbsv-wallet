@@ -32,6 +32,13 @@ export {
   assembleBasm,
 } from './src/runtime/script_formats.mjs';
 export {
+  encodeFalseReturn,
+  decodeFalseReturn,
+  encodeTrueReturn,
+  decodeTrueReturn,
+  validateTrueReturnOutput,
+} from './src/runtime/return_templates.mjs';
+export {
   KEY_SCHEMES,
   deriveRootKeyFromMnemonic,
   generateMnemonicWallet,

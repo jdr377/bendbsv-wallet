@@ -1578,3 +1578,14 @@ export declare function assembleBasmFile(
   bindings?: Record<string, Uint8Array>,
   options?: Brc14FormatOptions & { split?: boolean; allowAnyExtension?: boolean },
 ): Uint8Array | { unlock: Uint8Array; lock: Uint8Array };
+
+/** BRC-18 False Return (`OP_FALSE OP_RETURN <data>...`) and BRC-19 True Return (`OP_TRUE OP_RETURN <data>...`, >= 1 satoshi). */
+export declare function encodeFalseReturn(fields: Uint8Array[], options?: Brc14FormatOptions): Uint8Array;
+export declare function decodeFalseReturn(script: Uint8Array, options?: Brc14FormatOptions): Uint8Array[];
+export declare function encodeTrueReturn(fields: Uint8Array[], options?: Brc14FormatOptions): Uint8Array;
+export declare function decodeTrueReturn(script: Uint8Array, options?: Brc14FormatOptions): Uint8Array[];
+export declare function validateTrueReturnOutput(
+  satoshis: bigint | number,
+  script: Uint8Array,
+  options?: Brc14FormatOptions,
+): Uint8Array[];
