@@ -1550,3 +1550,31 @@ export declare function convertScriptFormat(
   input: Uint8Array | string,
   options: Brc14FormatOptions & { from: Brc14Format; to: 'hex' | 'asm' | 'sasm' },
 ): string;
+
+export type Brc106Era = 'legacy' | 'chronicles';
+export type Brc106OpcodeStatus = 'valid' | 'disabled-in-legacy' | 'reserved' | 'pseudo' | 'invalid' | 'unknown';
+export declare const BRC106_ERAS: readonly Brc106Era[];
+export declare function getOpcodeInfo(
+  opcode: number,
+  options?: Brc14FormatOptions & { era?: Brc106Era },
+): { opcodeStatus: Brc106OpcodeStatus; statusCode: number; word: string | null };
+export declare function isOpcodeValidInEra(
+  opcode: number,
+  era?: Brc106Era,
+  options?: Brc14FormatOptions,
+): boolean;
+export declare function assembleBasm(
+  source: string,
+  bindings?: Record<string, Uint8Array>,
+  options?: Brc14FormatOptions & { split?: false },
+): Uint8Array;
+export declare function assembleBasm(
+  source: string,
+  bindings: Record<string, Uint8Array> | undefined,
+  options: Brc14FormatOptions & { split: true },
+): { unlock: Uint8Array; lock: Uint8Array };
+export declare function assembleBasmFile(
+  filePath: string,
+  bindings?: Record<string, Uint8Array>,
+  options?: Brc14FormatOptions & { split?: boolean; allowAnyExtension?: boolean },
+): Uint8Array | { unlock: Uint8Array; lock: Uint8Array };

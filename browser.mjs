@@ -19,6 +19,7 @@ export {
 export {
   BRC14_FORMATS,
   BRC14_SASM_COLLISION_TOKENS,
+  BRC106_ERAS,
   scriptToHex,
   hexToScript,
   scriptToAsm,
@@ -26,6 +27,9 @@ export {
   scriptToSasm,
   sasmToScript,
   convertScriptFormat,
+  getOpcodeInfo,
+  isOpcodeValidInEra,
+  assembleBasm,
 } from './src/runtime/script_formats.mjs';
 export {
   KEY_SCHEMES,
