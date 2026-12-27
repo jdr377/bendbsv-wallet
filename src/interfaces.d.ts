@@ -1677,3 +1677,44 @@ export declare function verifyBrc36Json(json: string | Uint8Array, spvOptions: R
 export declare function encodeBrc37Json(record: WalletBrc37Record, options?: Brc14FormatOptions): string;
 export declare function decodeBrc37Json(json: string | Uint8Array, options?: Brc14FormatOptions): WalletBrc37Decoded;
 export declare function verifyBrc37Json(json: string | Uint8Array, spvOptions: Record<string, unknown>, options?: Brc14FormatOptions): WalletBrc37Verified;
+
+
+// BRC-30, BRC-45, BRC-158, BRC-233
+export interface WalletEfSourceOutput {
+  satoshis: bigint;
+  lockingScript: Uint8Array;
+}
+export interface WalletEfDecoded {
+  txid: Uint8Array;
+  rawTx: Uint8Array;
+  sources: WalletEfSourceOutput[];
+}
+export interface WalletEfValidated {
+  txid: Uint8Array;
+  inputTotal: bigint;
+  outputTotal: bigint;
+  fee: bigint;
+  inputCount: number;
+  outputCount: number;
+}
+export interface WalletUtxoTokenTransferVerified {
+  tokenTxid: Uint8Array;
+  tokenVout: number;
+  spentSatoshis: bigint;
+  spendingTxid: Uint8Array;
+  outputCount: number;
+  fee: bigint;
+}
+export declare function isExtendedFormatTransaction(bytes: Uint8Array, options?: Brc14FormatOptions): boolean;
+export declare function encodeExtendedTransaction(rawTx: Uint8Array, sources: WalletEfSourceOutput[], options?: Brc14FormatOptions): Uint8Array;
+export declare function decodeExtendedTransaction(efBytes: Uint8Array, options?: Brc14FormatOptions): WalletEfDecoded;
+export declare function validateExtendedTransactionOffline(efBytes: Uint8Array, scriptOptions?: Record<string, unknown>, options?: Brc14FormatOptions): WalletEfValidated;
+export declare function verifyExtendedTransactionAgainstBeef(efBytes: Uint8Array, beefBytes: Uint8Array, spvOptions?: Record<string, unknown>, options?: Brc14FormatOptions): WalletEfValidated;
+export declare function verifyUtxoTokenTransfer(args: Record<string, unknown>, options?: Brc14FormatOptions): WalletUtxoTokenTransferVerified;
+export declare function isOutpointBeef(bytes: Uint8Array, options?: Brc14FormatOptions): boolean;
+export declare function encodeOutpointBeef(txid: Uint8Array, vout: number, beefBytes: Uint8Array, options?: Brc14FormatOptions): Uint8Array;
+export declare function decodeOutpointBeef(bytes: Uint8Array, options?: Brc14FormatOptions): { txid: Uint8Array; vout: number; bodyVersion: 1 | 2; beef: Uint8Array };
+export declare function verifyOutpointBeef(bytes: Uint8Array, spvOptions?: Record<string, unknown>, options?: Brc14FormatOptions): { txid: Uint8Array; vout: number; satoshis: bigint; lockingScript: Uint8Array };
+export declare function encodeSubjectBeef(txid: Uint8Array, beefV2Bytes: Uint8Array, options?: Brc14FormatOptions): Uint8Array;
+export declare function decodeSubjectBeef(bytes: Uint8Array, options?: Brc14FormatOptions): { txid: Uint8Array; bodyVersion: 2; beef: Uint8Array };
+export declare function verifySubjectBeef(bytes: Uint8Array, spvOptions?: Record<string, unknown>, options?: Brc14FormatOptions): { txid: Uint8Array; rawTx: Uint8Array };

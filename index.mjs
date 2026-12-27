@@ -60,6 +60,21 @@ export {
   verifyBrc37Json,
 } from './src/runtime/outpoints_brc36_37.mjs';
 export {
+  isExtendedFormatTransaction,
+  encodeExtendedTransaction,
+  decodeExtendedTransaction,
+  validateExtendedTransactionOffline,
+  verifyExtendedTransactionAgainstBeef,
+  verifyUtxoTokenTransfer,
+  isOutpointBeef,
+  encodeOutpointBeef,
+  decodeOutpointBeef,
+  verifyOutpointBeef,
+  encodeSubjectBeef,
+  decodeSubjectBeef,
+  verifySubjectBeef,
+} from './src/runtime/ef_and_evidence_beef.mjs';
+export {
   KEY_SCHEMES,
   deriveRootKeyFromMnemonic,
   generateMnemonicWallet,
