@@ -168,6 +168,9 @@ export class CertificateRuntime {
       binary, masterKeyring: args.keyringForSubject, revealer, authenticatedRevealer,
       revocation: await this.revocation(certificate),
     });
+    if (core.certificates?.brc53CreationResponseCore) {
+      ok(core.certificates.brc53CreationResponseCore(result.envelope), 'brc53CreationResponseCore');
+    }
     return { certificate, row: { type: certificate.type, certifier, serialNumber: certificate.serialNumber,
       core: toHex(binary), envelope: toHex(result.envelope), revealer: toHex(revealer) } };
   }
@@ -192,6 +195,9 @@ export class CertificateRuntime {
       binary, pending: prepared.pending, authenticatedIssuer: sec(response.authenticatedIssuer),
       serverNonce: response.serverNonce, revocation: await this.revocation(certificate),
     });
+    if (core.certificates?.brc53CreationResponseCore) {
+      ok(core.certificates.brc53CreationResponseCore(result.envelope), 'brc53CreationResponseCore');
+    }
     return { certificate, row: { type: certificate.type, certifier, serialNumber: certificate.serialNumber,
       core: toHex(binary), envelope: toHex(result.envelope), revealer: certifier } };
   }
@@ -232,6 +238,11 @@ export class CertificateRuntime {
       fields: names.map(name => ({ name, iv: this.wallet.entropy.randomBytes(32) })),
       grant: { origin, binary, verifier, fields: names }, revocation,
     });
+    if (core.certificates?.brc53CheckProofKeyring) {
+      ok(core.certificates.brc53CheckProofKeyring({
+        binary, verifierKeyring: result.keyringForVerifier, fieldsToReveal: [...names],
+      }), 'brc53CheckProofKeyring');
+    }
     if ((await this.wallet.store.load()).version !== snap.version) {
       throw new WalletError('invalid-transition', 'wallet changed while authorizing certificate disclosure');
     }
@@ -243,6 +254,20 @@ export class CertificateRuntime {
     const identifier = { type: id(args.type), serialNumber: id(args.serialNumber), certifier: toHex(sec(args.certifier)) };
     await this.approve('relinquishCertificate', origin, identifier);
     await this.update(rows => {
+      if (core.certificates?.brc66RelinquishCertificateStore) {
+        const res = core.certificates.brc66RelinquishCertificateStore({
+          store: rows,
+          certifier: identifier.certifier,
+          serialNumber: identifier.serialNumber,
+          type: identifier.type,
+        });
+        if (res.status !== 'ok') {
+          throw new WalletError(res.status === 'invalid-transition' ? 'invalid-transition' : res.status,
+            res.status === 'invalid-transition' ? 'ERR_CERTIFICATE_NOT_FOUND: certificate does not exist' : 'relinquishCertificate');
+        }
+        const keep = new Set(res.remaining.map(r => `${r.certifier}|${r.serialNumber}|${r.type}`));
+        return rows.filter(row => keep.has(`${row.certifier}|${row.serialNumber}|${row.type}`));
+      }
       const remaining = rows.filter(row => !(sameIdentifier(row, identifier) && row.type === identifier.type));
       if (remaining.length === rows.length) {
         throw new WalletError('invalid-transition', 'certificate does not exist');

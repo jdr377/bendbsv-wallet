@@ -1030,7 +1030,7 @@ export class WalletRuntime {
       dustFloor: effectiveMinOut,
       maxAttempts: 8,
       changeScript: change?.lockingScript,
-      secret: distribution ? undefined : this.entropy.randomBytes(32),
+      secret: distribution ? undefined : this._coinSelectionSecret(),
       recipients: recipients ?? undefined,
       distribution: distribution ? { mode: distribution.mode, outputScripts } : null,
       required,
@@ -2675,13 +2675,20 @@ export class WalletRuntime {
   async relinquishOutput({ basket, output, origin = this.defaultOrigin } = {}) {
     const match = typeof output === 'string' && /^([a-f0-9]{64})\.(0|[1-9][0-9]{0,9})$/i.exec(output);
     const vout = match ? Number(match[2]) : -1;
-    if (typeof basket !== 'string' || !match || vout > 0xffffffff ||
-        ['default', 'change', 'internal-vault'].includes(basket)) {
+    if (typeof basket !== 'string' || !match || vout > 0xffffffff || basket === 'internal-vault') {
+      throw new WalletError('bad-argument', 'invalid application basket or output');
+    }
+    const txid = hexToBytes(match[1]).reverse();
+    if (wallet.certificates?.brc66ValidateOutputRemoval) {
+      const checked = wallet.certificates.brc66ValidateOutputRemoval({ txid, vout, basket });
+      if (checked.status !== 'ok') {
+        throw new WalletError(checked.status === 'permission-denied' ? 'permission-denied' : 'bad-argument', 'invalid or reserved basket/output');
+      }
+    } else if (['default', 'change'].includes(basket)) {
       throw new WalletError('bad-argument', 'invalid application basket or output');
     }
     const request = { origin, method: 'relinquishOutput', action: 'relinquishOutput', basket, output };
     await this._requireApproval(request);
-    const txid = hexToBytes(match[1]).reverse();
     const snap = await this.store.load();
     const action = actionHistory(snap.metadata, origin).get(toHex(txid));
     if (!action || action.isOutgoing || !action.trackedIndices.includes(vout)) {
@@ -3049,6 +3056,41 @@ export class WalletRuntime {
       return this.discovery.discoverByAttributes({ attributes: args.attributes, limit, offset, seekPermission }, origin);
     }
     return { totalCertificates: 0, certificates: [] };
+  }
+
+  _coinSelectionSecret() {
+    if (typeof this.keys?.getCoinSelectionSecret === 'function') {
+      return this.keys.getCoinSelectionSecret();
+    }
+    throw new WalletError('missing-dependency', 'BRC-221 requires a stable wallet-derived coin-selection secret');
+  }
+
+  classifyBasketNamespace(basket) {
+    if (!consumer.brc123ClassifyNamespace) {
+      throw new WalletError('missing-dependency', 'BRC-123 namespace classification requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc123ClassifyNamespace(basket), 'brc123ClassifyNamespace');
+  }
+
+  validateBasketSchemeId(schemeId) {
+    if (!consumer.brc123ValidateSchemeId) {
+      throw new WalletError('missing-dependency', 'BRC-123 scheme validation requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc123ValidateSchemeId(schemeId), 'brc123ValidateSchemeId');
+  }
+
+  checkBasketSchemeRegistration(opts) {
+    if (!consumer.brc123CheckRegistration) {
+      throw new WalletError('missing-dependency', 'BRC-123 registration check requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc123CheckRegistration(opts), 'brc123CheckRegistration');
+  }
+
+  routeBasketPermissionScheme(opts) {
+    if (!consumer.brc123RouteBasket) {
+      throw new WalletError('missing-dependency', 'BRC-123 basket routing requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc123RouteBasket(opts), 'brc123RouteBasket');
   }
 
   getNetwork() {

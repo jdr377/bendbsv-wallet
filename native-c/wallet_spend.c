@@ -323,12 +323,27 @@ static bool fresh_proof(wallet_actions *wallet, bytes beef, uint8_t mode) {
 
 static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_args *args, draft_context *ctx,
                        wallet_review *review, writer *raw, bendbsv_build_tx_result *quote, const char *origin, const char **error) {
-    uint8_t identity[32], child[32], funding_secret[32], change[25];
+    uint8_t identity[32], child[32], funding_secret[32], coin_secret[32], change[25];
+    size_t coin_secret_len = 0;
     bool ready = wallet->secret(wallet->context, identity) && funding_key(wallet, identity, funding_secret, change);
-    if (!ready) { wallet_wipe(funding_secret, sizeof funding_secret); wallet_wipe(identity, sizeof identity); return 1; }
+    if (ready) {
+        bendbsv_auth_field coin_ikm = {identity, sizeof identity};
+        ready = bendbsv_session_coin_select(wallet->engine, 0, &coin_ikm, 1,
+                coin_secret, sizeof coin_secret, &coin_secret_len) == BENDBSV_OK &&
+            coin_secret_len == sizeof coin_secret &&
+            memcmp(coin_secret, identity, sizeof coin_secret) != 0 &&
+            memcmp(coin_secret, funding_secret, sizeof coin_secret) != 0;
+    }
+    if (!ready) {
+        wallet_wipe(coin_secret, sizeof coin_secret);
+        wallet_wipe(funding_secret, sizeof funding_secret);
+        wallet_wipe(identity, sizeof identity);
+        return 1;
+    }
     wallet_output rows[MAX_OUTPUTS] = {0};
     size_t count;
     if (!wallet_outputs(slice(s->state, s->state_len), rows, MAX_OUTPUTS, &count, NULL, (bytes){0})) {
+        wallet_wipe(coin_secret, sizeof coin_secret);
         wallet_wipe(funding_secret, sizeof funding_secret);
         wallet_wipe(identity, sizeof identity);
         return 1;
@@ -337,6 +352,7 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
         for (size_t j = 0; j < count; ++j) {
             if (same(slice(args->required[i].point, 36), rows[j].point)) {
                 *error = "Caller inputs must be external to the desktop wallet.";
+                wallet_wipe(coin_secret, sizeof coin_secret);
                 wallet_wipe(funding_secret, sizeof funding_secret);
                 wallet_wipe(identity, sizeof identity);
                 return 6;
@@ -349,6 +365,7 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
         while (j < count && !same(rows[j].point, point)) ++j;
         if (j == count || !rows[j].held || !rows[j].available || !held_owner(s, slice(point.p, 32), origin)) {
             *error = "Requested held change is unavailable to this origin.";
+            wallet_wipe(coin_secret, sizeof coin_secret);
             wallet_wipe(funding_secret, sizeof funding_secret);
             wallet_wipe(identity, sizeof identity);
             return 6;
@@ -356,6 +373,7 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
     }
     uint8_t *resolved = malloc(BENDBSV_MAX_REPLY_BYTES);
     if (!resolved) {
+        wallet_wipe(coin_secret, sizeof coin_secret);
         wallet_wipe(funding_secret, sizeof funding_secret);
         wallet_wipe(identity, sizeof identity);
         return 1;
@@ -374,6 +392,7 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
             bendbsv_session_beef_source_outputs(wallet->engine, ctx->beef, ctx->beef_len,
                 points, offered_count, resolved, BENDBSV_MAX_REPLY_BYTES, &len) != BENDBSV_OK) {
             free(resolved);
+            wallet_wipe(coin_secret, sizeof coin_secret);
             wallet_wipe(funding_secret, sizeof funding_secret);
             wallet_wipe(identity, sizeof identity);
             *error = "Caller inputs need valid canonical funding proofs.";
@@ -385,7 +404,7 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
             bytes script = take(&r, (size_t)read_le(&r, 4));
             set_source(&sources[i], &offered[i], amount, script);
         }
-        if (!done(&r)) { free(resolved); wallet_wipe(funding_secret, sizeof funding_secret); wallet_wipe(identity, sizeof identity); return 1; }
+        if (!done(&r)) { free(resolved); wallet_wipe(coin_secret, sizeof coin_secret); wallet_wipe(funding_secret, sizeof funding_secret); wallet_wipe(identity, sizeof identity); return 1; }
     }
     for (size_t i = 0; i < count && offered_count < BENDBSV_MAX_BUILD_SOURCES; ++i) {
         const wallet_output *row = &rows[i];
@@ -411,6 +430,7 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
     wallet_wipe(funding_secret, sizeof funding_secret);
     wallet_wipe(identity, sizeof identity);
     if (!offered_count) {
+        wallet_wipe(coin_secret, sizeof coin_secret);
         free(resolved);
         *error = "Insufficient verified funds.";
         return 7;
@@ -418,7 +438,11 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
     uint8_t entropy[32];
     size_t hash_len;
     if (bendbsv_session_hash(wallet->engine, BENDBSV_HASH_SHA256, review->nonce, REF_BYTES,
-            entropy, sizeof entropy, &hash_len) != BENDBSV_OK || hash_len != sizeof entropy) { free(resolved); return 1; }
+            entropy, sizeof entropy, &hash_len) != BENDBSV_OK || hash_len != sizeof entropy) {
+        wallet_wipe(coin_secret, sizeof coin_secret);
+        free(resolved);
+        return 1;
+    }
     if (args->randomize) {
         for (size_t i = args->recipient_count; i > 1; --i) {
             size_t j = (size_t)entropy[(i - 2) % sizeof entropy] % i;
@@ -433,12 +457,13 @@ static int build_draft(wallet_actions *wallet, const wallet_snapshot *s, create_
     bendbsv_build_tx_request req = {
         .version = args->version, .sat_per_kb = 100, .dust_floor = 1, .max_attempts = 8,
         .has_change = 1, .change_script = change, .change_script_len = sizeof change,
-        .secret = entropy, .secret_len = sizeof entropy, .sources = sources, .source_count = offered_count,
+        .secret = coin_secret, .secret_len = sizeof coin_secret, .sources = sources, .source_count = offered_count,
         .recipients = args->recipients, .recipient_count = args->recipient_count,
     };
     bendbsv_status status = args->required_count
         ? bendbsv_session_build_tx_with_required(wallet->engine, &req, args->required_count, quote, raw->p, raw->cap, &raw->n)
         : bendbsv_session_build_tx(wallet->engine, &req, quote, raw->p, raw->cap, &raw->n);
+    wallet_wipe(coin_secret, sizeof coin_secret);
     free(resolved);
     if (status != BENDBSV_OK) return action_error(status, error);
     uint8_t points[BENDBSV_MAX_BUILD_SOURCES * 36];

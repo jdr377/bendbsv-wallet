@@ -18,6 +18,12 @@ export function createLocalKeyProvider({ identityPriv, fundingPriv, privilegedPr
   const identityPub = mustOk(consumer.publicKeyFromPrivate(idPriv), 'identityPub').publicKey;
   const fundPriv = mustOk(fundingKey(idPriv, identityPub, fundingPriv), 'distinct funding key required').privateKey;
   const fundingPub = mustOk(consumer.publicKeyFromPrivate(fundPriv), 'fundingPub').publicKey;
+  const coinSelectionSecret = consumer.brc221DeriveWalletSecret
+    ? mustOk(consumer.brc221DeriveWalletSecret(idPriv), 'brc221 coin-selection secret').secret
+    : null;
+  if (coinSelectionSecret && (!separateKey(idPriv, coinSelectionSecret) || !separateKey(fundPriv, coinSelectionSecret))) {
+    throw new WalletError('permission-denied', 'BRC-221 coin-selection secret must be distinct from identity and funding keys');
+  }
   const privKey = privilegedPriv ? Uint8Array.from(privilegedPriv) : null;
   const privilegedPub = privKey ? mustOk(consumer.publicKeyFromPrivate(privKey), 'privilegedPub').publicKey : null;
 
@@ -32,6 +38,13 @@ export function createLocalKeyProvider({ identityPriv, fundingPriv, privilegedPr
     get identityPub() { return identityPub.slice(); },
     get fundingPub() { return fundingPub.slice(); },
     get privilegedPub() { return privilegedPub ? privilegedPub.slice() : null; },
+
+    getCoinSelectionSecret() {
+      if (!coinSelectionSecret) {
+        throw new WalletError('missing-dependency', 'BRC-221 coin-selection secret derivation requires current @bendbsv/core');
+      }
+      return coinSelectionSecret.slice();
+    },
 
     derivePublicKey({ securityLevel, protocolName, keyId, counterparty = 'self', forSelf = false, privileged = false, protocolRules = undefined }) {
       return mustOk(wallet.brc43Derive({

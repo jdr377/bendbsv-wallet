@@ -42,7 +42,9 @@ static bool deferred_create(uint64_t length, uint8_t no_send, uint64_t change, b
     create_args args = {0};
     uint8_t label_data[64];
     writer labels = {.p = label_data, .cap = sizeof label_data};
-    return !w.bad && parse_create(slice(buf, w.n), &args, &labels) && args.defer;
+    wallet_actions dummy = {0};
+    const char *err = NULL;
+    return !w.bad && parse_create(&dummy, slice(buf, w.n), &args, &labels, &err) == 0 && args.defer;
 }
 
 int main(int argc, char **argv) {

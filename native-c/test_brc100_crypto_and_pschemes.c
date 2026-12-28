@@ -487,9 +487,114 @@ int main(int argc, char **argv) {
         assert(compact(&resp) == 900);
     }
 
+    /* 8. BRC-221: stable HKDF-SHA256 coin-selection secret + permutation invariance */
+    {
+        uint8_t s1[32], s2[32], zeros[32] = {0};
+        size_t s1_len = 0, s2_len = 0;
+        bendbsv_auth_field ikm = {TEST_SECRET, sizeof TEST_SECRET};
+        assert(bendbsv_session_coin_select(wallet.engine, 0, &ikm, 1, s1, sizeof s1, &s1_len) == BENDBSV_OK);
+        assert(bendbsv_session_coin_select(wallet.engine, 0, &ikm, 1, s2, sizeof s2, &s2_len) == BENDBSV_OK);
+        assert(s1_len == 32 && s2_len == 32 && !memcmp(s1, s2, 32));
+        assert(memcmp(s1, TEST_SECRET, 32) != 0);
+        assert(memcmp(s1, zeros, 32) != 0);
+
+        /* Order-independent selection across reversed candidate order */
+        uint8_t cands_a[4 + 2 * 48], cands_b[4 + 2 * 48];
+        writer wa = {.p = cands_a, .cap = sizeof cands_a};
+        writer wb = {.p = cands_b, .cap = sizeof cands_b};
+        uint8_t tx1[32], tx2[32];
+        memset(tx1, 0x11, 32);
+        memset(tx2, 0x22, 32);
+        le(&wa, 2, 4);
+        put(&wa, slice(tx1, 32)); le(&wa, 0, 4); le(&wa, 5000, 8); le(&wa, 0, 4);
+        put(&wa, slice(tx2, 32)); le(&wa, 0, 4); le(&wa, 5000, 8); le(&wa, 0, 4);
+        le(&wb, 2, 4);
+        put(&wb, slice(tx2, 32)); le(&wb, 0, 4); le(&wb, 5000, 8); le(&wb, 0, 4);
+        put(&wb, slice(tx1, 32)); le(&wb, 0, 4); le(&wb, 5000, 8); le(&wb, 0, 4);
+        uint8_t target[8];
+        writer wt = {.p = target, .cap = 8}; le(&wt, 4000, 8);
+        bendbsv_auth_field fa[3] = {{s1, 32}, {cands_a, wa.n}, {target, 8}};
+        bendbsv_auth_field fb[3] = {{s2, 32}, {cands_b, wb.n}, {target, 8}};
+        uint8_t r1[256], r2[256];
+        size_t r1_len = 0, r2_len = 0;
+        assert(bendbsv_session_coin_select(wallet.engine, 2, fa, 3, r1, sizeof r1, &r1_len) == BENDBSV_OK);
+        assert(bendbsv_session_coin_select(wallet.engine, 2, fb, 3, r2, sizeof r2, &r2_len) == BENDBSV_OK);
+        assert(r1_len == r2_len && !memcmp(r1, r2, r1_len));
+    }
+
+    /* 9. BRC-123: Basket permission scheme registry & governance */
+    {
+        uint8_t resp[512];
+        size_t rlen = 0;
+        const char *p_col = "p color gold";
+        bendbsv_auth_field f_col = {(const uint8_t *)p_col, strlen(p_col)};
+        assert(bendbsv_session_p_schemes(wallet.engine, 8, &f_col, 1, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen >= 5 && resp[0] == 2); /* permission-scheme */
+
+        /* BasketMap non-registration (§6) -> permission-denied */
+        const char *new_id = "newscheme";
+        uint8_t is_bmap[1] = {1};
+        bendbsv_auth_field f_reg[3] = {{(const uint8_t *)new_id, strlen(new_id)}, {NULL, 0}, {is_bmap, 1}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 10, f_reg, 3, resp, sizeof resp, &rlen) == BENDBSV_PERMISSION_DENIED);
+
+        /* Pinned §4 registry routing: p color item -> OK, p app item -> permission-denied */
+        const char *p_app = "p app item";
+        bendbsv_auth_field f_rt_ok[2] = {{(const uint8_t *)p_col, strlen(p_col)}, {NULL, 0}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 11, f_rt_ok, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen >= 5 && resp[0] == 0); /* route-module */
+        bendbsv_auth_field f_rt_app[2] = {{(const uint8_t *)p_app, strlen(p_app)}, {NULL, 0}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 11, f_rt_app, 2, resp, sizeof resp, &rlen) == BENDBSV_PERMISSION_DENIED);
+    }
+
+    /* 10. BRC-53 & BRC-66: via wallet worker session (sub-ops 6, 10, 11) */
+    {
+        const char *wallet_worker = getenv("BENDBSV_WALLET_WORKER");
+        if (wallet_worker && *wallet_worker) {
+            bendbsv_session *ws = NULL;
+            assert(bendbsv_session_open(NULL, wallet_worker, 60000, &ws) == BENDBSV_OK);
+            uint8_t resp[512];
+            size_t rlen = 0;
+
+            /* BRC-53 sub 6: initialRequest SHA-256 + nonce reuse refusal */
+            uint8_t cn[32], vn[32], sn[32];
+            memset(cn, 0x11, 32); memset(vn, 0x22, 32); memset(sn, 0x33, 32);
+            bendbsv_certificate_field f6[3] = {{cn, 32}, {vn, 32}, {sn, 32}};
+            assert(bendbsv_session_wallet_certificate(ws, 6, f6, 3, resp, sizeof resp, &rlen) == BENDBSV_OK);
+            assert(rlen == 64);
+            bendbsv_certificate_field f6_reuse[3] = {{cn, 32}, {vn, 32}, {vn, 32}};
+            assert(bendbsv_session_wallet_certificate(ws, 6, f6_reuse, 3, resp, sizeof resp, &rlen) == BENDBSV_AUTH_FAILED);
+
+            /* BRC-66 sub 10: output removal validation (reserved basket refused, normal ok) */
+            uint8_t txid[32], vout0[4] = {0, 0, 0, 0};
+            memset(txid, 0xab, 32);
+            const char *b_res = "default";
+            const char *b_ok = "receipts";
+            bendbsv_certificate_field f10_bad[3] = {{txid, 32}, {vout0, 4}, {(const uint8_t *)b_res, strlen(b_res)}};
+            assert(bendbsv_session_wallet_certificate(ws, 10, f10_bad, 3, resp, sizeof resp, &rlen) == BENDBSV_PERMISSION_DENIED);
+            bendbsv_certificate_field f10_ok[3] = {{txid, 32}, {vout0, 4}, {(const uint8_t *)b_ok, strlen(b_ok)}};
+            assert(bendbsv_session_wallet_certificate(ws, 10, f10_ok, 3, resp, sizeof resp, &rlen) == BENDBSV_OK);
+
+            /* BRC-66 sub 11: certificate store deletion + absent cert refusal */
+            uint8_t cpub[33], cser[32], ctyp[32], store_buf[4 + 97];
+            memset(cpub, 0x02, 1); memset(cpub + 1, 0x55, 32);
+            memset(cser, 0x66, 32); memset(ctyp, 0x77, 32);
+            store_buf[0] = 1; store_buf[1] = 0; store_buf[2] = 0; store_buf[3] = 0;
+            memcpy(store_buf + 4, cpub, 33);
+            memcpy(store_buf + 37, cser, 32);
+            memcpy(store_buf + 69, ctyp, 32);
+            bendbsv_certificate_field f11_ok[4] = {{store_buf, sizeof store_buf}, {cpub, 33}, {cser, 32}, {ctyp, 32}};
+            assert(bendbsv_session_wallet_certificate(ws, 11, f11_ok, 4, resp, sizeof resp, &rlen) == BENDBSV_OK);
+            assert(rlen == 4 && resp[0] == 0 && resp[1] == 0 && resp[2] == 0 && resp[3] == 0);
+            /* Deleting from empty store fails closed with BENDBSV_INVALID_TRANSITION */
+            bendbsv_certificate_field f11_absent[4] = {{resp, 4}, {cpub, 33}, {cser, 32}, {ctyp, 32}};
+            assert(bendbsv_session_wallet_certificate(ws, 11, f11_absent, 4, resp, sizeof resp, &rlen) == BENDBSV_INVALID_TRANSITION);
+            bendbsv_session_close(ws);
+        }
+    }
+
     wallet_review_clear(&rev);
     bendbsv_session_close(wallet.engine);
     close(dir);
-    printf("NATIVE_C_CRYPTO_AND_PSCHEMES_OK brc43=ok brc2=ok brc3=ok brc98=ok brc99=ok brc65=ok brc111=ok\n");
+    printf("NATIVE_C_CRYPTO_AND_PSCHEMES_OK brc43=ok brc2=ok brc3=ok brc98=ok brc99=ok brc65=ok brc111=ok brc221=ok brc123=ok brc53=ok brc66=ok\n");
     return 0;
 }

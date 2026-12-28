@@ -62,6 +62,12 @@ export function createCompanionSignerDevice({
   const identityPub = mustOk(consumer.publicKeyFromPrivate(idPriv), 'device identityPub').publicKey;
   const fundPriv = mustOk(fundingKey(idPriv, identityPub, fundingPriv), 'distinct funding key required').privateKey;
   const fundingPub = mustOk(consumer.publicKeyFromPrivate(fundPriv), 'device fundingPub').publicKey;
+  const coinSelectionSecret = consumer.brc221DeriveWalletSecret
+    ? mustOk(consumer.brc221DeriveWalletSecret(idPriv), 'device brc221 coin-selection secret').secret
+    : null;
+  if (coinSelectionSecret && (!separateKey(idPriv, coinSelectionSecret) || !separateKey(fundPriv, coinSelectionSecret))) {
+    throw new WalletError('permission-denied', 'BRC-221 coin-selection secret must be distinct from identity and funding keys');
+  }
   const privKey = privilegedPriv ? Uint8Array.from(privilegedPriv) : null;
   const privilegedPub = privKey ? mustOk(consumer.publicKeyFromPrivate(privKey), 'device privilegedPub').publicKey : null;
 
@@ -75,6 +81,13 @@ export function createCompanionSignerDevice({
     get identityPub() { return identityPub.slice(); },
     get fundingPub() { return fundingPub.slice(); },
     get privilegedPub() { return privilegedPub ? privilegedPub.slice() : null; },
+
+    getCoinSelectionSecret() {
+      if (!coinSelectionSecret) {
+        throw new WalletError('missing-dependency', 'BRC-221 coin-selection secret derivation requires current @bendbsv/core');
+      }
+      return coinSelectionSecret.slice();
+    },
 
     exportPrivateKey() {
       throw new Error('private key export forbidden by companion signer boundary');
@@ -353,6 +366,9 @@ export function createDelegatedKeyProvider(device) {
     identityPub: device.identityPub.slice(),
     fundingPub: device.fundingPub.slice(),
     privilegedPub: device.privilegedPub ? device.privilegedPub.slice() : null,
+    ...(typeof device.getCoinSelectionSecret === 'function' && {
+      getCoinSelectionSecret: () => device.getCoinSelectionSecret(),
+    }),
     derivePublicKey: (opts) => device.derivePublicKey(opts),
     encrypt: (opts) => device.encrypt(opts),
     decrypt: (opts) => device.decrypt(opts),
