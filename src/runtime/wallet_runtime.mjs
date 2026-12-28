@@ -2531,56 +2531,40 @@ export class WalletRuntime {
       page = selectActions(rows, { labels, labelQueryMode, limit, offset, permission });
       selected = page.rows.map(({ txid }) => history[new DataView(txid.buffer, txid.byteOffset, txid.byteLength).getUint32(0, true)]);
     } else {
-      // BRC-111 installed-module query path: filter candidate entries and apply Bend OP 83 query transforms,
-      // then apply Bend OP 50 signed offset/limit pagination.
-      const matchLabels = labels.filter(l => !isBrc114TimeControl(l));
-      let modRows = [];
-      const byIndex = new Map();
-      for (let index = 0; index < history.length; index++) {
-        const entry = history[index];
+      // BRC-65 / BRC-114 / BRC-111 unified query path: Bend OP 83 sub-op 7 performs
+      // BRC-114 time filtering, BRC-65 label matching (any/all), BRC-111 query transforms,
+      // total counting, and signed newest-first pagination in one deterministic call.
+      const modRows = history.map((entry, index) => {
         const metadata = entry.draft ? entry.record.history : entry.record;
-        const rowLabels = metadata.labels ?? [];
-        const matched = labelQueryMode === 'all'
-          ? matchLabels.every(q => rowLabels.includes(q))
-          : matchLabels.some(q => rowLabels.includes(q));
-        if (!matched) continue;
         const proj = entry.draft ? pendingActionRecord(entry, tracked) : entry.record;
         const owned = new Set(proj.trackedIndices ?? []);
         const txidBytes = hexToBytes(proj.id);
         const confirmed = (proj.outputs ?? []).some(row => !entry.draft && owned.has(row.outputIndex) && tracked.get(outpointKey(txidBytes, row.outputIndex))?.confirmation);
         const status = entry.draft ? 'unsigned' : confirmed ? 'completed' : noSend.has(proj.id) ? 'nosend' : 'unproven';
-        const idStr = String(index);
-        byIndex.set(idStr, entry);
-        modRows.push({
-          id: idStr,
+        return {
+          id: String(index),
           satoshis: BigInt(metadata.satoshis ?? metadata.amount ?? 0),
           outgoing: Boolean(proj.isOutgoing),
           status,
-          labels: rowLabels,
-        });
-      }
-      for (const pl of pQueryLabels) {
-        modRows = unwrap(
-          consumer.brc111ApplyLabelQuery({ label: pl, rules: this.labelModules, rows: modRows }),
-          'brc111ApplyLabelQuery',
-        ).rows;
-      }
-      labelOverrides = new Map(modRows.map(r => [Number(r.id), r.labels]));
-      const pageRows = modRows.map(r => {
-        const idx = Number(r.id);
-        const entry = byIndex.get(r.id);
-        const metadata = entry.draft ? entry.record.history : entry.record;
-        const txid = new Uint8Array(32);
-        new DataView(txid.buffer).setUint32(0, idx, true);
-        return {
-          txid, satoshis: r.satoshis, labels: r.labels.filter(l => !l.startsWith('p ')),
-          ...(timeFilterActive ? { createdAtMs: metadata.createdAtMs != null ? BigInt(metadata.createdAtMs) : null } : {}),
+          ...(metadata.createdAtMs != null ? { createdAtMs: BigInt(metadata.createdAtMs) } : {}),
+          labels: metadata.labels ?? [],
         };
       });
-      const timeOnlyLabels = labels.filter(isBrc114TimeControl);
-      page = selectActions(pageRows, { labels: timeOnlyLabels, labelQueryMode: 'all', limit, offset, permission: 'authorized' });
-      selected = page.rows.map(({ txid }) => {
-        const idx = new DataView(txid.buffer, txid.byteOffset, txid.byteLength).getUint32(0, true);
+      const qres = unwrap(
+        consumer.brc111QueryActions({
+          labels,
+          labelQueryMode,
+          limit,
+          offset,
+          rules: this.labelModules,
+          rows: modRows,
+        }),
+        'brc111QueryActions',
+      );
+      labelOverrides = new Map(qres.rows.map(r => [Number(r.id), r.labels]));
+      page = { total: qres.total };
+      selected = qres.rows.map(r => {
+        const idx = Number(r.id);
         return { ...history[idx], _rowIndex: idx };
       });
     }
@@ -2825,6 +2809,7 @@ export class WalletRuntime {
     });
     const pub = this.keys.derivePublicKey({
       securityLevel, protocolName, keyId, counterparty, forSelf, privileged: priv,
+      protocolRules: this.protocolModules,
     });
     return { publicKey: toHex(pub) };
   }
@@ -2925,6 +2910,7 @@ export class WalletRuntime {
     const ciphertext = this.keys.encrypt({
       securityLevel, protocolName, keyId, counterparty,
       iv: this.entropy.randomBytes(32), plaintext, privileged: priv,
+      protocolRules: this.protocolModules,
     });
     return { ciphertext: Array.from(ciphertext) };
   }
@@ -2941,6 +2927,7 @@ export class WalletRuntime {
     });
     const plaintext = this.keys.decrypt({
       securityLevel, protocolName, keyId, counterparty, ciphertext, privileged: priv,
+      protocolRules: this.protocolModules,
     });
     return { plaintext: Array.from(plaintext) };
   }
@@ -2957,6 +2944,7 @@ export class WalletRuntime {
     });
     const hmac = this.keys.createHmac({
       securityLevel, protocolName, keyId, counterparty, data, privileged: priv,
+      protocolRules: this.protocolModules,
     });
     return { hmac: Array.from(hmac) };
   }
@@ -2974,6 +2962,7 @@ export class WalletRuntime {
     });
     return this.keys.verifyHmac({
       securityLevel, protocolName, keyId, counterparty, data, hmac, privileged: priv,
+      protocolRules: this.protocolModules,
     });
   }
 
@@ -2992,6 +2981,7 @@ export class WalletRuntime {
     });
     const signature = this.keys.createSignature({
       securityLevel, protocolName, keyId, counterparty, data, hashToDirectlySign, privileged: priv,
+      protocolRules: this.protocolModules,
     });
     return { signature: Array.from(signature) };
   }
@@ -3014,6 +3004,7 @@ export class WalletRuntime {
     return this.keys.verifySignature({
       securityLevel, protocolName, keyId, counterparty, forSelf,
       data, hashToDirectlyVerify, signature, privileged: priv,
+      protocolRules: this.protocolModules,
     });
   }
 

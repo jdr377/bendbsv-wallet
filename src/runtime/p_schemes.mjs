@@ -61,3 +61,18 @@ export function applyPLabelQuery({ label, rules = [], rows = [] }) {
     'brc111ApplyLabelQuery',
   ).rows;
 }
+
+/** BRC-65 / BRC-114 / BRC-111: Unified pure-Bend action query, transform & signed pagination via Bend OP 83 sub-op 7. */
+export function queryActionsWithPLabels({
+  labels = [],
+  labelQueryMode = 'any',
+  limit = 10,
+  offset = 0,
+  rules = [],
+  rows = [],
+} = {}) {
+  return unwrapScheme(
+    consumer.brc111QueryActions({ labels, labelQueryMode, limit, offset, rules, rows }),
+    'brc111QueryActions',
+  );
+}

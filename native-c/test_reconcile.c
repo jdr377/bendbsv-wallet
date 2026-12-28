@@ -3,6 +3,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 typedef struct { unsigned reads, tips; bool reorg, shorter; } archive;
 
@@ -32,8 +33,9 @@ int main(int argc, char **argv) {
                                 id, sizeof id, &len) == BENDBSV_OK && len == 32);
     /* 257 distinct heights. Only the final row still matches the archive. */
     enum { rows = BENDBSV_MAX_HEADERS + 1 };
-    uint8_t state[BENDBSV_MAX_REPLY_BYTES];
-    writer w = {.p = state, .cap = sizeof state};
+    uint8_t *state = malloc(BENDBSV_MAX_REPLY_BYTES);
+    assert(state != NULL);
+    writer w = {.p = state, .cap = BENDBSV_MAX_REPLY_BYTES};
     put(&w, slice("WST\2", 4));
     le(&w, 0, 4);
     le(&w, rows, 2);
@@ -81,6 +83,7 @@ int main(int argc, char **argv) {
     assert(wallet_reconcile(&wallet, &s));
     assert(!a.reads && a.tips == 2 && s.dirty && s.state[3] == 1);
     wallet_snapshot_free(&s);
+    free(state);
     bendbsv_session_close(wallet.engine);
     puts("NATIVE_RECONCILE_OK");
 }

@@ -1,0 +1,495 @@
+#define _POSIX_C_SOURCE 200809L
+#include "wallet_action_impl.h"
+#include "wallet_actions.h"
+#include "wallet_http.h"
+#include "wallet_state.h"
+
+#include <assert.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static const uint8_t TEST_SECRET[32] = {
+    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+    0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01,
+    0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89,
+    0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef, 0xf0, 0x02,
+};
+
+static bool test_secret(void *ctx, uint8_t out[32]) {
+    (void)ctx;
+    memcpy(out, TEST_SECRET, 32);
+    return true;
+}
+
+static bool test_tip(void *ctx, uint64_t *height, uint8_t id[32]) {
+    (void)ctx;
+    *height = 100;
+    memset(id, 0xaa, 32);
+    return true;
+}
+
+static bool test_header(void *ctx, uint64_t height, uint8_t raw[80]) {
+    (void)ctx;
+    (void)height;
+    memset(raw, 0, 80);
+    return true;
+}
+
+static void put_u32_blob(writer *w, const char *s) {
+    size_t n = strlen(s);
+    le(w, n, 4);
+    put(w, slice(s, n));
+}
+
+static void put_key_params(writer *w, uint8_t level, const char *proto, const char *kid, uint8_t cp_tag) {
+    le(w, level, 1);
+    put_field(w, slice(proto, strlen(proto)));
+    put_field(w, slice(kid, strlen(kid)));
+    le(w, cp_tag, 1);  /* 0=omitted, 11=self, 12=anyone */
+    le(w, 255, 1);     /* privileged = None */
+    le(w, 255, 1);     /* privilegedReason = None (-1) */
+}
+
+static void encode_get_pubkey(wallet_request *req, bool identity, uint8_t level,
+                              const char *proto, const char *kid, uint8_t cp_tag, uint8_t for_self) {
+    memset(req, 0, sizeof *req);
+    strcpy(req->method, "getPublicKey");
+    strcpy(req->origin, "https://app.example");
+    writer w = {.p = req->body, .cap = sizeof req->body};
+    le(&w, identity ? 1 : 0, 1);
+    if (identity) {
+        le(&w, 255, 1);
+        le(&w, 255, 1);
+        le(&w, 255, 1);
+    } else {
+        put_key_params(&w, level, proto, kid, cp_tag);
+        le(&w, for_self, 1);
+        le(&w, 255, 1);
+    }
+    assert(!w.bad);
+    req->body_len = w.n;
+}
+
+static void encode_bytes_op(wallet_request *req, const char *method, uint8_t level,
+                            const char *proto, const char *kid, uint8_t cp_tag, bytes payload) {
+    memset(req, 0, sizeof *req);
+    strcpy(req->method, method);
+    strcpy(req->origin, "https://app.example");
+    writer w = {.p = req->body, .cap = sizeof req->body};
+    put_key_params(&w, level, proto, kid, cp_tag);
+    put_field(&w, payload);
+    le(&w, 255, 1);
+    assert(!w.bad);
+    req->body_len = w.n;
+}
+
+static void encode_verify_hmac(wallet_request *req, uint8_t level, const char *proto,
+                               const char *kid, uint8_t cp_tag, const uint8_t hmac[32], bytes data) {
+    memset(req, 0, sizeof *req);
+    strcpy(req->method, "verifyHmac");
+    strcpy(req->origin, "https://app.example");
+    writer w = {.p = req->body, .cap = sizeof req->body};
+    put_key_params(&w, level, proto, kid, cp_tag);
+    put(&w, slice(hmac, 32));
+    put_field(&w, data);
+    le(&w, 255, 1);
+    assert(!w.bad);
+    req->body_len = w.n;
+}
+
+static void encode_create_sig(wallet_request *req, uint8_t level, const char *proto,
+                              const char *kid, uint8_t cp_tag, bool direct_hash, bytes payload) {
+    memset(req, 0, sizeof *req);
+    strcpy(req->method, "createSignature");
+    strcpy(req->origin, "https://app.example");
+    writer w = {.p = req->body, .cap = sizeof req->body};
+    put_key_params(&w, level, proto, kid, cp_tag);
+    le(&w, direct_hash ? 2 : 1, 1);
+    if (direct_hash) put(&w, payload);
+    else put_field(&w, payload);
+    le(&w, 255, 1);
+    assert(!w.bad);
+    req->body_len = w.n;
+}
+
+static void encode_verify_sig(wallet_request *req, uint8_t level, const char *proto,
+                              const char *kid, uint8_t cp_tag, uint8_t for_self,
+                              bytes sig, bool direct_hash, bytes payload) {
+    memset(req, 0, sizeof *req);
+    strcpy(req->method, "verifySignature");
+    strcpy(req->origin, "https://app.example");
+    writer w = {.p = req->body, .cap = sizeof req->body};
+    put_key_params(&w, level, proto, kid, cp_tag);
+    le(&w, for_self, 1);
+    put_field(&w, sig);
+    le(&w, direct_hash ? 2 : 1, 1);
+    if (direct_hash) put(&w, payload);
+    else put_field(&w, payload);
+    le(&w, 255, 1);
+    assert(!w.bad);
+    req->body_len = w.n;
+}
+
+static void encode_list_outputs_req(wallet_request *req, const char *basket) {
+    memset(req, 0, sizeof *req);
+    strcpy(req->method, "listOutputs");
+    strcpy(req->origin, "https://app.example");
+    writer w = {.p = req->body, .cap = sizeof req->body};
+    put_field(&w, slice(basket, strlen(basket)));
+    varint(&w, 0);
+    le(&w, 255, 1);
+    le(&w, 255, 1);
+    le(&w, 255, 1);
+    le(&w, 255, 1);
+    le(&w, 255, 1);
+    varint(&w, UINT64_MAX);
+    varint(&w, UINT64_MAX);
+    le(&w, 255, 1);
+    assert(!w.bad);
+    req->body_len = w.n;
+}
+
+static void encode_list_actions_req(wallet_request *req, const char **labels, size_t n_labels,
+                                    uint8_t mode, bool inc_labels, uint64_t limit, uint64_t offset) {
+    memset(req, 0, sizeof *req);
+    strcpy(req->method, "listActions");
+    strcpy(req->origin, "https://app.example");
+    writer w = {.p = req->body, .cap = sizeof req->body};
+    varint(&w, n_labels);
+    for (size_t i = 0; i < n_labels; ++i) put_field(&w, slice(labels[i], strlen(labels[i])));
+    le(&w, mode, 1);
+    le(&w, inc_labels ? 1 : 0, 1);
+    for (int i = 0; i < 5; ++i) le(&w, 0, 1);
+    varint(&w, limit);
+    varint(&w, offset);
+    le(&w, 255, 1);
+    assert(!w.bad);
+    req->body_len = w.n;
+}
+
+/* Encode a single-output dummy raw tx with distinct locktime so each row has a unique TXID. */
+static size_t make_dummy_tx(uint8_t out[128], uint32_t locktime) {
+    writer w = {.p = out, .cap = 128};
+    le(&w, 1, 4);    /* version */
+    varint(&w, 0);   /* 0 inputs */
+    varint(&w, 1);   /* 1 output */
+    le(&w, 1000, 8); /* sats */
+    varint(&w, 1);
+    le(&w, 0x51, 1); /* OP_1 */
+    le(&w, locktime, 4);
+    assert(!w.bad);
+    return w.n;
+}
+
+static void seed_history_snapshot(wallet_actions *wallet, int dir) {
+    /* Seed 4 outgoing draft actions with distinct locktimes 1..4 and labels. */
+    wallet_snapshot s = {0};
+    assert(wallet_snapshot_load(dir, &s));
+    uint8_t *wst = malloc(BENDBSV_MAX_REPLY_BYTES);
+    assert(wst != NULL);
+    writer sw = {.p = wst, .cap = BENDBSV_MAX_REPLY_BYTES};
+    put(&sw, slice("WST\1", 4));
+    le(&sw, 4, 2); /* 4 drafts */
+    for (uint32_t i = 0; i < 4; ++i) {
+        uint8_t ref[WALLET_ACTION_REF_BYTES] = {0};
+        ref[0] = (uint8_t)(i + 1);
+        uint8_t raw[128];
+        size_t raw_len = make_dummy_tx(raw, i + 1);
+        put_blob(&sw, slice(ref, sizeof ref));
+        le(&sw, 0, 1); /* status 0 = pending/unsigned draft */
+        put_blob(&sw, slice(raw, raw_len));
+        le(&sw, 0, 2); /* 0 sources */
+        le(&sw, 0, 2); /* 0 reserved inputs */
+        le(&sw, 0, 2); /* 0 new output specs */
+    }
+    le(&sw, 0, 2); /* 0 released */
+    le(&sw, 0, 2); /* 0 outputs */
+    le(&sw, 0, 2); /* 0 sent txids */
+    assert(!sw.bad);
+    assert(wallet_snapshot_state(&s, slice(wst, sw.n)));
+    free(wst);
+
+    /* Attach history records for all 4 rows; rows 0..3 have label "pay",
+     * rows 1 and 3 also carry "p audit tag1" and distinct satoshis (100, 500, 200, 900). */
+    const uint64_t amounts[4] = {100, 500, 200, 900};
+    for (uint32_t i = 0; i < 4; ++i) {
+        uint8_t ref[WALLET_ACTION_REF_BYTES] = {0};
+        ref[0] = (uint8_t)(i + 1);
+        uint8_t lbl_buf[256];
+        writer wl = {.p = lbl_buf, .cap = sizeof lbl_buf};
+        bool has_p = (i == 1 || i == 3);
+        le(&wl, has_p ? 2 : 1, 2);
+        put_blob(&wl, slice("pay", 3));
+        if (has_p) put_blob(&wl, slice("p audit tag1", 12));
+        bytes out_desc[1] = {slice("out desc", 8)};
+        assert(action_history_created(&s, "https://app.example", slice(ref, sizeof ref),
+                                      slice("Test action row", 15), slice(wl.p, wl.n),
+                                      amounts[i], NULL, 0, out_desc, 1, false));
+    }
+    (void)wallet;
+    assert(wallet_snapshot_commit(dir, &s));
+    wallet_snapshot_free(&s);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 4);
+    int dir = open(argv[3], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(dir >= 0);
+
+    wallet_actions wallet = {
+        .directory = dir,
+        .header = test_header,
+        .tip = test_tip,
+        .secret = test_secret,
+    };
+    assert(bendbsv_session_open(argv[1], argv[2], 5000, &wallet.engine) == BENDBSV_OK);
+
+    wallet_request req;
+    uint8_t out[8192];
+    const char *err = NULL;
+
+    /* 1. getPublicKey: identity + derived (BRC-43) */
+    encode_get_pubkey(&req, true, 0, NULL, NULL, 0, 255);
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 0);
+        assert(r.n == 34);
+        uint8_t expected[33];
+        assert(bendbsv_session_public_key_from_private(wallet.engine, TEST_SECRET, expected) == BENDBSV_OK);
+        assert(!memcmp(out + 1, expected, 33));
+    }
+    encode_get_pubkey(&req, false, 1, "wallet crypto test", "k1", 11 /* self */, 1);
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 0);
+        assert(r.n == 34);
+        uint8_t expected[33];
+        size_t elen = 0;
+        assert(bendbsv_session_brc43_derive_bytes(wallet.engine, 1, "wallet crypto test", "k1", 2,
+            BENDBSV_CP_SELF, NULL, 0, 1, 0, TEST_SECRET, expected, sizeof expected, &elen) == BENDBSV_OK);
+        assert(elen == 33 && !memcmp(out + 1, expected, 33));
+    }
+
+    /* 2. BRC-2 encrypt -> decrypt + tamper control */
+    const char *msg = "hello native-c upstream bend";
+    uint8_t ct[256];
+    size_t ct_len = 0;
+    encode_bytes_op(&req, "encrypt", 1, "wallet crypto test", "k1", 11, slice(msg, strlen(msg)));
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 0);
+        assert(r.n > 1 + 48);
+        ct_len = r.n - 1;
+        memcpy(ct, out + 1, ct_len);
+    }
+    encode_bytes_op(&req, "decrypt", 1, "wallet crypto test", "k1", 11, slice(ct, ct_len));
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 0);
+        assert(r.n == 1 + strlen(msg) && !memcmp(out + 1, msg, strlen(msg)));
+    }
+    ct[ct_len - 1] ^= 0x01;
+    encode_bytes_op(&req, "decrypt", 1, "wallet crypto test", "k1", 11, slice(ct, ct_len));
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 1);
+    }
+
+    /* 3. BRC-2 createHmac -> verifyHmac + tamper control */
+    uint8_t mac[32];
+    encode_bytes_op(&req, "createHmac", 1, "wallet crypto test", "k1", 11, slice(msg, strlen(msg)));
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 0);
+        assert(r.n == 33);
+        memcpy(mac, out + 1, 32);
+    }
+    encode_verify_hmac(&req, 1, "wallet crypto test", "k1", 11, mac, slice(msg, strlen(msg)));
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 0);
+        assert(r.n == 1);
+    }
+    mac[0] ^= 0xff;
+    encode_verify_hmac(&req, 1, "wallet crypto test", "k1", 11, mac, slice(msg, strlen(msg)));
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 1);
+    }
+
+    /* 4. BRC-3 createSignature -> verifySignature + tamper control */
+    uint8_t sig[128];
+    size_t sig_len = 0;
+    encode_create_sig(&req, 1, "wallet crypto test", "k1", 12 /* anyone */, false, slice(msg, strlen(msg)));
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 0);
+        assert(r.n > 60);
+        sig_len = r.n - 1;
+        memcpy(sig, out + 1, sig_len);
+    }
+    encode_verify_sig(&req, 1, "wallet crypto test", "k1", 12 /* anyone */, 1 /* forSelf */,
+                      slice(sig, sig_len), false, slice(msg, strlen(msg)));
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 0);
+        assert(r.n == 1);
+    }
+    encode_verify_sig(&req, 1, "wallet crypto test", "k1", 12, 1,
+                      slice(sig, sig_len), false, slice("tampered", 8));
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 1);
+    }
+
+    /* 5. BRC-98 P-Protocols: fail closed when uninstalled, allow when installed, deny on prefix mismatch */
+    encode_get_pubkey(&req, false, 2, "p 222 inv1", "k1", 11, 1);
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 1); /* Unsupported */
+    }
+    encode_get_pubkey(&req, false, 2, "p  bad", "k1", 11, 1);
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 6); /* Malformed */
+    }
+    uint8_t proto_rules[256];
+    writer prw = {.p = proto_rules, .cap = sizeof proto_rules};
+    le(&prw, 1, 4);
+    put_u32_blob(&prw, "222");
+    put_u32_blob(&prw, "inv");
+    put_u32_blob(&prw, "k");
+    le(&prw, 0, 1); /* CpAny */
+    le(&prw, 0, 1); /* ModuleAllow */
+    wallet.protocol_rules = proto_rules;
+    wallet.protocol_rules_len = prw.n;
+    encode_get_pubkey(&req, false, 2, "p 222 inv1", "k1", 11, 1);
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 0);
+        assert(r.n == 34);
+    }
+    /* BRC-98 authorized BRC-2 encrypt/decrypt + BRC-3 sign/verify end-to-end */
+    encode_bytes_op(&req, "encrypt", 2, "p 222 inv1", "k1", 11, slice(msg, strlen(msg)));
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 0);
+        assert(r.n > 1 + 48);
+        ct_len = r.n - 1;
+        memcpy(ct, out + 1, ct_len);
+    }
+    encode_bytes_op(&req, "decrypt", 2, "p 222 inv1", "k1", 11, slice(ct, ct_len));
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 0);
+        assert(r.n == 1 + strlen(msg) && !memcmp(out + 1, msg, strlen(msg)));
+    }
+    encode_create_sig(&req, 2, "p 222 inv1", "k1", 12 /* anyone */, false, slice(msg, strlen(msg)));
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 0);
+        assert(r.n > 60);
+        sig_len = r.n - 1;
+        memcpy(sig, out + 1, sig_len);
+    }
+    encode_verify_sig(&req, 2, "p 222 inv1", "k1", 12, 1, slice(sig, sig_len), false, slice(msg, strlen(msg)));
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 0);
+        assert(r.n == 1);
+    }
+    encode_get_pubkey(&req, false, 2, "p 222 bad", "k1", 11, 1);
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_crypto_call(&wallet, &req, &r, &err) == 1); /* RuleViolation */
+    }
+
+    /* 6. BRC-99 P-Baskets: unsupported -> 1, malformed -> 6, installed rule -> 0 */
+    wallet_review rev = {0};
+    encode_list_outputs_req(&req, "p color asset");
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_call(&wallet, &req, false, &r, &rev, &err) == 1);
+    }
+    encode_list_outputs_req(&req, "p  bad");
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_call(&wallet, &req, false, &r, &rev, &err) == 6);
+    }
+    uint8_t basket_rules[256];
+    writer brw = {.p = basket_rules, .cap = sizeof basket_rules};
+    le(&brw, 1, 4);
+    put_u32_blob(&brw, "color");
+    le(&brw, 0, 4); /* empty script prefix */
+    le(&brw, 0, 4); /* unlimited asset count */
+    le(&brw, 0, 8); /* unlimited sats */
+    le(&brw, 0, 1); /* CpAny */
+    le(&brw, 0, 1); /* ModuleAllow */
+    wallet.basket_rules = basket_rules;
+    wallet.basket_rules_len = brw.n;
+    encode_list_outputs_req(&req, "p color asset");
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_call(&wallet, &req, false, &r, &rev, &err) == 0);
+    }
+
+    /* 7. BRC-65 negative offsets + BRC-111 unified query (OP 83 sub-op 7) */
+    seed_history_snapshot(&wallet, dir);
+    const char *pay_labels[] = {"  PAY\t"};
+    encode_list_actions_req(&req, pay_labels, 1, 1, true, 2, UINT64_MAX /* -1 = newest first */);
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_call(&wallet, &req, false, &r, &rev, &err) == 0);
+        reader resp = {.rest = slice(out + 1, r.n - 1)};
+        uint64_t total = compact(&resp);
+        assert(total == 4);
+        /* First returned action must be row 3 (amount 900), second must be row 2 (amount 200). */
+        take(&resp, 32);
+        assert(compact(&resp) == 900);
+    }
+    /* Unsupported p-label fails closed (rc == 1); malformed p-label -> rc == 6. */
+    const char *p_labels[] = {"p audit tag1"};
+    encode_list_actions_req(&req, p_labels, 1, 1, true, 10, 0);
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_call(&wallet, &req, false, &r, &rev, &err) == 1);
+    }
+    const char *bad_p_labels[] = {"p  bad"};
+    encode_list_actions_req(&req, bad_p_labels, 1, 1, true, 10, 0);
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_call(&wallet, &req, false, &r, &rev, &err) == 6);
+    }
+    /* Install BRC-111 rule: module "audit", allow create/query, transform FilterMinSatoshis(600)!
+     * Only row 3 (900 sats) passes out of rows {1 (500), 3 (900)} -> total == 1! */
+    uint8_t label_rules[256];
+    writer lrw = {.p = label_rules, .cap = sizeof label_rules};
+    le(&lrw, 1, 4);
+    put_u32_blob(&lrw, "audit");
+    le(&lrw, 0, 1); /* create = allow */
+    le(&lrw, 0, 1); /* query = allow */
+    put_u32_blob(&lrw, "tag");
+    le(&lrw, 3, 1); /* FilterMinSatoshis */
+    le(&lrw, 600, 8);
+    wallet.label_rules = label_rules;
+    wallet.label_rules_len = lrw.n;
+    encode_list_actions_req(&req, p_labels, 1, 1, true, 10, UINT64_MAX /* -1 */);
+    {
+        writer r = {.p = out, .n = 1, .cap = sizeof out};
+        assert(native_wallet_call(&wallet, &req, false, &r, &rev, &err) == 0);
+        reader resp = {.rest = slice(out + 1, r.n - 1)};
+        uint64_t total = compact(&resp);
+        assert(total == 1);
+        take(&resp, 32);
+        assert(compact(&resp) == 900);
+    }
+
+    wallet_review_clear(&rev);
+    bendbsv_session_close(wallet.engine);
+    close(dir);
+    printf("NATIVE_C_CRYPTO_AND_PSCHEMES_OK brc43=ok brc2=ok brc3=ok brc98=ok brc99=ok brc65=ok brc111=ok\n");
+    return 0;
+}

@@ -16,6 +16,14 @@ typedef struct {
     wallet_header_reader header;
     wallet_tip_reader tip;
     wallet_secret_reader secret;
+    /* Optional installed P-module rules in Bend OP 83 binary wire format.
+     * NULL/0 defaults to empty rule list (unsupported p-schemes fail closed). */
+    const uint8_t *protocol_rules;
+    size_t protocol_rules_len;
+    const uint8_t *basket_rules;
+    size_t basket_rules_len;
+    const uint8_t *label_rules;
+    size_t label_rules_len;
 } wallet_actions;
 
 typedef struct {
@@ -29,7 +37,7 @@ typedef struct {
 enum { REVIEW_DRAFT, REVIEW_SIGNING, REVIEW_IMPORT, REVIEW_PUBLICATION, MAX_SEND_WITH = 64 };
 
 typedef struct {
-    uint8_t raw[BENDBSV_MAX_RAW_BYTES];
+    uint8_t *raw;
     size_t raw_len;
     uint8_t nonce[18];
     uint64_t fee;
@@ -40,9 +48,16 @@ typedef struct {
     size_t status_offsets[MAX_SEND_WITH + 1];
 } wallet_review;
 
+bool wallet_review_set_raw(wallet_review *review, bytes raw);
+bool wallet_review_copy(wallet_review *dst, const wallet_review *src);
+void wallet_review_clear(wallet_review *review);
+
 bool native_wallet_method(const char *method);
+bool native_wallet_crypto_method(const char *method);
 int native_wallet_call(wallet_actions *wallet, const wallet_request *request, bool approved,
                        writer *reply, wallet_review *review, const char **error);
+int native_wallet_crypto_call(wallet_actions *wallet, const wallet_request *request,
+                              writer *reply, const char **error);
 bool wallet_random(uint8_t *bytes, size_t n);
 void wallet_wipe(uint8_t *bytes, size_t n);
 

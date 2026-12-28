@@ -33,33 +33,33 @@ export function createLocalKeyProvider({ identityPriv, fundingPriv, privilegedPr
     get fundingPub() { return fundingPub.slice(); },
     get privilegedPub() { return privilegedPub ? privilegedPub.slice() : null; },
 
-    derivePublicKey({ securityLevel, protocolName, keyId, counterparty = 'self', forSelf = false, privileged = false }) {
+    derivePublicKey({ securityLevel, protocolName, keyId, counterparty = 'self', forSelf = false, privileged = false, protocolRules = undefined }) {
       return mustOk(wallet.brc43Derive({
-        securityLevel, protocolName, keyId, counterparty, forSelf, wantPrivate: false, privateKey: activePriv(privileged),
+        securityLevel, protocolName, keyId, counterparty, forSelf, wantPrivate: false, privateKey: activePriv(privileged), protocolRules,
       }), 'brc43Derive').publicKey;
     },
 
-    encrypt({ securityLevel, protocolName, keyId, counterparty = 'self', iv, plaintext, privileged = false }) {
+    encrypt({ securityLevel, protocolName, keyId, counterparty = 'self', iv, plaintext, privileged = false, protocolRules = undefined }) {
       return mustOk(wallet.brc2Encrypt({
-        securityLevel, protocolName, keyId, counterparty, iv, plaintext, privateKey: activePriv(privileged),
+        securityLevel, protocolName, keyId, counterparty, iv, plaintext, privateKey: activePriv(privileged), protocolRules,
       }), 'brc2Encrypt').ciphertext;
     },
 
-    decrypt({ securityLevel, protocolName, keyId, counterparty = 'self', ciphertext, privileged = false }) {
+    decrypt({ securityLevel, protocolName, keyId, counterparty = 'self', ciphertext, privileged = false, protocolRules = undefined }) {
       return mustOk(wallet.brc2Decrypt({
-        securityLevel, protocolName, keyId, counterparty, ciphertext, privateKey: activePriv(privileged),
+        securityLevel, protocolName, keyId, counterparty, ciphertext, privateKey: activePriv(privileged), protocolRules,
       }), 'brc2Decrypt').plaintext;
     },
 
-    createHmac({ securityLevel, protocolName, keyId, counterparty = 'self', data, privileged = false }) {
+    createHmac({ securityLevel, protocolName, keyId, counterparty = 'self', data, privileged = false, protocolRules = undefined }) {
       return mustOk(wallet.brc2CreateHmac({
-        securityLevel, protocolName, keyId, counterparty, data, privateKey: activePriv(privileged),
+        securityLevel, protocolName, keyId, counterparty, data, privateKey: activePriv(privileged), protocolRules,
       }), 'brc2CreateHmac').hmac;
     },
 
-    verifyHmac({ securityLevel, protocolName, keyId, counterparty = 'self', data, hmac, privileged = false }) {
+    verifyHmac({ securityLevel, protocolName, keyId, counterparty = 'self', data, hmac, privileged = false, protocolRules = undefined }) {
       const res = wallet.brc2VerifyHmac({
-        securityLevel, protocolName, keyId, counterparty, data, hmac, privateKey: activePriv(privileged),
+        securityLevel, protocolName, keyId, counterparty, data, hmac, privateKey: activePriv(privileged), protocolRules,
       });
       if (res.status === 'ok') return { valid: true };
       throw new WalletError(res.status, 'brc2VerifyHmac');
@@ -67,20 +67,20 @@ export function createLocalKeyProvider({ identityPriv, fundingPriv, privilegedPr
 
     createSignature({
       securityLevel, protocolName, keyId, counterparty = 'anyone',
-      data = undefined, hashToDirectlySign = undefined, privileged = false,
+      data = undefined, hashToDirectlySign = undefined, privileged = false, protocolRules = undefined,
     }) {
       return mustOk(wallet.brc3CreateSignature({
-        securityLevel, protocolName, keyId, counterparty, data, hashToDirectlySign, privateKey: activePriv(privileged),
+        securityLevel, protocolName, keyId, counterparty, data, hashToDirectlySign, privateKey: activePriv(privileged), protocolRules,
       }), 'brc3CreateSignature').signature;
     },
 
     verifySignature({
       securityLevel, protocolName, keyId, counterparty = 'self', forSelf = false,
-      data = undefined, hashToDirectlyVerify = undefined, signature, privileged = false,
+      data = undefined, hashToDirectlyVerify = undefined, signature, privileged = false, protocolRules = undefined,
     }) {
       const res = wallet.brc3VerifySignature({
         securityLevel, protocolName, keyId, counterparty, forSelf,
-        data, hashToDirectlyVerify, signature, privateKey: activePriv(privileged),
+        data, hashToDirectlyVerify, signature, privateKey: activePriv(privileged), protocolRules,
       });
       if (res.status === 'ok') return { valid: true };
       throw new WalletError(res.status, 'brc3VerifySignature');

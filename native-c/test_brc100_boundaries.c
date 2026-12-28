@@ -115,9 +115,10 @@ int main(int argc, char **argv) {
     /* Create empty initial snapshot and verify no rejected request mutates it. */
     wallet_snapshot before = {0};
     assert(wallet_snapshot_load(dir, &before));
-    uint8_t saved_state[BENDBSV_MAX_REPLY_BYTES];
+    uint8_t *saved_state = malloc(BENDBSV_MAX_REPLY_BYTES);
+    assert(saved_state != NULL);
     size_t saved_len = before.state_len;
-    assert(saved_len <= sizeof saved_state);
+    assert(saved_len <= BENDBSV_MAX_REPLY_BYTES);
     memcpy(saved_state, before.state, saved_len);
     wallet_snapshot_free(&before);
 
@@ -221,6 +222,7 @@ int main(int argc, char **argv) {
     assert(wallet_snapshot_load(dir, &after));
     assert(after.state_len == saved_len && !memcmp(after.state, saved_state, saved_len));
     wallet_snapshot_free(&after);
+    free(saved_state);
 
     bendbsv_session_close(wallet.engine);
     close(dir);

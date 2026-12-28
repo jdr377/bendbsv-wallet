@@ -3,6 +3,8 @@ import * as wallet from '@bendbsv/core/wallet';
 import {
   MemoryCasStore,
   WalletRuntime,
+  createLocalKeyProvider,
+  deterministicEntropy,
   normalizeActionLabel,
   classifyPScheme,
   parseBrc98Invoice,
@@ -10,6 +12,7 @@ import {
   evaluatePBasket,
   evaluatePLabel,
   applyPLabelQuery,
+  queryActionsWithPLabels,
 } from '../browser.mjs';
 import { handleBrc100 } from '../extension/brc100.mjs';
 
@@ -82,6 +85,52 @@ const origin = 'https://spine-f.example';
   assert.equal(longDec.kind, 'module-decision');
   assert.equal(longDec.action, 'allow');
   assert.equal(longDec.schemeId, longScheme);
+
+  // Live end-to-end BRC-98 crypto execution through WalletRuntime + Bend OP 43/71/72:
+  // installed BRC-98 module authorizes real getPublicKey, encrypt/decrypt, HMAC, and ECDSA sign/verify;
+  // uninstalled or mismatched p-protocols fail closed atomically upstream in Bend.
+  const idPriv = new Uint8Array(32);
+  idPriv[31] = 0x11;
+  const fundPriv = new Uint8Array(32);
+  fundPriv[31] = 0x22;
+  const cryptoRt = new WalletRuntime({
+    store: new MemoryCasStore(wallet.emptyWalletState()),
+    keys: createLocalKeyProvider({ identityPriv: idPriv, fundingPriv: fundPriv }),
+    chain: {},
+    entropy: deterministicEntropy('42'.repeat(32)),
+    approval: { authorize: async () => 'authorized' },
+    protocolModules: [
+      {
+        schemeId: '222',
+        allowedPayloadPrefix: 'inv',
+        allowedKeyPrefix: 'k',
+        counterparty: 'any',
+        action: 'allow',
+      },
+    ],
+  });
+  await assert.rejects(
+    () => cryptoRt.getPublicKey({ protocolID: [2, 'p 999 inv1'], keyID: 'k1', counterparty: 'self', forSelf: true }, origin),
+    { status: 'unsupported' },
+  );
+  await assert.rejects(
+    () => cryptoRt.getPublicKey({ protocolID: [2, 'p 222 wrong'], keyID: 'k1', counterparty: 'self', forSelf: true }, origin),
+    { status: 'permission-denied' },
+  );
+  const pPub = await cryptoRt.getPublicKey({ protocolID: [2, 'p 222 inv1'], keyID: 'k1', counterparty: 'self', forSelf: true }, origin);
+  assert.equal(pPub.publicKey.length, 66);
+  const msgBytes = new TextEncoder().encode('brc98-e2e-payload');
+  const enc = await cryptoRt.encrypt({ protocolID: [2, 'p 222 inv1'], keyID: 'k1', counterparty: 'self', plaintext: msgBytes }, origin);
+  const decPt = await cryptoRt.decrypt({ protocolID: [2, 'p 222 inv1'], keyID: 'k1', counterparty: 'self', ciphertext: enc.ciphertext }, origin);
+  assert.deepEqual(Uint8Array.from(decPt.plaintext), msgBytes);
+  const macRes = await cryptoRt.createHmac({ protocolID: [2, 'p 222 inv1'], keyID: 'k1', counterparty: 'self', data: msgBytes }, origin);
+  assert.equal(macRes.hmac.length, 32);
+  const verMac = await cryptoRt.verifyHmac({ protocolID: [2, 'p 222 inv1'], keyID: 'k1', counterparty: 'self', data: msgBytes, hmac: macRes.hmac }, origin);
+  assert.equal(verMac.valid, true);
+  const sigRes = await cryptoRt.createSignature({ protocolID: [2, 'p 222 inv1'], keyID: 'k1', counterparty: 'anyone', data: msgBytes }, origin);
+  assert.ok(sigRes.signature.length > 60);
+  const verSig = await cryptoRt.verifySignature({ protocolID: [2, 'p 222 inv1'], keyID: 'k1', counterparty: 'anyone', forSelf: true, data: msgBytes, signature: sigRes.signature }, origin);
+  assert.equal(verSig.valid, true);
 }
 
 // ============================================================================
@@ -339,6 +388,28 @@ const origin = 'https://spine-f.example';
   });
   assert.equal(directRows.length, 1);
   assert.equal(directRows[0].id, '1');
+
+  // Unified OP 83 sub-op 7: BRC-114 time window + BRC-111 transform + BRC-65 negative offset in one Bend call
+  const unified = queryActionsWithPLabels({
+    labels: ['action time from 2000', 'action time to 5000', invLabel],
+    labelQueryMode: 'all',
+    limit: 1,
+    offset: -1,
+    rules: rtMod.labelModules,
+    rows: [
+      { id: 'r1', satoshis: 100n, outgoing: true, status: 'completed', createdAtMs: 1000n, labels: [invLabel] },
+      { id: 'r2', satoshis: 200n, outgoing: true, status: 'completed', createdAtMs: 2000n, labels: [invLabel] },
+      { id: 'r3', satoshis: 300n, outgoing: false, status: 'completed', createdAtMs: 3000n, labels: [invLabel] },
+      { id: 'r4', satoshis: 400n, outgoing: true, status: 'completed', createdAtMs: 4000n, labels: [invLabel] },
+      { id: 'r5', satoshis: 500n, outgoing: true, status: 'completed', createdAtMs: 5000n, labels: [invLabel] },
+    ],
+  });
+  assert.equal(unified.total, 2);
+  assert.equal(unified.hasTimeFilter, true);
+  assert.equal(unified.needsPrompt, false);
+  assert.equal(unified.rows.length, 1);
+  assert.equal(unified.rows[0].id, 'r4');
+
   const pb = evaluatePBasket({ basket: 'my-basket' });
   assert.equal(pb.kind, 'standard');
   const pp = evaluatePProtocol({ level: 2, protocolName: 'my-proto', keyId: 'k1' });

@@ -954,7 +954,7 @@ static void refresh_tip_cache(wallet_operator_state *state, const wallet_operato
 
 static void clear_operator_review(wallet_operator_state *state) {
     memset(&state->operator_request, 0, sizeof state->operator_request);
-    memset(&state->operator_review, 0, sizeof state->operator_review);
+    wallet_review_clear(&state->operator_review);
     memset(state->operator_ticket, 0, sizeof state->operator_ticket);
     state->operator_deadline_ms = 0;
     state->operator_review_active = false;
@@ -1295,7 +1295,7 @@ static void build_snapshot_result(wallet_operator_state *state, const wallet_ope
     bool first_review = true;
     char ticket[37];
     char origin[WALLET_ORIGIN_MAX + 1];
-    wallet_review review;
+    wallet_review review = {0};
     uint64_t deadline = 0;
     if (host->get_dapp_review &&
         host->get_dapp_review(host->context, ticket, origin, &review, &deadline) &&
@@ -1304,6 +1304,7 @@ static void build_snapshot_result(wallet_operator_state *state, const wallet_ope
                             true, op_deadline_epoch_ms(deadline));
         first_review = false;
     }
+    wallet_review_clear(&review);
     if (state->operator_review_active) {
         if (!first_review)
             sb_putc(&reviews_buf, ',');
@@ -2056,7 +2057,15 @@ static bool handle_review_decision(const op_request *request, wallet_operator_st
             return false;
         }
         *request_copy = state->operator_request;
-        *review_copy = state->operator_review;
+        memset(review_copy, 0, sizeof *review_copy);
+        if (!wallet_review_copy(review_copy, &state->operator_review)) {
+            free(request_copy);
+            free(review_copy);
+            free(reply_bytes);
+            *code = "io";
+            *message = "Could not allocate the approved send.";
+            return false;
+        }
         char ticket_copy[37];
         snprintf(ticket_copy, sizeof ticket_copy, "%s", ticket);
         /* One-shot: the slot is cleared before the signed call runs. */
@@ -2071,6 +2080,7 @@ static bool handle_review_decision(const op_request *request, wallet_operator_st
             hex_encode(reply_bytes + 1, 32, txid);
             has_txid = true;
         }
+        wallet_review_clear(review_copy);
         free(request_copy);
         free(review_copy);
         free(reply_bytes);
@@ -2190,6 +2200,7 @@ static bool handle_send_draft(const op_request *request, wallet_operator_state *
     int rc = native_wallet_call(host->commands, wallet_req, false, &reply, &review, &error);
     free(reply_bytes);
     if (rc != WALLET_NEEDS_REVIEW) {
+        wallet_review_clear(&review);
         free(wallet_req);
         free(script);
         *code = rc == 7 ? "insufficient_funds" : rc == 6 ? "invalid_argument" : "wallet_error";

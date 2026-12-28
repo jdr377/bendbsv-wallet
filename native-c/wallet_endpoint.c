@@ -50,7 +50,7 @@ typedef struct {
     uint64_t deadline;
     char origin[WALLET_ORIGIN_MAX + 1];
     size_t len;
-    uint8_t response[MAX_WALLET_RESPONSE];
+    uint8_t *response;
     wallet_review review;
 } pending_publication;
 
@@ -573,34 +573,57 @@ static bool defer_action(desktop_wallet *wallet, int fd, const wallet_request *r
     action->fd = fd;
     action->deadline = wallet_now_ms() + AUTH_WAIT_MS;
     action->request = *request;
-    action->review = *review;
+    if (!wallet_review_copy(&action->review, review)) {
+        action->fd = -1;
+        unlinkat(wallet->directory, name, 0);
+        return false;
+    }
     print_action(action);
     return true;
 }
 
 static bool dispatch_wallet_action(desktop_wallet *wallet, int fd, const wallet_request *request,
                                    bool approved_action, wallet_review *review) {
-    uint8_t response[MAX_WALLET_RESPONSE] = {0};
-    writer reply = {.p = response, .n = 1, .cap = sizeof response};
+    uint8_t *response = calloc(1, MAX_WALLET_RESPONSE);
+    if (!response) {
+        wallet_wire_error(fd, request->origin, 1, "Desktop wallet out of memory.");
+        return false;
+    }
+    writer reply = {.p = response, .n = 1, .cap = MAX_WALLET_RESPONSE};
     const char *error;
     int result = native_wallet_call(&wallet->commands, request, approved_action, &reply, review, &error);
     if (result == -1 && !approved_action) {
-        if (defer_action(wallet, fd, request, review)) return true;
+        if (defer_action(wallet, fd, request, review)) {
+            free(response);
+            return true;
+        }
         result = 1;
         error = "Could not open a desktop review.";
     }
-    if (result) wallet_wire_error(fd, request->origin, (uint8_t)(result < 0 ? 1 : result), error);
-    else if (review->wait_publication && review->publication_count &&
+    if (result) {
+        wallet_wire_error(fd, request->origin, (uint8_t)(result < 0 ? 1 : result), error);
+        free(response);
+    } else if (review->wait_publication && review->publication_count &&
         !wallet_delivery_results(wallet->directory, &wallet->delivery, review, response)) {
         pending_publication *pending = &wallet->publication;
+        free(pending->response);
+        pending->response = response;
         pending->fd = fd;
         pending->deadline = wallet_now_ms() + PUBLICATION_WAIT_MS;
         strcpy(pending->origin, request->origin);
         pending->len = reply.n;
-        memcpy(pending->response, response, reply.n);
-        pending->review = *review;
+        if (!wallet_review_copy(&pending->review, review)) {
+            wallet_wire_error(fd, request->origin, 1, "Desktop wallet out of memory.");
+            free(pending->response);
+            pending->response = NULL;
+            pending->fd = -1;
+            return false;
+        }
         return true;
-    } else wallet_http_reply(fd, 200, request->origin, reply.p, reply.n);
+    } else {
+        wallet_http_reply(fd, 200, request->origin, reply.p, reply.n);
+        free(response);
+    }
     return false;
 }
 
@@ -624,6 +647,7 @@ static bool check_action(desktop_wallet *wallet) {
         } else if (decision == 'A') {
             if (dispatch_wallet_action(wallet, action->fd, &action->request, true, &action->review)) {
                 action->fd = -1;
+                wallet_review_clear(&action->review);
                 unlinkat(wallet->directory, name, 0);
                 return false;
             }
@@ -633,6 +657,7 @@ static bool check_action(desktop_wallet *wallet) {
     }
     close(action->fd);
     action->fd = -1;
+    wallet_review_clear(&action->review);
     unlinkat(wallet->directory, name, 0);
     return false;
 }
@@ -652,6 +677,9 @@ static bool check_publication(desktop_wallet *wallet) {
     }
     close(pending->fd);
     pending->fd = -1;
+    free(pending->response);
+    pending->response = NULL;
+    wallet_review_clear(&pending->review);
     return false;
 }
 
@@ -660,16 +688,20 @@ static bool serve_call(desktop_wallet *wallet, int fd, const wallet_request *req
     uint8_t reply[81] = {0};
     size_t len = 0;
     bool allowed = approved(wallet->directory, origin);
-    if (!strcmp(call, "getPublicKey")) {
+    if (native_wallet_crypto_method(call)) {
         if (!allowed) goto permission;
-        if (request->body_len != 4 || request->body[0] != 1 ||
-            (request->body[1] != 0 && request->body[1] != 255) || request->body[2] != 255 ||
-            (request->body[3] > 1 && request->body[3] != 255)) {
-            wallet_wire_error(fd, origin, 2, "This endpoint supports identity key queries.");
+        uint8_t *buf = calloc(1, MAX_WALLET_RESPONSE);
+        if (!buf) {
+            wallet_wire_error(fd, origin, 1, "Desktop wallet out of memory.");
             return false;
         }
-        memcpy(reply + 1, wallet->identity, sizeof wallet->identity);
-        len = sizeof wallet->identity;
+        writer out = {.p = buf, .n = 1, .cap = MAX_WALLET_RESPONSE};
+        const char *error = NULL;
+        int rc = native_wallet_crypto_call(&wallet->commands, request, &out, &error);
+        if (rc) wallet_wire_error(fd, origin, (uint8_t)rc, error);
+        else wallet_http_reply(fd, 200, origin, out.p, out.n);
+        free(buf);
+        return false;
     } else if (!strcmp(call, "getHeaderForHeight")) {
         if (!allowed) goto permission;
         uint32_t height;
@@ -713,7 +745,9 @@ static bool serve_call(desktop_wallet *wallet, int fd, const wallet_request *req
                     wallet_wire_error(fd, origin, 1, "Desktop entropy is unavailable.");
                     return false;
                 }
-                return dispatch_wallet_action(wallet, fd, request, false, &review);
+                bool kept = dispatch_wallet_action(wallet, fd, request, false, &review);
+                wallet_review_clear(&review);
+                return kept;
             } else {
                 wallet_wire_error(fd, origin, 2, "This wallet method is unavailable.");
                 return false;
@@ -788,7 +822,7 @@ static bool op_get_dapp_review(void *context, char ticket[37], char origin[WALLE
     if (action->fd < 0) return false;
     strcpy(ticket, action->ticket);
     strcpy(origin, action->request.origin);
-    *review = action->review;
+    if (!wallet_review_copy(review, &action->review)) return false;
     *deadline_ms = action->deadline;
     return true;
 }
@@ -875,47 +909,57 @@ static int serve(int argc, char **argv, bool operator_mode) {
         if (errno || !*argv[6] || *end || n > 65535 || (n && n < 1024)) return -1;
         port = (uint16_t)n;
     }
-    desktop_wallet wallet = {
-        .directory = open_directory(argv[2]), .path = argv[2], .worker = argv[3], .archive_tool = argv[4],
-        .archive_dir = argv[5],
-    };
-    if (operator_mode && !wallet_operator_state_init(&wallet.opstate)) {
-        if (wallet.directory >= 0) close(wallet.directory);
+    desktop_wallet *wallet = calloc(1, sizeof *wallet);
+    if (!wallet) return -1;
+    wallet->directory = open_directory(argv[2]);
+    wallet->path = argv[2];
+    wallet->worker = argv[3];
+    wallet->archive_tool = argv[4];
+    wallet->archive_dir = argv[5];
+    if (operator_mode && !wallet_operator_state_init(&wallet->opstate)) {
+        if (wallet->directory >= 0) close(wallet->directory);
+        free(wallet);
         return -1;
     }
     for (int i = 7; i < argc; ++i) {
         if (i == 7 && !strcmp(argv[i], "-")) continue;
         if (argv[i][0] != '/' || access(argv[i], X_OK)) {
-            if (wallet.directory >= 0) close(wallet.directory);
+            if (wallet->directory >= 0) close(wallet->directory);
+            free(wallet);
             errno = EINVAL;
             return -1;
         }
-        if (i == 7) wallet.delivery.program = argv[i];
-        else wallet.discovery.program = argv[i];
+        if (i == 7) wallet->delivery.program = argv[i];
+        else wallet->discovery.program = argv[i];
     }
-    if (wallet.directory < 0) return -1;
-    if (flock(wallet.directory, LOCK_EX | LOCK_NB)) { close(wallet.directory); return -1; }
-    for (size_t i = 0; i < MAX_PENDING; ++i) wallet.pending[i].fd = -1;
-    wallet.action.fd = -1;
-    wallet.publication.fd = -1;
+    if (wallet->directory < 0) { free(wallet); return -1; }
+    if (flock(wallet->directory, LOCK_EX | LOCK_NB)) { close(wallet->directory); free(wallet); return -1; }
+    for (size_t i = 0; i < MAX_PENDING; ++i) wallet->pending[i].fd = -1;
+    wallet->action.fd = -1;
+    wallet->publication.fd = -1;
     char worker[4096];
-    const char *last = strrchr(wallet.worker, '/');
-    size_t prefix = last ? (size_t)(last - wallet.worker + 1) : 0;
-    if (prefix > sizeof worker - sizeof "bendbsv-wallet-worker") { close(wallet.directory); return -1; }
-    memcpy(worker, wallet.worker, prefix);
+    const char *last = strrchr(wallet->worker, '/');
+    size_t prefix = last ? (size_t)(last - wallet->worker + 1) : 0;
+    if (prefix > sizeof worker - sizeof "bendbsv-wallet-worker") { close(wallet->directory); free(wallet); return -1; }
+    memcpy(worker, wallet->worker, prefix);
     strcpy(worker + prefix, "bendbsv-wallet-worker");
-    wallet.commands = (wallet_actions){
-        .directory = wallet.directory, .context = &wallet, .header = read_header, .tip = read_tip, .secret = read_secret,
+    wallet->commands = (wallet_actions){
+        .directory = wallet->directory, .context = wallet, .header = read_header, .tip = read_tip, .secret = read_secret,
     };
-    if (bendbsv_session_open(wallet.worker, worker, 5000, &wallet.commands.engine) != BENDBSV_OK || !read_identity(&wallet)) {
+    if (bendbsv_session_open(wallet->worker, worker, 5000, &wallet->commands.engine) != BENDBSV_OK || !read_identity(wallet)) {
         fprintf(stderr, "Could not load the native Bend wallet workers or desktop identity.\n");
-        if (wallet.commands.engine) bendbsv_session_close(wallet.commands.engine);
-        close(wallet.directory);
+        if (wallet->commands.engine) bendbsv_session_close(wallet->commands.engine);
+        close(wallet->directory);
+        free(wallet);
         return -1;
     }
-    int result = run_listener(&wallet, port, operator_mode);
-    bendbsv_session_close(wallet.commands.engine);
-    close(wallet.directory);
+    int result = run_listener(wallet, port, operator_mode);
+    wallet_review_clear(&wallet->action.review);
+    wallet_review_clear(&wallet->publication.review);
+    free(wallet->publication.response);
+    bendbsv_session_close(wallet->commands.engine);
+    close(wallet->directory);
+    free(wallet);
     return result;
 }
 

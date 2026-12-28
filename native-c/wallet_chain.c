@@ -64,8 +64,10 @@ static bool reconcile_rows(wallet_actions *wallet, const wallet_output *outputs,
             bendbsv_session_hash(wallet->engine, BENDBSV_HASH_HASH256, header->header, 80,
                 header->id, sizeof header->id, &len) != BENDBSV_OK || len != 32) return false;
     }
-    uint8_t batch[BENDBSV_MAX_REPLY_BYTES], next[BENDBSV_MAX_REPLY_BYTES];
-    writer w = {.p = batch, .cap = sizeof batch};
+    uint8_t *batch = malloc(BENDBSV_MAX_REPLY_BYTES);
+    uint8_t *next = malloc(BENDBSV_MAX_REPLY_BYTES);
+    if (!batch || !next) { free(batch); free(next); return false; }
+    writer w = {.p = batch, .cap = BENDBSV_MAX_REPLY_BYTES};
     put(&w, slice("WST", 3));
     le(&w, 2, 1);
     le(&w, 0, 4); /* no drafts or released transactions */
@@ -74,13 +76,18 @@ static bool reconcile_rows(wallet_actions *wallet, const wallet_output *outputs,
     for (size_t i = 0; i < count; ++i) put(&w, outputs[i].encoded);
     le(&w, 0, 2); /* no held IDs */
     size_t len;
-    if (w.bad || bendbsv_session_wallet_reconcile_chain(wallet->engine, batch, w.n, tip,
-            headers, heights, next, sizeof next, &len) != BENDBSV_OK ||
-        len < prefix + 2 || memcmp(next, batch, 3) || (next[3] != 1 && next[3] != 2) ||
-        memcmp(next + 4, batch + 4, prefix - 4) || next[len - 2] || next[len - 1]) return false;
-    if (next[3] == 2) result->p[3] = 2;
-    put(result, slice(next + prefix, len - prefix - 2));
-    return !result->bad;
+    bool ok = !w.bad && bendbsv_session_wallet_reconcile_chain(wallet->engine, batch, w.n, tip,
+            headers, heights, next, BENDBSV_MAX_REPLY_BYTES, &len) == BENDBSV_OK &&
+        len >= prefix + 2 && !memcmp(next, batch, 3) && (next[3] == 1 || next[3] == 2) &&
+        !memcmp(next + 4, batch + 4, prefix - 4) && !next[len - 2] && !next[len - 1];
+    if (ok) {
+        if (next[3] == 2) result->p[3] = 2;
+        put(result, slice(next + prefix, len - prefix - 2));
+        ok = !result->bad;
+    }
+    free(batch);
+    free(next);
+    return ok;
 }
 
 bool wallet_reconcile(wallet_actions *wallet, wallet_snapshot *s) {
@@ -92,22 +99,30 @@ bool wallet_reconcile(wallet_actions *wallet, wallet_snapshot *s) {
     uint8_t id[32];
     if (!wallet->tip(wallet->context, &tip, id)) return false;
 
-    uint8_t next[BENDBSV_MAX_REPLY_BYTES];
-    writer result = {.p = next, .cap = sizeof next};
+    uint8_t *next = malloc(BENDBSV_MAX_REPLY_BYTES);
+    if (!next) return false;
+    writer result = {.p = next, .cap = BENDBSV_MAX_REPLY_BYTES};
     put(&result, slice(s->state, (size_t)(outputs[0].encoded.p - s->state)));
     next[3] = 1; /* upgraded if any batch retains observations */
     /* Each output can cite both a funding height and a spending height. */
     const size_t limit = BENDBSV_MAX_HEADERS / 2;
+    bool ok = true;
     for (size_t i = 0; i < count; i += limit) {
         size_t n = count - i < limit ? count - i : limit;
-        if (!reconcile_rows(wallet, outputs + i, n, tip, &result)) return false;
+        if (!reconcile_rows(wallet, outputs + i, n, tip, &result)) { ok = false; break; }
     }
-    bytes last = outputs[count - 1].encoded;
-    const uint8_t *suffix = last.p + last.n;
-    put(&result, slice(suffix, (size_t)(s->state + s->state_len - suffix)));
-    if (result.bad || !same_tip(wallet, tip, id)) return false;
-    bytes state = slice(next, result.n);
-    return same(state, slice(s->state, s->state_len)) || wallet_snapshot_state(s, state);
+    if (ok) {
+        bytes last = outputs[count - 1].encoded;
+        const uint8_t *suffix = last.p + last.n;
+        put(&result, slice(suffix, (size_t)(s->state + s->state_len - suffix)));
+        if (result.bad || !same_tip(wallet, tip, id)) ok = false;
+        else {
+            bytes state = slice(next, result.n);
+            ok = same(state, slice(s->state, s->state_len)) || wallet_snapshot_state(s, state);
+        }
+    }
+    free(next);
+    return ok;
 }
 
 static bool apply_reports(wallet_actions *wallet, wallet_discovery *d, bytes response) {
@@ -116,8 +131,9 @@ static bool apply_reports(wallet_actions *wallet, wallet_discovery *d, bytes res
     s.dirty = false;
     bool ok = same_tip(wallet, d->height, d->tip) && wallet_reconcile(wallet, &s);
     reader reports = {.rest = response};
-    uint8_t next[BENDBSV_MAX_REPLY_BYTES];
+    uint8_t *next = malloc(BENDBSV_MAX_REPLY_BYTES);
     bendbsv_canonical_header headers[BENDBSV_MAX_HEADERS];
+    if (!next) ok = false;
     while (ok && reports.rest.n && !reports.bad) {
         size_t width = (size_t)read_le(&reports, 4);
         if (!width || width > BENDBSV_MAX_RECEIPT_BYTES) { reports.bad = true; break; }
@@ -127,10 +143,11 @@ static bool apply_reports(wallet_actions *wallet, wallet_discovery *d, bytes res
         if (headers[opts.header_count - 1].height > d->height) continue;
         size_t len;
         if (bendbsv_session_wallet_observe_mined(wallet->engine, s.state, s.state_len,
-                atomic.p, atomic.n, &opts, next, sizeof next, &len) != BENDBSV_OK) continue;
+                atomic.p, atomic.n, &opts, next, BENDBSV_MAX_REPLY_BYTES, &len) != BENDBSV_OK) continue;
         bytes state = slice(next, len);
         if (!same(state, slice(s.state, s.state_len))) ok = wallet_snapshot_state(&s, state);
     }
+    free(next);
     ok = ok && done(&reports) && same_tip(wallet, d->height, d->tip) && wallet_snapshot_commit(wallet->directory, &s);
     wallet_snapshot_free(&s);
     return ok;

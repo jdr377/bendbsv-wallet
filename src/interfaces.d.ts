@@ -1727,3 +1727,9 @@ export declare function evaluatePProtocol(args: Record<string, unknown>): Record
 export declare function evaluatePBasket(args: Record<string, unknown>): Record<string, unknown>;
 export declare function evaluatePLabel(args: Record<string, unknown>): Record<string, unknown>;
 export declare function applyPLabelQuery(args: Record<string, unknown>): Array<Record<string, unknown>>;
+export declare function queryActionsWithPLabels(args?: Record<string, unknown>): {
+  total: number;
+  needsPrompt: boolean;
+  hasTimeFilter: boolean;
+  rows: Array<Record<string, unknown>>;
+};

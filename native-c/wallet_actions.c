@@ -97,12 +97,42 @@ bool action_headers(wallet_actions *wallet, bytes beef, uint8_t mode,
     return true;
 }
 
+bool wallet_review_set_raw(wallet_review *review, bytes raw) {
+    if (!review || !raw.n || raw.n > BENDBSV_MAX_RAW_BYTES) return false;
+    uint8_t *copy = malloc(raw.n);
+    if (!copy) return false;
+    memcpy(copy, raw.p, raw.n);
+    free(review->raw);
+    review->raw = copy;
+    review->raw_len = raw.n;
+    return true;
+}
+
+bool wallet_review_copy(wallet_review *dst, const wallet_review *src) {
+    if (!dst || !src) return false;
+    uint8_t *copy = NULL;
+    if (src->raw && src->raw_len) {
+        copy = malloc(src->raw_len);
+        if (!copy) return false;
+        memcpy(copy, src->raw, src->raw_len);
+    }
+    free(dst->raw);
+    *dst = *src;
+    dst->raw = copy;
+    dst->raw_len = copy ? src->raw_len : 0;
+    return true;
+}
+
+void wallet_review_clear(wallet_review *review) {
+    if (!review) return;
+    free(review->raw);
+    memset(review, 0, sizeof *review);
+}
+
 int action_review(wallet_review *review, bytes payload, uint64_t fee, uint8_t kind,
                   bool approved, const char **error) {
     if (!approved) {
-        if (!payload.n || payload.n > sizeof review->raw) return 1;
-        memcpy(review->raw, payload.p, payload.n);
-        review->raw_len = payload.n;
+        if (!wallet_review_set_raw(review, payload)) return 1;
         review->fee = fee;
         review->kind = kind;
         return WALLET_NEEDS_REVIEW;
@@ -165,9 +195,31 @@ static size_t base64(bytes input, uint8_t *out) {
     return used;
 }
 
-static bool import_spec(reader *r, writer *w, uint32_t *vout) {
+static int check_basket_access(wallet_actions *wallet, bytes basket, bool insertion,
+                               bytes script, uint32_t asset_count, uint64_t satoshis,
+                               const char **error) {
+    if (!basket.n) {
+        *error = "Invalid BRC-100 basket identifier.";
+        return 6;
+    }
+    if (starts_with_ci(basket, "p ")) {
+        uint8_t act = 0xFF;
+        return wallet_p_eval_basket(wallet, basket, script, asset_count, satoshis, &act, error);
+    }
+    if (basket_reserved(basket, insertion)) {
+        *error = "The basket is reserved by the desktop wallet.";
+        return 1;
+    }
+    if (!basket_brc100_valid(basket)) {
+        *error = "Invalid BRC-100 basket identifier.";
+        return 6;
+    }
+    return 0;
+}
+
+static int import_spec_checked(wallet_actions *wallet, reader *r, writer *w, uint32_t *vout, const char **error) {
     uint64_t index = compact(r);
-    if (index > UINT32_MAX) return false;
+    if (index > UINT32_MAX) return 6;
     *vout = (uint32_t)index;
     le(w, index, 4);
     uint64_t protocol = read_le(r, 1);
@@ -175,22 +227,23 @@ static bool import_spec(reader *r, writer *w, uint32_t *vout) {
         bytes sender = take(r, 33);
         bytes prefix = field(r, 600, false);
         bytes suffix = field(r, 600, false);
-        if (r->bad || !prefix.n || !suffix.n) return false;
+        if (r->bad || !prefix.n || !suffix.n) return 6;
         uint8_t encoded[800];
         le(w, 0, 1);
         put_blob(w, slice(encoded, base64(prefix, encoded)));
         put_blob(w, slice(encoded, base64(suffix, encoded)));
         put_blob(w, sender);
-        return !w->bad;
+        return w->bad ? 1 : 0;
     }
-    if (protocol != 2) return false;
+    if (protocol != 2) return 6;
     bytes basket = field(r, 300, false);
     bytes instructions = field(r, 1000, true);
-    if (!action_basket(basket)) return false;
+    int brc = check_basket_access(wallet, basket, true, (bytes){0}, 1, 0, error);
+    if (brc) return brc;
     le(w, 1, 1);
     put_blob(w, basket);
     put_optional_blob(w, instructions);
-    return copy_tags(r, w, false, true);
+    return copy_tags(r, w, false, true) ? 0 : 6;
 }
 
 static int import_action(wallet_actions *wallet, wallet_snapshot *s, const wallet_request *request,
@@ -199,45 +252,57 @@ static int import_action(wallet_actions *wallet, wallet_snapshot *s, const walle
     bytes beef = field(&r, BENDBSV_MAX_RECEIPT_BYTES, false);
     size_t count;
     uint8_t seek;
-    uint8_t specs[BENDBSV_MAX_REPLY_BYTES];
-    writer w = {.p = specs, .cap = sizeof specs};
     *error = "Invalid or unsupported transaction import arguments.";
     if (!beef.n || !action_count(&r, BENDBSV_MAX_BUILD_RECIPIENTS, &count, false) || !count) return 6;
+
+    uint8_t *specs = malloc(BENDBSV_MAX_REPLY_BYTES);
+    uint8_t *label_data = malloc(BENDBSV_MAX_REPLY_BYTES);
+    uint8_t *result_buf = malloc(BENDBSV_MAX_REPLY_BYTES);
+    uint8_t *display = malloc(BENDBSV_MAX_REPLY_BYTES);
+    uint8_t *funding = malloc(BENDBSV_MAX_RECEIPT_BYTES + BENDBSV_MAX_REPLY_BYTES + 4);
+    bendbsv_canonical_header *headers = malloc(sizeof *headers * BENDBSV_MAX_HEADERS);
+    int rc = 1;
+    if (!specs || !label_data || !result_buf || !display || !funding || !headers) goto cleanup;
+
+    writer w = {.p = specs, .cap = BENDBSV_MAX_REPLY_BYTES};
     le(&w, count, 2);
     uint32_t indices[BENDBSV_MAX_BUILD_RECIPIENTS];
-    for (size_t i = 0; i < count; ++i) if (!import_spec(&r, &w, &indices[i])) return 6;
-    uint8_t label_data[BENDBSV_MAX_REPLY_BYTES];
-    writer labels = {.p = label_data, .cap = sizeof label_data};
-    if (!action_history_labels(&r, &labels, false, NULL)) return 6;
+    for (size_t i = 0; i < count; ++i) {
+        int sc = import_spec_checked(wallet, &r, &w, &indices[i], error);
+        if (sc) { rc = sc; goto cleanup; }
+    }
+    writer labels = {.p = label_data, .cap = BENDBSV_MAX_REPLY_BYTES};
+    int lrc = action_history_labels(wallet, &r, &labels, false, NULL, NULL, error);
+    if (lrc) { rc = lrc; goto cleanup; }
     bytes description = field(&r, 8000, false);
-    if (!action_description(description) || !action_flag(&r, &seek) || !done(&r)) return 6;
-    if (seek == 0) { *error = "Desktop approval is required to import."; return 1; }
-    bendbsv_canonical_header headers[BENDBSV_MAX_HEADERS];
+    if (!action_description(description) || !action_flag(&r, &seek) || !done(&r)) { rc = 6; goto cleanup; }
+    if (seek == 0) { *error = "Desktop approval is required to import."; rc = 1; goto cleanup; }
     bendbsv_sparse_spv_options spv;
     if (!action_headers(wallet, beef, BENDBSV_ATOMIC_BEEF, &spv, headers)) {
         *error = "The import needs proofs from the local canonical archive.";
-        return 4;
+        rc = 4;
+        goto cleanup;
     }
-    uint8_t secret[32], result[BENDBSV_MAX_REPLY_BYTES];
+    uint8_t secret[32];
     size_t len;
     if (!wallet->secret(wallet->context, secret)) {
         wallet_wipe(secret, sizeof secret);
         *error = "Desktop custody is unavailable.";
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
     bendbsv_status code = bendbsv_session_wallet_internalize_action_at_heights(wallet->engine,
-        s->state, s->state_len, beef.p, beef.n, secret, w.p, w.n, &spv, result, sizeof result, &len);
+        s->state, s->state_len, beef.p, beef.n, secret, w.p, w.n, &spv, result_buf, BENDBSV_MAX_REPLY_BYTES, &len);
     wallet_wipe(secret, sizeof secret);
-    if (code != BENDBSV_OK) return action_error(code, error);
-    reader returned = {.rest = slice(result, len)};
+    if (code != BENDBSV_OK) { rc = action_error(code, error); goto cleanup; }
+    reader returned = {.rest = slice(result_buf, len)};
     bytes txid = take(&returned, 32);
     bytes state = blob(&returned);
-    if (returned.bad) return 1;
+    if (returned.bad) { rc = 1; goto cleanup; }
     wallet_output rows[MAX_OUTPUTS];
     size_t rows_count;
-    if (!wallet_outputs(state, rows, MAX_OUTPUTS, &rows_count, NULL, (bytes){0})) return 1;
-    uint8_t display[BENDBSV_MAX_REPLY_BYTES];
-    writer preview = {.p = display, .cap = sizeof display};
+    if (!wallet_outputs(state, rows, MAX_OUTPUTS, &rows_count, NULL, (bytes){0})) { rc = 1; goto cleanup; }
+    writer preview = {.p = display, .cap = BENDBSV_MAX_REPLY_BYTES};
     put_reversed(&preview, txid);
     le(&preview, count, 2);
     uint64_t amount = 0;
@@ -249,19 +314,22 @@ static int import_action(wallet_actions *wallet, wallet_snapshot *s, const walle
             if (!memcmp(point.p, txid.p, 32) && read_le(&index, 4) == indices[i]) break;
             ++j;
         }
-        if (j == rows_count || rows[j].satoshis > MAX_MONEY - amount) return 1;
+        if (j == rows_count || rows[j].satoshis > MAX_MONEY - amount) { rc = 1; goto cleanup; }
+        if (starts_with_ci(rows[j].basket, "p ")) {
+            int brc = check_basket_access(wallet, rows[j].basket, true, rows[j].script, 1, rows[j].satoshis, error);
+            if (brc) { rc = brc; goto cleanup; }
+        }
         amount += rows[j].satoshis;
         le(&preview, indices[i], 4);
         le(&preview, rows[j].satoshis, 8);
         put_blob(&preview, rows[j].script);
         put_blob(&preview, rows[j].basket);
     }
-    if (preview.bad) return 1;
+    if (preview.bad) { rc = 1; goto cleanup; }
     int decision = action_review(review, slice(preview.p, preview.n), 0, REVIEW_IMPORT, approved, error);
-    if (decision) return decision;
+    if (decision) { rc = decision; goto cleanup; }
 
-    uint8_t funding[BENDBSV_MAX_RECEIPT_BYTES + BENDBSV_MAX_REPLY_BYTES + 4];
-    writer record = {.p = funding, .cap = sizeof funding};
+    writer record = {.p = funding, .cap = BENDBSV_MAX_RECEIPT_BYTES + BENDBSV_MAX_REPLY_BYTES + 4};
     le(&record, beef.n, 4);
     put(&record, beef);
     // A later import of another output of the same transaction keeps its previous remittances.
@@ -269,7 +337,7 @@ static int import_action(wallet_actions *wallet, wallet_snapshot *s, const walle
     bool replacing = retained.rest.p != NULL;
     if (replacing) take(&retained, (size_t)read_le(&retained, 4));
     size_t previous = retained.rest.n ? (size_t)read_le(&retained, 2) : 0;
-    if (retained.bad || previous + count > UINT16_MAX) return 1;
+    if (retained.bad || previous + count > UINT16_MAX) { rc = 1; goto cleanup; }
     le(&record, previous + count, 2);
     put(&record, retained.rest);
     put(&record, slice(specs + 2, w.n - 2));
@@ -278,9 +346,18 @@ static int import_action(wallet_actions *wallet, wallet_snapshot *s, const walle
         !wallet_snapshot_record(s, RECORD_FUNDING, txid, slice(record.p, record.n)) ||
         !action_history_imported(wallet, s, request->origin, txid, description, slice(labels.p, labels.n), amount, indices, count)) {
         *error = "Could not retain the imported wallet state.";
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
-    return 0;
+    rc = 0;
+cleanup:
+    free(specs);
+    free(label_data);
+    free(result_buf);
+    free(display);
+    free(funding);
+    free(headers);
+    return rc;
 }
 
 int encode_list_outputs_reply(bool is_balance, bool spendable, uint64_t include,
@@ -354,8 +431,8 @@ static int list_outputs(wallet_actions *wallet, const wallet_snapshot *s, const 
     if (!basket.n) { *error = "Invalid BRC-100 basket identifier."; return 6; }
     bool is_balance = basket.n >= 8 && !memcmp(basket.p, "balance ", 8);
     bytes target = is_balance ? slice(basket.p + 8, basket.n - 8) : basket;
-    if (basket_reserved(target, false)) { *error = "The basket is reserved by the desktop wallet."; return 1; }
-    if (!basket_brc100_valid(target)) { *error = "Invalid BRC-100 basket identifier."; return 6; }
+    int brc = check_basket_access(wallet, target, false, (bytes){0}, 1, 0, error);
+    if (brc) return brc;
     uint8_t filter[2 + MAX_TAGS * (2 + 300)];
     writer tags = {.p = filter, .cap = sizeof filter};
     if (!copy_tags(&r, &tags, false, false)) { *error = "Invalid BRC-100 output tags."; return 6; }
@@ -392,8 +469,10 @@ static int list_outputs(wallet_actions *wallet, const wallet_snapshot *s, const 
     wallet_output rows[MAX_OUTPUTS] = {0};
     size_t count;
     if (!wallet_outputs(slice(s->state, s->state_len), rows, MAX_OUTPUTS, &count, NULL, (bytes){0})) return 1;
-    uint8_t query[BENDBSV_MAX_REPLY_BYTES], result[BENDBSV_MAX_REPLY_BYTES];
-    writer w = {.p = query, .cap = sizeof query};
+    uint8_t *query = malloc(BENDBSV_MAX_REPLY_BYTES);
+    uint8_t *result_buf = malloc(BENDBSV_MAX_REPLY_BYTES);
+    if (!query || !result_buf) { free(query); free(result_buf); return 1; }
+    writer w = {.p = query, .cap = BENDBSV_MAX_REPLY_BYTES};
     le(&w, 0, 1);
     le(&w, (uint64_t)((mode == 1 ? 1u : 0u) | (newest ? 2u : 0u)), 1);
     le(&w, limit, 4);
@@ -410,13 +489,17 @@ static int list_outputs(wallet_actions *wallet, const wallet_snapshot *s, const 
         le(&w, row->available && !row->held, 1);
         le(&w, i + 1, 8);
     }
-    if (w.bad) return 1;
+    if (w.bad) { free(query); free(result_buf); return 1; }
     size_t len;
     bendbsv_status status = bendbsv_session_wallet_list_outputs(wallet->engine, w.p, w.n,
-                                                               result, sizeof result, &len);
-    if (status != BENDBSV_OK) return action_error(status, error);
-    return encode_list_outputs_reply(is_balance, spendable, include, instructions, include_tags,
-                                     rows, count, slice(result, len), reply, error);
+                                                               result_buf, BENDBSV_MAX_REPLY_BYTES, &len);
+    int out_rc = status != BENDBSV_OK
+        ? action_error(status, error)
+        : encode_list_outputs_reply(is_balance, spendable, include, instructions, include_tags,
+                                    rows, count, slice(result_buf, len), reply, error);
+    free(query);
+    free(result_buf);
+    return out_rc;
 }
 
 static int relinquish_output(wallet_actions *wallet, wallet_snapshot *s, const wallet_request *request,
@@ -425,10 +508,12 @@ static int relinquish_output(wallet_actions *wallet, wallet_snapshot *s, const w
     bytes basket = field(&r, 300, false);
     bytes display_id = take(&r, 32);
     uint64_t vout = compact(&r);
-    if (!done(&r) || vout > UINT32_MAX || !action_basket(basket)) {
+    if (!done(&r) || vout > UINT32_MAX) {
         *error = "Invalid application basket or output.";
         return 6;
     }
+    int brc = check_basket_access(wallet, basket, true, (bytes){0}, 1, 0, error);
+    if (brc) return brc;
 
     uint8_t point[36];
     writer key = {.p = point, .cap = sizeof point};
@@ -436,13 +521,17 @@ static int relinquish_output(wallet_actions *wallet, wallet_snapshot *s, const w
     le(&key, vout, 4);
     *error = "The basket output is unavailable to this origin.";
     if (!action_history_imported_output(wallet, s, request->origin, slice(point, 32), (uint32_t)vout)) return 1;
-    uint8_t next[BENDBSV_MAX_REPLY_BYTES];
+    uint8_t *next = malloc(BENDBSV_MAX_REPLY_BYTES);
+    if (!next) return 1;
     size_t len;
     bendbsv_status result = bendbsv_session_wallet_relinquish_output(wallet->engine, s->state, s->state_len,
-                                      basket.p, basket.n, point, next, sizeof next, &len);
-    if (result == BENDBSV_INVALID_TRANSITION) return 1;
-    if (result != BENDBSV_OK) return action_error(result, error);
-    return wallet_snapshot_state(s, slice(next, len)) ? 0 : 1;
+                                      basket.p, basket.n, point, next, BENDBSV_MAX_REPLY_BYTES, &len);
+    int out_rc = 0;
+    if (result == BENDBSV_INVALID_TRANSITION) out_rc = 1;
+    else if (result != BENDBSV_OK) out_rc = action_error(result, error);
+    else out_rc = wallet_snapshot_state(s, slice(next, len)) ? 0 : 1;
+    free(next);
+    return out_rc;
 }
 
 bool native_wallet_method(const char *method) {

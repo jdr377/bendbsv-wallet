@@ -82,6 +82,7 @@ export {
   evaluatePBasket,
   evaluatePLabel,
   applyPLabelQuery,
+  queryActionsWithPLabels,
 } from './src/runtime/p_schemes.mjs';
 export {
   KEY_SCHEMES,

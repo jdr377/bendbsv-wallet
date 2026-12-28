@@ -43,8 +43,9 @@ typedef struct {
 } seed_output;
 
 static void write_seed_state(int dir, const seed_output *outs, size_t n) {
-    uint8_t buf[BENDBSV_MAX_REPLY_BYTES];
-    writer w = {.p = buf, .cap = sizeof buf};
+    uint8_t *buf = malloc(BENDBSV_MAX_REPLY_BYTES);
+    assert(buf != NULL);
+    writer w = {.p = buf, .cap = BENDBSV_MAX_REPLY_BYTES};
     put(&w, slice("WST\1", 4));
     le(&w, 0, 2); /* 0 drafts */
     le(&w, 0, 2); /* 0 blobs */
@@ -81,6 +82,7 @@ static void write_seed_state(int dir, const seed_output *outs, size_t n) {
     assert(wallet_snapshot_state(&s, slice(buf, w.n)));
     assert(wallet_snapshot_commit(dir, &s));
     wallet_snapshot_free(&s);
+    free(buf);
 }
 
 static void encode_req(wallet_request *req, const char *basket, const char *tag,

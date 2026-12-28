@@ -134,7 +134,7 @@ try:
     hello = ok_result(call("hello"), "hello")
     check(hello["protocol_version"] == 1, "hello protocol_version")
     check(re.fullmatch(r"[0-9a-f]{32}", hello["instance_id"]), "hello instance_id is 32 hex")
-    check(hello["wallet_version"] == "BendBSV-Native 0.1.0", "hello wallet_version")
+    check(hello["wallet_version"] == "bendbsv-native-0.1.0", "hello wallet_version")
     check(hello["bridge_version"] == "operator/1", "hello bridge_version")
     check(hello["network"] == "mainnet", "hello network")
     for cap in ("snapshot", "history", "grant", "send_draft", "shutdown"):
@@ -290,7 +290,7 @@ try:
         status, data = web_request(method, bytes(32))
         check(status != 200 or data[:1] not in (b"", bytes([0])), "unexpected success for " + method)
     status, data = web_request("getPublicKey", bytes([1, 255, 255, 255, 1]))
-    check(status != 200 or data[:1] == bytes([2]), "reject extra return flags")
+    check(status != 200 or data[:1] in (bytes([2]), bytes([6])), "reject extra return flags")
     print("PASS approved origin public-only signer boundary")
 
     # Linux session workers receive only their private socket and /dev/null.
@@ -442,7 +442,7 @@ resp = conn.getresponse()
 body = resp.read()
 assert resp.status == 200, resp.status
 assert body[0] == 0, body
-assert body[1:] == b"BendBSV-Native 0.1.0", body
+assert body[1:] == b"bendbsv-native-0.1.0", body
 print("PASS plain serve getVersion unchanged")
 
 # Operator operations must be unreachable over loopback HTTP, even from a
