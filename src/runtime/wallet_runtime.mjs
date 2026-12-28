@@ -276,20 +276,27 @@ function projectAction(record, tracked, noSend, options, unsigned = false) {
     status: unsigned ? 'unsigned' : confirmed ? 'completed' : noSend.has(record.id) ? 'nosend' : 'unproven',
   };
   if (options.includeLabels) {
-    // BRC-153: every returned action carries exactly one wallet-authored
-    // `reference <lowercase hex>` label derived from its stable stored
-    // reference. Never fabricate one from the txid or ordinary labels:
-    // a selected action without a valid supplied reference fails the
-    // whole listing (unselected rows never reach this projection).
+    // BRC-153 & BRC-114: delegate synthetic `reference <lowercase hex>` encoding
+    // and `action time <unixMillis>` projection upstream to pure Bend (@bendbsv/core).
+    // Never fabricate a reference from the txid or ordinary labels.
     const referenceHex = typeof record.referenceHex === 'string' ? record.referenceHex.toLowerCase() : '';
     if (!/^(?:[0-9a-f]{2})+$/.test(referenceHex)) {
       throw new WalletError('missing-reference',
         'listActions with includeLabels requires a supplied stable action reference for every returned action');
     }
-    let projected = [...labels];
-    projected = projected.filter(l => !l.startsWith('reference '));
-    projected.push(`reference ${referenceHex}`);
-    if (options.timeFilterActive && record.createdAtMs != null) {
+    const refLabel = consumer.brc153EncodeReference
+      ? unwrap(consumer.brc153EncodeReference(hexToBytes(referenceHex), { encoding: 'raw' }), 'brc153EncodeReference').label
+      : `reference ${referenceHex}`;
+    let projected = labels.filter(l => !l.startsWith('reference '));
+    projected.push(refLabel);
+    if (consumer.brc114ProjectActionLabels) {
+      projected = unwrap(consumer.brc114ProjectActionLabels({
+        labels: projected,
+        createdAtMs: record.createdAtMs ?? null,
+        hasTimeFilter: Boolean(options.timeFilterActive),
+        includeLabels: true,
+      }), 'brc114ProjectActionLabels').labels;
+    } else if (options.timeFilterActive && record.createdAtMs != null) {
       const timeLabel = `action time ${record.createdAtMs}`;
       if (!projected.includes(timeLabel)) projected.push(timeLabel);
     }
@@ -3091,6 +3098,62 @@ export class WalletRuntime {
       throw new WalletError('missing-dependency', 'BRC-123 basket routing requires current @bendbsv/core');
     }
     return unwrap(consumer.brc123RouteBasket(opts), 'brc123RouteBasket');
+  }
+
+  fitsFloat64Balance(value) {
+    if (!consumer.brc112FitsFloat64Varint) {
+      throw new WalletError('missing-dependency', 'BRC-112 numeric profile requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc112FitsFloat64Varint(value), 'brc112FitsFloat64Varint');
+  }
+
+  evaluateModuleBalance(opts) {
+    if (!consumer.brc112EvaluateModuleBalance) {
+      throw new WalletError('missing-dependency', 'BRC-112 module balance requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc112EvaluateModuleBalance(opts), 'brc112EvaluateModuleBalance');
+  }
+
+  parseTimeQueryLabels(opts) {
+    if (!consumer.brc114ParseQueryWithModules) {
+      throw new WalletError('missing-dependency', 'BRC-114/BRC-111 label parsing requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc114ParseQueryWithModules(opts), 'brc114ParseQueryWithModules');
+  }
+
+  encodeActionReferenceLabel(input, opts) {
+    if (!consumer.brc153EncodeReference) {
+      throw new WalletError('missing-dependency', 'BRC-153 reference codec requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc153EncodeReference(input, opts), 'brc153EncodeReference');
+  }
+
+  decodeActionReferenceLabel(label) {
+    if (!consumer.brc153DecodeReferenceLabel) {
+      throw new WalletError('missing-dependency', 'BRC-153 reference codec requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc153DecodeReferenceLabel(label), 'brc153DecodeReferenceLabel');
+  }
+
+  stampOutputIdTag(key) {
+    if (!consumer.brc164StampIdTag) {
+      throw new WalletError('missing-dependency', 'BRC-164 output id tag requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc164StampIdTag(key), 'brc164StampIdTag');
+  }
+
+  extractOutputIdKey(tag) {
+    if (!consumer.brc164ExtractIdKey) {
+      throw new WalletError('missing-dependency', 'BRC-164/165 key extraction requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc164ExtractIdKey(tag), 'brc164ExtractIdKey');
+  }
+
+  checkOutputIdUniqueness(tagLists) {
+    if (!consumer.brc164CheckUniqueKeys) {
+      throw new WalletError('missing-dependency', 'BRC-164 uniqueness check requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc164CheckUniqueKeys(tagLists), 'brc164CheckUniqueKeys');
   }
 
   getNetwork() {

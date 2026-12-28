@@ -588,13 +588,91 @@ int main(int argc, char **argv) {
             /* Deleting from empty store fails closed with BENDBSV_INVALID_TRANSITION */
             bendbsv_certificate_field f11_absent[4] = {{resp, 4}, {cpub, 33}, {cser, 32}, {ctyp, 32}};
             assert(bendbsv_session_wallet_certificate(ws, 11, f11_absent, 4, resp, sizeof resp, &rlen) == BENDBSV_INVALID_TRANSITION);
+
+            /* 11. BRC-155: R018 read/copy isolation & 200-address recovery via wallet worker */
+            {
+                uint8_t empty_rcv[14] = {'R','C','V','1', 0,0,0,0,0,0,0,0, 0,0};
+                uint8_t *wout = malloc(65536);
+                assert(wout != NULL);
+                size_t wlen = 0;
+                assert(bendbsv_session_wallet_receive_recover(ws, empty_rcv, sizeof empty_rcv, 1, 200, 200, wout, 65536, &wlen) == BENDBSV_OK);
+                assert(wlen >= 17 && wout[0] == 1);
+                /* Moved prefix vector: 8 empties with gapLimit=9 -> incomplete; 9th -> recovered */
+                uint8_t obs8[10] = {0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+                assert(bendbsv_session_wallet_receive_gap(ws, empty_rcv, sizeof empty_rcv, 0, NULL, 0, 9, obs8, 10, 0, wout, 65536, &wlen) == BENDBSV_OK);
+                assert(wlen >= 3 && wout[0] == 0);
+                uint16_t plen = (uint16_t)wout[1] | ((uint16_t)wout[2] << 8);
+                uint8_t *prog = malloc(plen + 1);
+                assert(prog != NULL);
+                memcpy(prog, wout + 3, plen);
+                uint8_t obs1[1] = {0};
+                assert(bendbsv_session_wallet_receive_gap(ws, empty_rcv, sizeof empty_rcv, 0, prog, plen, 9, obs1, 1, 11, wout, 65536, &wlen) == BENDBSV_OK);
+                assert(wlen >= 3 && wout[0] == 1);
+                free(prog);
+                free(wout);
+            }
             bendbsv_session_close(ws);
         }
+    }
+
+    /* 12. Spine F Wave 2c: BRC-112, BRC-114, BRC-153, BRC-164 (OP_P_SCHEMES sub-ops 12..19) */
+    {
+        uint8_t resp[1024];
+        size_t rlen = 0;
+
+        /* BRC-112 sub 12: float64 rounding threshold (2^64 - 1025 fits; 2^64 - 1024 rounds) */
+        uint8_t b_fits[8], b_rounds[8];
+        writer wf = {.p = b_fits, .cap = 8}; le(&wf, UINT64_MAX - 1024ull, 8);
+        writer wr = {.p = b_rounds, .cap = 8}; le(&wr, UINT64_MAX - 1023ull, 8);
+        bendbsv_auth_field f12a = {b_fits, 8}, f12b = {b_rounds, 8};
+        assert(bendbsv_session_p_schemes(wallet.engine, 12, &f12a, 1, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 1 && resp[0] == 1);
+        assert(bendbsv_session_p_schemes(wallet.engine, 12, &f12b, 1, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 1 && resp[0] == 0);
+
+        /* BRC-153 sub 16 & 17: Base64 "q80B" -> "reference abcd01" -> roundtrip; 146B rejected */
+        uint8_t m_b64 = 1, m_raw = 0;
+        const char *b64_in = "q80B";
+        bendbsv_auth_field f16[2] = {{&m_b64, 1}, {(const uint8_t *)b64_in, 4}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 16, f16, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 16 && memcmp(resp, "reference abcd01", 16) == 0);
+        uint8_t ref_lbl[16]; memcpy(ref_lbl, resp, 16);
+        bendbsv_auth_field f17 = {ref_lbl, 16};
+        assert(bendbsv_session_p_schemes(wallet.engine, 17, &f17, 1, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 15 && memcmp(resp + 11, "q80B", 4) == 0);
+        uint8_t b146[146]; memset(b146, 0x5a, sizeof b146);
+        bendbsv_auth_field f16_big[2] = {{&m_raw, 1}, {b146, sizeof b146}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 16, f16_big, 2, resp, sizeof resp, &rlen) != BENDBSV_OK);
+
+        /* BRC-164 sub 18: stamp, extract, match & reject whitespace-only id: */
+        uint8_t m0 = 0, m1 = 1, m2 = 2;
+        const char *k_ok = "inv-1", *t_ws = "id:   ", *t_a = "id:AbC", *t_b = "ID:abc";
+        bendbsv_auth_field f18s[3] = {{&m0, 1}, {(const uint8_t *)k_ok, 5}, {NULL, 0}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 18, f18s, 3, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 9 && resp[0] == 1 && memcmp(resp + 1, "id:inv-1", 8) == 0);
+        bendbsv_auth_field f18e[3] = {{&m1, 1}, {(const uint8_t *)t_ws, 6}, {NULL, 0}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 18, f18e, 3, resp, sizeof resp, &rlen) != BENDBSV_OK);
+        bendbsv_auth_field f18m[3] = {{&m2, 1}, {(const uint8_t *)t_a, 6}, {(const uint8_t *)t_b, 6}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 18, f18m, 3, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 1 && resp[0] == 1);
+
+        /* BRC-114 sub 15: upstream synthetic action time projection */
+        uint8_t plbs[32];
+        writer wp = {.p = plbs, .cap = sizeof plbs};
+        le(&wp, 1, 4); le(&wp, 3, 4); put(&wp, slice("pay", 3));
+        uint8_t ms[8]; writer wm = {.p = ms, .cap = 8}; le(&wm, 1700000000500ull, 8);
+        uint8_t fl_on = 3, fl_off = 1;
+        bendbsv_auth_field f15a[3] = {{plbs, wp.n}, {ms, 8}, {&fl_on, 1}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 15, f15a, 3, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen > 5 && resp[0] == 1);
+        bendbsv_auth_field f15b[3] = {{plbs, wp.n}, {ms, 8}, {&fl_off, 1}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 15, f15b, 3, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 1 && resp[0] == 0);
     }
 
     wallet_review_clear(&rev);
     bendbsv_session_close(wallet.engine);
     close(dir);
-    printf("NATIVE_C_CRYPTO_AND_PSCHEMES_OK brc43=ok brc2=ok brc3=ok brc98=ok brc99=ok brc65=ok brc111=ok brc221=ok brc123=ok brc53=ok brc66=ok\n");
+    printf("NATIVE_C_CRYPTO_AND_PSCHEMES_OK brc43=ok brc2=ok brc3=ok brc98=ok brc99=ok brc65=ok brc111=ok brc221=ok brc123=ok brc53=ok brc66=ok brc112=ok brc114=ok brc153=ok brc155=ok brc164=ok\n");
     return 0;
 }
