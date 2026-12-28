@@ -100,23 +100,41 @@ export function validActionDescription(value) {
   return length >= 5 && length <= 2000;
 }
 
-export function checkActionLabels(labels, { allowTimeControls = false } = {}) {
+export function checkActionLabels(labels, { allowTimeControls = false, labelModules = [], operation = 'create' } = {}) {
   if (!Array.isArray(labels) || labels.length > 10000) throw new WalletError('bad-argument', 'invalid action labels');
   // Leave room for one query and one result record within the packed bridge budget.
   let bytes = 0;
+  const normalizedOut = [];
   for (const name of labels) {
-    if (typeof name !== 'string' || !name.length || name.length > 300 || name !== name.trim() ||
-        /[\u0000-\u001f\u007f-\u009f\uD800-\uDFFF]/u.test(name) || encodeReference(name).length > 300) {
+    if (typeof name !== 'string' || !name.length || /[\uD800-\uDFFF]/u.test(name)) {
       throw new WalletError('bad-argument', 'invalid action label');
     }
-    bytes += encodeReference(name).length + 2;
+    const normRes = consumer.brc65NormalizeLabel(name);
+    if (normRes.status !== 'ok') {
+      throw new WalletError('bad-argument', 'invalid action label');
+    }
+    const normalized = normRes.normalized;
+    bytes += normRes.bytes.length + 2;
     if (bytes > 32000) throw new WalletError('resource-limit', 'action labels exceed the packed query budget');
-    if (/^(admin|p )/i.test(name)) throw new WalletError('permission-denied', 'reserved action label');
-    if (!allowTimeControls && name.startsWith('reference ')) {
+    if (normalized.startsWith('admin')) throw new WalletError('permission-denied', 'reserved action label');
+    if (normalized.startsWith('p ')) {
+      const ev = consumer.brc111EvaluateLabel({ label: name, operation, rules: labelModules });
+      if (ev.status === 'unsupported' || ev.status === 'permission-denied') {
+        throw new WalletError('permission-denied', 'reserved action label');
+      }
+      if (ev.status !== 'ok') {
+        throw new WalletError('bad-argument', 'invalid p-label');
+      }
+      if (ev.kind === 'module-decision' && ev.action === 'deny') {
+        throw new WalletError('permission-denied', 'p-label denied by installed module');
+      }
+    }
+    if (!allowTimeControls && normalized.startsWith('reference ')) {
       throw new WalletError('bad-argument', 'reference label is reserved for response metadata');
     }
+    normalizedOut.push(normalized);
   }
-  return [...labels];
+  return normalizedOut;
 }
 
 function isBrc114TimeControl(label) {
@@ -205,15 +223,24 @@ function storeAction(metadata, { sources, ...args }) {
 function selectActions(rows, options) {
   const selected = [];
   let total = 0;
+  const newest = options.offset < 0;
+  const wantSkip = newest ? (-options.offset - 1) : options.offset;
   function visit(chunk) {
+    const chunkSkip = Math.max(0, wantSkip - total);
+    const chunkOffset = newest ? -(chunkSkip + 1) : chunkSkip;
     const result = wallet.listActions({
-      ...options, rows: chunk, offset: Math.max(0, options.offset - total),
+      ...options, rows: chunk, offset: chunkOffset,
       limit: Math.max(1, options.limit - selected.length),
     });
     if (result.status === 'resource-limit' && chunk.length > 1) {
       const middle = Math.floor(chunk.length / 2);
-      visit(chunk.slice(0, middle));
-      visit(chunk.slice(middle));
+      if (newest) {
+        visit(chunk.slice(middle));
+        visit(chunk.slice(0, middle));
+      } else {
+        visit(chunk.slice(0, middle));
+        visit(chunk.slice(middle));
+      }
       return;
     }
     const page = unwrap(result, 'listActions');
@@ -364,6 +391,9 @@ export class WalletRuntime {
     protectedAuthorityStore = null,
     protectedCounterparty = null,
     protectedTokenOverlay = null,
+    protocolModules = [],
+    basketModules = [],
+    labelModules = [],
     entropy = null,
     defaultOrigin = 'wallet://local',
     network = 'mainnet',
@@ -380,6 +410,9 @@ export class WalletRuntime {
     this.protectedAuthorityStore = protectedAuthorityStore;
     this.protectedCounterparty = protectedCounterparty;
     this.protectedTokenOverlay = protectedTokenOverlay;
+    this.protocolModules = Array.isArray(protocolModules) ? [...protocolModules] : [];
+    this.basketModules = Array.isArray(basketModules) ? [...basketModules] : [];
+    this.labelModules = Array.isArray(labelModules) ? [...labelModules] : [];
     this.keys = keys;
     this.chain = chain;
     this.headerStore = headerStore ?? chain.headerStore ?? null;
@@ -2415,19 +2448,59 @@ export class WalletRuntime {
     return aborted.nextState;
   }
 
+  /** BRC-98: Evaluate a protocol permission request against installed protocolModules via Bend OP 83. */
+  evaluateProtocolPermission({ level, protocolName, keyId, counterparty = 'self', rules = this.protocolModules } = {}) {
+    return unwrap(
+      consumer.brc98EvaluateProtocol({ level, protocolName, keyId, counterparty, rules }),
+      'evaluateProtocolPermission',
+    );
+  }
+
+  /** BRC-99: Evaluate a basket permission request against installed basketModules via Bend OP 83. */
+  evaluateBasketPermission({
+    basket, lockingScript = new Uint8Array(0), assetCount = 1, satoshis = 0n,
+    counterparty = 'self', rules = this.basketModules,
+  } = {}) {
+    return unwrap(
+      consumer.brc99EvaluateBasket({ basket, lockingScript, assetCount, satoshis, counterparty, rules }),
+      'evaluateBasketPermission',
+    );
+  }
+
+  /** BRC-111: Evaluate a label permission request against installed labelModules via Bend OP 83. */
+  evaluateLabelPermission({ label, operation = 'create', rules = this.labelModules } = {}) {
+    return unwrap(
+      consumer.brc111EvaluateLabel({ label, operation, rules }),
+      'evaluateLabelPermission',
+    );
+  }
+
   async listActions({ labels, origin = this.defaultOrigin, labelQueryMode = 'any', limit = 10, offset = 0,
     seekPermission = true, ...fields } = {}) {
-    labels = checkActionLabels(labels, { allowTimeControls: true });
+    labels = checkActionLabels(labels, { allowTimeControls: true, labelModules: this.labelModules, operation: 'query' });
     if (!['any', 'all'].includes(labelQueryMode) || !Number.isInteger(limit) || limit < 1 || limit > 10000 ||
-        !Number.isInteger(offset) || offset < 0 || offset > 0xffffffff || typeof seekPermission !== 'boolean' ||
+        !Number.isInteger(offset) || offset < -4294967296 || offset > 4294967295 || typeof seekPermission !== 'boolean' ||
         Object.entries(fields).some(([key, value]) => !HISTORY_FIELDS.has(key) || typeof value !== 'boolean')) {
       throw new WalletError('bad-argument', 'invalid history query');
     }
     if (!wallet.listActions) throw new WalletError('missing-dependency', 'action history requires a current wallet core');
     const timeFilterActive = labels.some(isBrc114TimeControl);
-    const ordinaryQueryLabels = labels.filter(l => !isBrc114TimeControl(l));
-    const request = { origin, method: 'listActions', action: 'listActions', labels: ordinaryQueryLabels, seekPermission, ...fields };
-    const permission = await this._requireApproval(request);
+    const pQueryLabels = labels.filter(l => l.startsWith('p '));
+    const ordinaryQueryLabels = labels.filter(l => !isBrc114TimeControl(l) && !l.startsWith('p '));
+    const promptModuleLabels = [];
+    for (const pl of pQueryLabels) {
+      const ev = unwrap(consumer.brc111EvaluateLabel({ label: pl, operation: 'query', rules: this.labelModules }), 'brc111EvaluateLabel');
+      if (ev.kind === 'module-decision') {
+        if (ev.action === 'deny') throw new WalletError('permission-denied', 'p-label query denied by module');
+        if (ev.action === 'require-prompt' || ev.action === 'defer-default') promptModuleLabels.push(pl);
+      }
+    }
+    const request = {
+      origin, method: 'listActions', action: 'listActions',
+      labels: [...ordinaryQueryLabels, ...promptModuleLabels], seekPermission, ...fields,
+    };
+    const needApproval = pQueryLabels.length === 0 || ordinaryQueryLabels.length > 0 || promptModuleLabels.length > 0;
+    const permission = needApproval ? await this._requireApproval(request) : 'authorized';
     const snap = await this.refreshChainEvidence();
     const state = wallet.decodeWalletState(snap.stateBytes);
     const drafts = new Map(state.drafts.filter(draft => draft.state === 'pending').map(draft => [toHex(draft.reference), draft]));
@@ -2437,34 +2510,101 @@ export class WalletRuntime {
       const draft = drafts.get(toHex(encodeReference(reference)));
       if (draft) history.push({ reference, record, draft });
     }
-    const rows = history.map(({ record, draft }, index) => {
-      const metadata = draft ? record.history : record;
-      // The selection bridge echoes a 32-byte ID. Use the row position so two drafts
-      // with the same unsigned transaction can still have distinct action references.
-      const txid = new Uint8Array(32);
-      new DataView(txid.buffer).setUint32(0, index, true);
-      return {
-        txid, satoshis: BigInt(metadata.satoshis ?? metadata.amount), labels: metadata.labels,
-        ...(timeFilterActive ? { createdAtMs: metadata.createdAtMs != null ? BigInt(metadata.createdAtMs) : null } : {}),
-      };
-    });
-    const page = selectActions(rows, { labels, labelQueryMode, limit, offset, permission });
-    const selected = page.rows.map(({ txid }) => history[new DataView(txid.buffer, txid.byteOffset, txid.byteLength).getUint32(0, true)]);
+    const tracked = new Map(state.outputs.map(row => [outpointKey(row.txid, row.vout), row]));
+    const noSend = new Set(state.noSendTxids.map(toHex));
+
+    let page;
+    let selected;
+    let labelOverrides = null;
+    if (pQueryLabels.length === 0) {
+      const rows = history.map(({ record, draft }, index) => {
+        const metadata = draft ? record.history : record;
+        // The selection bridge echoes a 32-byte ID. Use the row position so two drafts
+        // with the same unsigned transaction can still have distinct action references.
+        const txid = new Uint8Array(32);
+        new DataView(txid.buffer).setUint32(0, index, true);
+        return {
+          txid, satoshis: BigInt(metadata.satoshis ?? metadata.amount), labels: metadata.labels,
+          ...(timeFilterActive ? { createdAtMs: metadata.createdAtMs != null ? BigInt(metadata.createdAtMs) : null } : {}),
+        };
+      });
+      page = selectActions(rows, { labels, labelQueryMode, limit, offset, permission });
+      selected = page.rows.map(({ txid }) => history[new DataView(txid.buffer, txid.byteOffset, txid.byteLength).getUint32(0, true)]);
+    } else {
+      // BRC-111 installed-module query path: filter candidate entries and apply Bend OP 83 query transforms,
+      // then apply Bend OP 50 signed offset/limit pagination.
+      const matchLabels = labels.filter(l => !isBrc114TimeControl(l));
+      let modRows = [];
+      const byIndex = new Map();
+      for (let index = 0; index < history.length; index++) {
+        const entry = history[index];
+        const metadata = entry.draft ? entry.record.history : entry.record;
+        const rowLabels = metadata.labels ?? [];
+        const matched = labelQueryMode === 'all'
+          ? matchLabels.every(q => rowLabels.includes(q))
+          : matchLabels.some(q => rowLabels.includes(q));
+        if (!matched) continue;
+        const proj = entry.draft ? pendingActionRecord(entry, tracked) : entry.record;
+        const owned = new Set(proj.trackedIndices ?? []);
+        const txidBytes = hexToBytes(proj.id);
+        const confirmed = (proj.outputs ?? []).some(row => !entry.draft && owned.has(row.outputIndex) && tracked.get(outpointKey(txidBytes, row.outputIndex))?.confirmation);
+        const status = entry.draft ? 'unsigned' : confirmed ? 'completed' : noSend.has(proj.id) ? 'nosend' : 'unproven';
+        const idStr = String(index);
+        byIndex.set(idStr, entry);
+        modRows.push({
+          id: idStr,
+          satoshis: BigInt(metadata.satoshis ?? metadata.amount ?? 0),
+          outgoing: Boolean(proj.isOutgoing),
+          status,
+          labels: rowLabels,
+        });
+      }
+      for (const pl of pQueryLabels) {
+        modRows = unwrap(
+          consumer.brc111ApplyLabelQuery({ label: pl, rules: this.labelModules, rows: modRows }),
+          'brc111ApplyLabelQuery',
+        ).rows;
+      }
+      labelOverrides = new Map(modRows.map(r => [Number(r.id), r.labels]));
+      const pageRows = modRows.map(r => {
+        const idx = Number(r.id);
+        const entry = byIndex.get(r.id);
+        const metadata = entry.draft ? entry.record.history : entry.record;
+        const txid = new Uint8Array(32);
+        new DataView(txid.buffer).setUint32(0, idx, true);
+        return {
+          txid, satoshis: r.satoshis, labels: r.labels.filter(l => !l.startsWith('p ')),
+          ...(timeFilterActive ? { createdAtMs: metadata.createdAtMs != null ? BigInt(metadata.createdAtMs) : null } : {}),
+        };
+      });
+      const timeOnlyLabels = labels.filter(isBrc114TimeControl);
+      page = selectActions(pageRows, { labels: timeOnlyLabels, labelQueryMode: 'all', limit, offset, permission: 'authorized' });
+      selected = page.rows.map(({ txid }) => {
+        const idx = new DataView(txid.buffer, txid.byteOffset, txid.byteLength).getUint32(0, true);
+        return { ...history[idx], _rowIndex: idx };
+      });
+    }
+
     // A matching action can have ordinary labels beyond the query. Check their disclosure separately.
     const disclosed = fields.includeLabels
-      ? selected.flatMap(({ record, draft }) => (draft ? record.history : record).labels)
+      ? selected.flatMap((entry) => {
+        const ls = labelOverrides ? (labelOverrides.get(entry._rowIndex) ?? []) : (entry.draft ? entry.record.history : entry.record).labels;
+        return ls.filter(l => !l.startsWith('p '));
+      })
       : [];
-    await this._requireApproval({ ...request, labels: [...new Set([...ordinaryQueryLabels, ...disclosed])] });
+    if (needApproval || disclosed.length > 0) {
+      await this._requireApproval({ ...request, labels: [...new Set([...ordinaryQueryLabels, ...promptModuleLabels, ...disclosed])] });
+    }
     if ((await this.store.load()).version !== snap.version) {
       throw new WalletError('invalid-transition', 'wallet changed while listing actions');
     }
 
-    const tracked = new Map(state.outputs.map(row => [outpointKey(row.txid, row.vout), row]));
-    const noSend = new Set(state.noSendTxids.map(toHex));
     const options = { ...fields, timeFilterActive };
-    const actions = selected.map(entry => projectAction(
-      entry.draft ? pendingActionRecord(entry, tracked) : entry.record, tracked, noSend, options, Boolean(entry.draft),
-    ));
+    const actions = selected.map(entry => {
+      const baseRec = entry.draft ? pendingActionRecord(entry, tracked) : entry.record;
+      const rec = labelOverrides ? { ...baseRec, labels: labelOverrides.get(entry._rowIndex) ?? baseRec.labels } : baseRec;
+      return projectAction(rec, tracked, noSend, options, Boolean(entry.draft));
+    });
     return { totalActions: page.total, actions };
   }
 

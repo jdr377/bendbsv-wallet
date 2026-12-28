@@ -188,11 +188,15 @@ async function listActions(runtime, args, origin) {
   const { labels, labelQueryMode = 'any', limit = 10, offset = 0, ...flags } = args;
   if (Object.keys(flags).some(key => !actionFlags.has(key))) throw unsupported('Unknown history option.');
   if (!['any', 'all'].includes(labelQueryMode) || !Number.isInteger(limit) || limit < 1 || limit > 10000 ||
-      !Number.isInteger(offset) || offset < 0 || offset > 0xffffffff ||
+      !Number.isInteger(offset) || offset < -4294967296 || offset > 4294967295 ||
       Object.values(flags).some(flag => typeof flag !== 'boolean')) {
     throw invalid('Invalid BRC-100 history query.');
   }
-  return runtime.listActions({ origin, labels: actionLabels(labels, { allowTimeControls: true }), labelQueryMode, limit, offset, ...flags });
+  return runtime.listActions({
+    origin,
+    labels: actionLabels(labels, { allowTimeControls: true, labelModules: runtime.labelModules ?? [], operation: 'query' }),
+    labelQueryMode, limit, offset, ...flags,
+  });
 }
 
 function callerFunding(inputs, inputBEEF) {

@@ -75,6 +75,15 @@ export {
   verifySubjectBeef,
 } from './src/runtime/ef_and_evidence_beef.mjs';
 export {
+  normalizeActionLabel,
+  classifyPScheme,
+  parseBrc98Invoice,
+  evaluatePProtocol,
+  evaluatePBasket,
+  evaluatePLabel,
+  applyPLabelQuery,
+} from './src/runtime/p_schemes.mjs';
+export {
   KEY_SCHEMES,
   deriveRootKeyFromMnemonic,
   generateMnemonicWallet,

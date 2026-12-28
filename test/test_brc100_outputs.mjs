@@ -164,11 +164,17 @@ assert.deepEqual(last.actions[0].labels, ['sale', 'fruit', 'reference 0a']);
 assert.equal((await actions({ labels: ['sale', 'fruit'] })).totalActions, 11);
 assert.equal((await actions({ labels: ['sale', 'fruit'], labelQueryMode: 'all' })).totalActions, 6);
 assert.equal((await actions({ labels: ['missing'] })).totalActions, 0);
-for (const args of [{}, { labels: [''] }, { labels: [' leading'] }, { labels: ['a'.repeat(301)] },
-  { labels: [], offset: -1 }, { labels: [], limit: 10001 }, { labels: [], includeInputs: 1 }]) {
+for (const args of [{}, { labels: [''] }, { labels: ['   '] }, { labels: ['a'.repeat(301)] },
+  { labels: [], offset: -4294967297 }, { labels: [], offset: 4294967296 }, { labels: [], limit: 10001 }, { labels: [], includeInputs: 1 }]) {
   await assert.rejects(actions(args), { code: 6 });
 }
-await assert.rejects(actions({ labels: ['p reserved'] }), { code: 1 });
+// BRC-65 R003 (trim+lowercase) & R006 (negative offset count-back) through BRC-100 handleBrc100
+assert.equal((await actions({ labels: ['  SALE  '] })).totalActions, 6);
+const newestOne = await actions({ labels: [], limit: 2, offset: -1 });
+assert.equal(newestOne.totalActions, 11);
+assert.deepEqual(newestOne.actions.map(a => a.lockTime), [510, 509]);
+await assert.rejects(actions({ labels: ['p reserved'] }), { code: 6 });
+await assert.rejects(actions({ labels: ['p reserved payload'] }), { code: 1 });
 const restricted = { authorize: req => req.labels.includes('sale') ? 'denied' : 'authorized' };
 await assert.rejects(actions({ labels: ['fruit'], includeLabels: true }, restricted), { status: 'permission-denied' });
 assert.equal((await actions({ labels: ['fruit'] }, restricted)).totalActions, 11);
@@ -437,7 +443,8 @@ const nearMiss = await reopenActions({ labels: ['action time foo'], includeLabel
 assert.equal(nearMiss.totalActions, 1);
 assert.deepEqual(nearMiss.actions[0].labels, ['action time foo', `reference ${refHex}`]);
 
-await assert.rejects(reopenActions({ labels: ['P custom'] }), { code: 1 });
+await assert.rejects(reopenActions({ labels: ['P custom'] }), { code: 6 });
+await assert.rejects(reopenActions({ labels: ['P custom payload'] }), { code: 1 });
 await assert.rejects(reopenActions({ labels: ['action time from 2000', 'action time to 2000'] }), { status: 'bad-argument' });
 await assert.rejects(reopenActions({ labels: ['action time from 1000', 'action time from 1500'] }), { status: 'bad-argument' });
 await assert.rejects(reopenActions({ labels: ['action time from abc'] }), { status: 'bad-argument' });

@@ -1718,3 +1718,12 @@ export declare function verifyOutpointBeef(bytes: Uint8Array, spvOptions?: Recor
 export declare function encodeSubjectBeef(txid: Uint8Array, beefV2Bytes: Uint8Array, options?: Brc14FormatOptions): Uint8Array;
 export declare function decodeSubjectBeef(bytes: Uint8Array, options?: Brc14FormatOptions): { txid: Uint8Array; bodyVersion: 2; beef: Uint8Array };
 export declare function verifySubjectBeef(bytes: Uint8Array, spvOptions?: Record<string, unknown>, options?: Brc14FormatOptions): { txid: Uint8Array; rawTx: Uint8Array };
+
+// BRC-98, BRC-99, BRC-65, BRC-111
+export declare function normalizeActionLabel(label: string | Uint8Array): string;
+export declare function classifyPScheme(namespace: 'protocol' | 'basket' | 'label', raw: string | Uint8Array): Record<string, unknown>;
+export declare function parseBrc98Invoice(raw: string | Uint8Array): { level: number; schemeId: string; remainder: string; keyId: string };
+export declare function evaluatePProtocol(args: Record<string, unknown>): Record<string, unknown>;
+export declare function evaluatePBasket(args: Record<string, unknown>): Record<string, unknown>;
+export declare function evaluatePLabel(args: Record<string, unknown>): Record<string, unknown>;
+export declare function applyPLabelQuery(args: Record<string, unknown>): Array<Record<string, unknown>>;
