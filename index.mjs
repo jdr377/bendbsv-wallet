@@ -214,6 +214,31 @@ export {
   invokeBrc7WindowCall,
   createBrc7WindowCwi,
 } from './src/adapters/substrate_window_brc7.mjs';
+export {
+  BRC100_ALL_METHODS,
+  CapabilityDeniedError,
+  createCapabilityEnforcer,
+  wrapWalletWithCapabilityManifest,
+} from './src/adapters/manifest_brc179.mjs';
+export {
+  AgentSpendError,
+  createAgentTokenRegistry,
+  createAgentSpendController,
+} from './src/adapters/agent_policy_brc181.mjs';
+export {
+  getBrc204CertTypeHash,
+  generateBrc204AllowanceId,
+  createBrc204AllowanceManager,
+} from './src/adapters/agent_allowance_brc204.mjs';
+export {
+  canonicalizeJcs,
+  ed25519PublicFromSeed,
+  signBrc185DescriptorProof,
+  verifyBrc185DescriptorProof,
+  createBrc185DiscoveryController,
+  createBrc185LoopbackServer,
+  createBrc185MobileSession,
+} from './src/adapters/discovery_brc185.mjs';
 
 export { createNodeDesktopWallet } from './src/recipes/node_desktop.mjs';
 export { createBrowserExtensionWallet } from './src/recipes/browser_extension.mjs';

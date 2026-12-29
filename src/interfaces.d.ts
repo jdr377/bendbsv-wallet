@@ -1796,3 +1796,67 @@ export declare function createBrc7WindowCwi(options: {
   dispatch: (method: string, params: Record<string, unknown>) => Promise<unknown> | unknown;
   isAuthenticated: boolean | (() => boolean);
 }): Readonly<Record<string, (params?: Record<string, unknown>) => Promise<unknown>>>;
+
+// Spine F Wave 4: Capability Manifest (BRC-179), Agent Spend Policy (BRC-181),
+// Agent Allowances (BRC-204), Wallet Discovery & Encrypted Mobile (BRC-185)
+export declare const BRC100_ALL_METHODS: readonly string[];
+export declare class CapabilityDeniedError extends Error {
+  readonly code: 'ERR_CAPABILITY_DENIED';
+  readonly decision: string;
+  readonly capabilityId: string;
+  readonly fingerprint: string;
+}
+export declare function createCapabilityEnforcer(options: {
+  manifest: Record<string, unknown>;
+  pinnedFingerprint?: string | null;
+  overlay?: Array<{ id: string; allowed: boolean | null }> | null;
+}): {
+  readonly schemaVersion: string;
+  readonly fingerprint: string;
+  readonly canonicalPreimage: string;
+  decide(capabilityId: string): { decision: string; allowed: boolean; capabilityId: string; fingerprint: string };
+  assertAllowed(capabilityId: string): { decision: string; allowed: boolean; capabilityId: string; fingerprint: string };
+  applyOverlay(overlays: Array<{ id: string; allowed: boolean | null }>): { fingerprint: string; canonicalPreimage: string };
+};
+export declare function wrapWalletWithCapabilityManifest(
+  wallet: Record<string, (...args: unknown[]) => unknown>,
+  enforcer: ReturnType<typeof createCapabilityEnforcer>,
+  options?: { product?: string; surface?: string; resolveCapabilityId?: ((method: string, args: unknown[]) => string) | null },
+): Readonly<Record<string, (...args: unknown[]) => Promise<unknown>>>;
+export declare class AgentSpendError extends Error {
+  readonly code: string;
+  readonly details: Record<string, unknown>;
+}
+export declare function createAgentTokenRegistry(options?: { nowFn?: () => bigint | number }): {
+  issue(params: { accountId: bigint | number }): { tokenId: string; token: string };
+  verify(rawToken: string): { valid: boolean; tokenId?: string; accountId?: bigint; reason?: string };
+  revoke(tokenId: string): boolean;
+};
+export declare function createAgentSpendController(options: Record<string, unknown>): {
+  readonly ledger: Record<string, unknown>;
+  readonly currentRevision: Record<string, unknown> | null;
+  updatePolicy(params: Record<string, unknown>): Promise<Record<string, unknown>>;
+  checkChildDelegation(params: Record<string, unknown>): Record<string, unknown>;
+  executeAction(params: Record<string, unknown>): Promise<Record<string, unknown>>;
+};
+export declare function getBrc204CertTypeHash(): Uint8Array;
+export declare function generateBrc204AllowanceId(numBytes?: number): { base64: string; raw: Uint8Array };
+export declare function createBrc204AllowanceManager(): Readonly<Record<string, (...args: unknown[]) => unknown>>;
+export declare function canonicalizeJcs(value: unknown): string;
+export declare function ed25519PublicFromSeed(seed32: Uint8Array): Uint8Array;
+export declare function signBrc185DescriptorProof(params: {
+  seed32: Uint8Array;
+  origin: string;
+  challenge: string;
+  descriptor: Record<string, unknown>;
+}): { jcsUtf8: string; preimage: Uint8Array; signatureBase64url: string; publicKey: Uint8Array };
+export declare function verifyBrc185DescriptorProof(params: {
+  publicKey32: Uint8Array;
+  origin: string;
+  challenge: string;
+  descriptor: Record<string, unknown>;
+  signatureBase64url: string;
+}): boolean;
+export declare function createBrc185DiscoveryController(): Readonly<Record<string, (...args: unknown[]) => unknown>>;
+export declare function createBrc185LoopbackServer(options: Record<string, unknown>): Readonly<Record<string, unknown>>;
+export declare function createBrc185MobileSession(options: Record<string, unknown>): Readonly<Record<string, unknown>>;
