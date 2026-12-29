@@ -196,6 +196,24 @@ export {
   createAuthHttpHandler,
 } from './src/runtime/auth_http.mjs';
 export { webCryptoEntropy, deterministicEntropy } from './src/adapters/entropy.mjs';
+export {
+  BRC5_DEFAULT_BINARY_PORT,
+  BRC5_DEFAULT_JSON_PORT,
+  BRC5_SECURE_JSON_PORT,
+  createBrc5JsonHandler,
+  createBrc5JsonServer,
+  createBrc5JsonClient,
+  createBrc5BinaryClient,
+} from './src/adapters/substrate_http_brc5.mjs';
+export {
+  createBrc6XdmWalletHandler,
+  createBrc6XdmAppClient,
+} from './src/adapters/substrate_xdm_brc6.mjs';
+export {
+  BRC7_CWI_METHODS,
+  invokeBrc7WindowCall,
+  createBrc7WindowCwi,
+} from './src/adapters/substrate_window_brc7.mjs';
 
 export { createNodeDesktopWallet } from './src/recipes/node_desktop.mjs';
 export { createBrowserExtensionWallet } from './src/recipes/browser_extension.mjs';

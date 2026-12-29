@@ -1733,3 +1733,66 @@ export declare function queryActionsWithPLabels(args?: Record<string, unknown>):
   hasTimeFilter: boolean;
   rows: Array<Record<string, unknown>>;
 };
+
+// Spine F Wave 3: Wallet-to-App Substrates (BRC-5, BRC-6, BRC-7, BRC-56)
+export declare const BRC5_DEFAULT_BINARY_PORT: 3301;
+export declare const BRC5_DEFAULT_JSON_PORT: 3321;
+export declare const BRC5_SECURE_JSON_PORT: 2121;
+export declare function createBrc5JsonHandler(options: {
+  dispatch: (method: string, args: Record<string, unknown>, originator: string) => Promise<unknown> | unknown;
+  allowMissingOrigin?: boolean;
+  checkOrigin?: ((origin: string) => boolean) | null;
+  maxBodyBytes?: number;
+}): (req: unknown, res: unknown) => Promise<void>;
+export declare function createBrc5JsonServer(options: {
+  dispatch: (method: string, args: Record<string, unknown>, originator: string) => Promise<unknown> | unknown;
+  host?: string;
+  port?: number;
+  allowMissingOrigin?: boolean;
+  checkOrigin?: ((origin: string) => boolean) | null;
+}): {
+  server: unknown;
+  start(): Promise<{ host: string; port: number; baseUrl: string }>;
+  close(): Promise<void>;
+};
+export declare function createBrc5JsonClient(options?: {
+  baseUrl?: string;
+  origin?: string;
+  originator?: string;
+  fetchImpl?: typeof fetch;
+}): {
+  baseUrl: string;
+  call(method: string, args?: Record<string, unknown>): Promise<Record<string, unknown>>;
+};
+export declare function createBrc5BinaryClient(options?: {
+  baseUrl?: string;
+  origin?: string;
+  fetchImpl?: typeof fetch;
+}): {
+  baseUrl: string;
+  callRaw(method: string, bodyBytes?: Uint8Array): Promise<Uint8Array>;
+};
+export declare function createBrc6XdmWalletHandler(options: {
+  dispatch: (method: string, params: Record<string, unknown>, origin: string) => Promise<unknown> | unknown;
+  allowedOrigins?: ((origin: string) => boolean) | null;
+}): (event: { data?: Record<string, unknown>; isTrusted?: boolean; origin?: string; source?: { postMessage(msg: unknown, targetOrigin: string): void } }) => Promise<Record<string, unknown>>;
+export declare function createBrc6XdmAppClient(options: {
+  postMessage: (msg: unknown, targetOrigin: string) => void;
+  addListener: (fn: (event: unknown) => void) => void;
+  removeListener: (fn: (event: unknown) => void) => void;
+  targetOrigin?: string;
+  idGenerator?: () => string;
+}): {
+  invoke(call: string, params?: Record<string, unknown>): Promise<unknown>;
+};
+export declare const BRC7_CWI_METHODS: readonly string[];
+export declare function invokeBrc7WindowCall(options: {
+  method: string;
+  params?: unknown;
+  authenticated?: boolean;
+  dispatch: (method: string, params: Record<string, unknown>) => Promise<unknown> | unknown;
+}): Promise<unknown>;
+export declare function createBrc7WindowCwi(options: {
+  dispatch: (method: string, params: Record<string, unknown>) => Promise<unknown> | unknown;
+  isAuthenticated: boolean | (() => boolean);
+}): Readonly<Record<string, (params?: Record<string, unknown>) => Promise<unknown>>>;

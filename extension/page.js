@@ -23,6 +23,9 @@
   }
 
   function request(method, args, originator) {
+    if (!args || typeof args !== 'object' || Array.isArray(args)) {
+      return Promise.reject(walletError('BRC-7 window.CWI parameters must be a plain object.', 6));
+    }
     return new Promise((resolve, reject) => {
       const id = crypto.randomUUID();
       // BRC-219: substrates MUST NOT abort permission-required requests solely
