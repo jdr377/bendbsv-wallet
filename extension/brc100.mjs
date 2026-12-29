@@ -1,5 +1,5 @@
 import { checkActionLabels, validActionDescription as paymentDescription } from '../src/runtime/wallet_runtime.mjs';
-import { limits } from '@bendbsv/core/consumer';
+import { limits, brc205ParseVersion } from '@bendbsv/core/consumer';
 import { lockingScriptToP2pkhAddress } from '../src/runtime/address.mjs';
 import { reverseHex } from '../src/adapters/net_http.mjs';
 
@@ -90,8 +90,10 @@ function validText(value) {
 }
 
 export function validVersionString(value) {
-  return typeof value === 'string' && value.length >= 7 && value.length <= 30 &&
-    /^[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]+\.[0-9]+\.[0-9]+$/.test(value);
+  if (typeof value !== 'string') return false;
+  const parsed = brc205ParseVersion(value);
+  return parsed.status === 'ok' &&
+    (parsed.kind === 'parsed' || (parsed.kind === 'base-only' && !parsed.attributesInvalid));
 }
 
 // BRC-100 lines 362-375 & 546 (interoperable 5..300 ASCII intersection with BRC-46/99):

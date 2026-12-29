@@ -670,9 +670,80 @@ int main(int argc, char **argv) {
         assert(rlen == 1 && resp[0] == 0);
     }
 
+    /* 13. Spine F Wave 2d: BRC-205, BRC-212, BRC-177 (never/labels), BRC-219 (OP_P_SCHEMES sub-ops 20..28) */
+    {
+        uint8_t resp[2048];
+        size_t rlen = 0;
+
+        /* BRC-205 sub 20: parse valid extended version with account-label & percent-decoded Cafe Account */
+        const char *v_ext = "example-1.2.3; account-label=Caf%C3%A9%20Account; brc212=7B;";
+        bendbsv_auth_field f20 = {(const uint8_t *)v_ext, strlen(v_ext)};
+        assert(bendbsv_session_p_schemes(wallet.engine, 20, &f20, 1, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen > 10 && resp[0] == 4); /* kind 4 = parsed */
+
+        /* BRC-205 sub 22: validate account-label (valid NFC vs bidi RLO rejected) */
+        uint8_t m0 = 0, m1 = 1;
+        const char *lbl_ok = "Pocket Photos";
+        const uint8_t lbl_bidi[] = {'P','o','c','k',0xe2,0x80,0xae,'t'};
+        bendbsv_auth_field f22_ok[2] = {{&m0, 1}, {(const uint8_t *)lbl_ok, strlen(lbl_ok)}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 22, f22_ok, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 1 && resp[0] == 1);
+        bendbsv_auth_field f22_bad[2] = {{&m0, 1}, {lbl_bidi, sizeof lbl_bidi}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 22, f22_bad, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 1 && resp[0] == 0);
+
+        /* BRC-212 sub 23 & 24: encode [0,1,3,4,5,6] -> "7B", decode "7B" -> 6 flags, hasFeature(flag 3) == true */
+        uint8_t idxs[4 + 6 * 4];
+        writer wi = {.p = idxs, .cap = sizeof idxs};
+        le(&wi, 6, 4);
+        le(&wi, 0, 4); le(&wi, 1, 4); le(&wi, 3, 4); le(&wi, 4, 4); le(&wi, 5, 4); le(&wi, 6, 4);
+        bendbsv_auth_field f23[3] = {{&m0, 1}, {NULL, 0}, {idxs, wi.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 23, f23, 3, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 3 && resp[0] == 1 && resp[1] == '7' && resp[2] == 'B');
+
+        uint8_t flag3[4];
+        writer wf3 = {.p = flag3, .cap = 4};
+        le(&wf3, 3, 4);
+        bendbsv_auth_field f24_has[3] = {{&m1, 1}, {(const uint8_t *)v_ext, strlen(v_ext)}, {flag3, 4}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 24, f24_has, 3, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 1 && resp[0] == 1);
+
+        /* BRC-177 sub 25: never mode -> release -> tick -> abort rejected with BENDBSV_INVALID_TRANSITION */
+        uint8_t ph0 = 0;
+        uint8_t sats[8]; writer ws177 = {.p = sats, .cap = 8}; le(&ws177, 1500ull, 8);
+        uint8_t ev_rel_tick[4 + 1 + 1 + 16];
+        writer wev1 = {.p = ev_rel_tick, .cap = sizeof ev_rel_tick};
+        le(&wev1, 2, 4); le(&wev1, 0, 1); /* release */
+        le(&wev1, 3, 1); le(&wev1, 9999999999ull, 8); le(&wev1, 9999999ull, 8); /* tick */
+        bendbsv_auth_field f25_ok[3] = {{&ph0, 1}, {sats, 8}, {ev_rel_tick, wev1.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 25, f25_ok, 3, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 10 && resp[0] == 1 && resp[1] == 0); /* released, hold-committed */
+
+        uint8_t ev_rel_abort[4 + 2];
+        writer wev2 = {.p = ev_rel_abort, .cap = sizeof ev_rel_abort};
+        le(&wev2, 2, 4); le(&wev2, 0, 1); le(&wev2, 1, 1); /* release then abort */
+        bendbsv_auth_field f25_bad[3] = {{&ph0, 1}, {sats, 8}, {ev_rel_abort, wev2.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 25, f25_bad, 3, resp, sizeof resp, &rlen) == BENDBSV_PERMISSION_DENIED);
+
+        /* BRC-219 sub 27 & 28: prompt survives TimeElapsed; substrate permission timeout >0 rejected */
+        uint8_t idle_ph = 0;
+        uint8_t ev219[4] = {0, 1, 5, 3}; /* accept, presented, time-elapsed, user-granted */
+        bendbsv_auth_field f27[2] = {{&idle_ph, 1}, {ev219, sizeof ev219}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 27, f27, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 2 && resp[0] == 3 && resp[1] == 0); /* granted, no failure */
+
+        uint8_t t_zero[4] = {0,0,0,0}, t_30s[4] = {0x30,0x75,0,0};
+        bendbsv_auth_field f28_ok[2] = {{&m1, 1}, {t_zero, 4}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 28, f28_ok, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 1 && resp[0] == 0); /* allowed */
+        bendbsv_auth_field f28_bad[2] = {{&m1, 1}, {t_30s, 4}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 28, f28_bad, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 1 && resp[0] == 1); /* forbidden */
+    }
+
     wallet_review_clear(&rev);
     bendbsv_session_close(wallet.engine);
     close(dir);
-    printf("NATIVE_C_CRYPTO_AND_PSCHEMES_OK brc43=ok brc2=ok brc3=ok brc98=ok brc99=ok brc65=ok brc111=ok brc221=ok brc123=ok brc53=ok brc66=ok brc112=ok brc114=ok brc153=ok brc155=ok brc164=ok\n");
+    printf("NATIVE_C_CRYPTO_AND_PSCHEMES_OK brc43=ok brc2=ok brc3=ok brc98=ok brc99=ok brc65=ok brc111=ok brc221=ok brc123=ok brc53=ok brc66=ok brc112=ok brc114=ok brc153=ok brc155=ok brc164=ok brc205=ok brc212=ok brc177=ok brc219=ok\n");
     return 0;
 }

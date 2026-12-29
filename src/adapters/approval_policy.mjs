@@ -31,6 +31,9 @@ export function createApprovalPolicy({
         return 'denied';
       }
       if (req.action === 'createPayment' && typeof req.satoshis === 'bigint' && req.satoshis > maxAutoSpendSatoshis) {
+        if (req.seekPermission === false) {
+          return 'denied';
+        }
         if (typeof onPrompt === 'function') {
           return await onPrompt(req);
         }

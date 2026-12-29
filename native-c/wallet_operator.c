@@ -18,7 +18,6 @@
 
 enum {
     WALLET_OPERATOR_MAX_MONEY = 2100000000000000ULL,
-    WALLET_OPERATOR_REVIEW_MS = 300000,
     WALLET_OPERATOR_TIP_CACHE_MS = 5000,
     WALLET_OPERATOR_HISTORY_CAP = 2048,
     WALLET_OPERATOR_REPLY_CAP = BENDBSV_MAX_RECEIPT_BYTES + 4096,
@@ -45,6 +44,7 @@ static uint64_t op_epoch_ms(void) {
 }
 
 static uint64_t op_deadline_epoch_ms(uint64_t monotonic_deadline) {
+    if (monotonic_deadline == 0) return 0; /* BRC-219: no wall-clock permission timeout */
     uint64_t mono_now = wallet_now_ms();
     uint64_t epoch_now = op_epoch_ms();
     if (monotonic_deadline <= mono_now) return epoch_now;
@@ -1209,8 +1209,6 @@ static void profile_name(const wallet_operator_host *host, const char **ptr, siz
 static void build_snapshot_result(wallet_operator_state *state, const wallet_operator_host *host,
                                   strbuf *out, bool with_refreshed, uint64_t refreshed_at_ms) {
     uint64_t now = wallet_now_ms();
-    if (state->operator_review_active && now >= state->operator_deadline_ms)
-        clear_operator_review(state);
     refresh_tip_cache(state, host, now);
     balances_projection balances;
     compute_balances(host, &balances);
@@ -1299,7 +1297,7 @@ static void build_snapshot_result(wallet_operator_state *state, const wallet_ope
     uint64_t deadline = 0;
     if (host->get_dapp_review &&
         host->get_dapp_review(host->context, ticket, origin, &review, &deadline) &&
-        deadline > now) {
+        (deadline == 0 || deadline > now)) {
         build_review_object(&reviews_buf, ticket, NULL, origin, strlen(origin), "dapp", &review,
                             true, op_deadline_epoch_ms(deadline));
         first_review = false;
@@ -2025,14 +2023,7 @@ static bool handle_review_decision(const op_request *request, wallet_operator_st
     if (!check_ticket_param(request, &ticket_param, code, message))
         return false;
     const char *ticket = ticket_param->str;
-    uint64_t now = wallet_now_ms();
     if (state->operator_review_active && !strcmp(ticket, state->operator_ticket)) {
-        if (now >= state->operator_deadline_ms) {
-            clear_operator_review(state);
-            *code = "stale_review";
-            *message = "The review has expired.";
-            return false;
-        }
         if (!confirm) {
             char ticket_copy[37];
             snprintf(ticket_copy, sizeof ticket_copy, "%s", ticket);
@@ -2215,7 +2206,8 @@ static bool handle_send_draft(const op_request *request, wallet_operator_state *
     state->operator_review = review;
     for (size_t i = 0; i < sizeof review.nonce; ++i)
         snprintf(state->operator_ticket + 2 * i, 3, "%02x", review.nonce[i]);
-    state->operator_deadline_ms = wallet_now_ms() + WALLET_OPERATOR_REVIEW_MS;
+    /* BRC-219: operator permission review has no wall-clock timeout. */
+    state->operator_deadline_ms = 0;
     state->operator_review_active = true;
     free(wallet_req);
     free(script);

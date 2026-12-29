@@ -3156,11 +3156,127 @@ export class WalletRuntime {
     return unwrap(consumer.brc164CheckUniqueKeys(tagLists), 'brc164CheckUniqueKeys');
   }
 
+  parseVersionString(versionStr) {
+    if (!consumer.brc205ParseVersion) {
+      throw new WalletError('missing-dependency', 'BRC-205 version parsing requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc205ParseVersion(versionStr), 'brc205ParseVersion');
+  }
+
+  formatVersionString(base, attributes = []) {
+    if (!consumer.brc205FormatVersion) {
+      throw new WalletError('missing-dependency', 'BRC-205 version formatting requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc205FormatVersion(base, attributes), 'brc205FormatVersion');
+  }
+
+  validateAccountLabel(label) {
+    if (!consumer.brc205ValidateAccountLabel) {
+      throw new WalletError('missing-dependency', 'BRC-205 account-label validation requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc205ValidateAccountLabel(label), 'brc205ValidateAccountLabel');
+  }
+
+  isValidVersionExtensionKey(key) {
+    if (!consumer.brc205IsValidExtensionKey) {
+      throw new WalletError('missing-dependency', 'BRC-205 extension key validation requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc205IsValidExtensionKey(key), 'brc205IsValidExtensionKey');
+  }
+
+  encodeFeatureFlags(indices) {
+    if (!consumer.brc212EncodeFlags) {
+      throw new WalletError('missing-dependency', 'BRC-212 flag encoding requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc212EncodeFlags(indices), 'brc212EncodeFlags');
+  }
+
+  formatVersionWithFlagsWithin30(base, indices) {
+    if (!consumer.brc212FormatWithin30) {
+      throw new WalletError('missing-dependency', 'BRC-212 30-byte formatting requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc212FormatWithin30(base, indices), 'brc212FormatWithin30');
+  }
+
+  decodeFeatureFlags(value) {
+    if (!consumer.brc212DecodeFlags) {
+      throw new WalletError('missing-dependency', 'BRC-212 flag decoding requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc212DecodeFlags(value), 'brc212DecodeFlags');
+  }
+
+  hasAdvertisedFeature(versionStr, flagIndex) {
+    if (!consumer.brc212HasFeature) {
+      throw new WalletError('missing-dependency', 'BRC-212 feature discovery requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc212HasFeature(versionStr, flagIndex), 'brc212HasFeature');
+  }
+
+  validateNosendLabels(opts) {
+    if (!consumer.brc177ValidateActionLabels) {
+      throw new WalletError('missing-dependency', 'BRC-177 label validation requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc177ValidateActionLabels(opts), 'brc177ValidateActionLabels');
+  }
+
+  evaluateNosendNeverTrace(opts) {
+    if (!consumer.brc177NeverTrace) {
+      throw new WalletError('missing-dependency', 'BRC-177 never lifecycle requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc177NeverTrace(opts), 'brc177NeverTrace');
+  }
+
+  buildNosendNeverLifecycleMessage(opts) {
+    if (!consumer.brc177NeverLifecycleMessage) {
+      throw new WalletError('missing-dependency', 'BRC-177 lifecycle statement requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc177NeverLifecycleMessage(opts), 'brc177NeverLifecycleMessage');
+  }
+
+  evaluatePromptTrace(opts) {
+    if (!consumer.brc219RunPromptTrace) {
+      throw new WalletError('missing-dependency', 'BRC-219 prompt lifecycle requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc219RunPromptTrace(opts), 'brc219RunPromptTrace');
+  }
+
+  decidePromptAdmission(opts) {
+    if (!consumer.brc219DecideAdmission) {
+      throw new WalletError('missing-dependency', 'BRC-219 prompt admission requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc219DecideAdmission(opts), 'brc219DecideAdmission');
+  }
+
+  checkSubstratePermissionTimeout(permissionTimeoutMs) {
+    if (!consumer.brc219CheckSubstrateTimeout) {
+      throw new WalletError('missing-dependency', 'BRC-219 substrate check requires current @bendbsv/core');
+    }
+    return unwrap(consumer.brc219CheckSubstrateTimeout(permissionTimeoutMs), 'brc219CheckSubstrateTimeout');
+  }
+
   getNetwork() {
     return { network: this.network === 'mainnet' ? 'mainnet' : 'testnet' };
   }
 
-  getVersion() {
-    return { version: this.version };
+  getVersion({ flags = null, accountLabel = null, attributes = null, fitWithin30 = false } = {}) {
+    if (flags === null && accountLabel === null && attributes === null) {
+      return { version: this.version };
+    }
+    if (fitWithin30 && accountLabel === null && attributes === null) {
+      return { version: this.formatVersionWithFlagsWithin30(this.version, flags ?? []).version };
+    }
+    const attrs = Array.isArray(attributes) ? [...attributes] : [];
+    if (Array.isArray(flags) && flags.length > 0) {
+      const encoded = this.encodeFeatureFlags(flags).value;
+      if (encoded !== null) attrs.push(['brc212', encoded]);
+    }
+    if (typeof accountLabel === 'string') {
+      const checked = this.validateAccountLabel(accountLabel);
+      if (!checked.valid) {
+        throw new WalletError('bad-argument', 'invalid BRC-205 account-label');
+      }
+      attrs.push(['account-label', accountLabel]);
+    }
+    return { version: this.formatVersionString(this.version, attrs).version };
   }
 }

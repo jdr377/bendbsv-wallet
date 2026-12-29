@@ -24,7 +24,7 @@
 
 extern char **environ;
 
-enum { DEFAULT_PORT = 3301, AUTH_WAIT_MS = 30000, MAX_PENDING = 8 };
+enum { DEFAULT_PORT = 3301, MAX_PENDING = 8 };
 static const char legacy_key_file[] = "identity.key";
 static const char recovery_key_file[] = "identity.brc75-v1";
 enum { MNEMONIC_CAP = 256 };
@@ -444,7 +444,8 @@ static bool ask_approval(desktop_wallet *wallet, int fd, const char *origin) {
     if (slot == MAX_PENDING) return false;
     pending_approval *pending = &wallet->pending[slot];
     pending->fd = fd;
-    pending->deadline = wallet_now_ms() + AUTH_WAIT_MS;
+    /* BRC-219: no wall-clock permission timeout while client remains connected. */
+    pending->deadline = 0;
     strcpy(pending->origin, origin);
     fprintf(stderr, "Connection requested by %s\n", origin);
     return true;
@@ -452,16 +453,13 @@ static bool ask_approval(desktop_wallet *wallet, int fd, const char *origin) {
 
 static bool check_approvals(desktop_wallet *wallet) {
     bool waiting = false;
-    uint64_t now = wallet_now_ms();
     for (size_t i = 0; i < MAX_PENDING; ++i) {
         pending_approval *pending = &wallet->pending[i];
         if (pending->fd < 0) continue;
         uint8_t marker;
         ssize_t n = recv(pending->fd, &marker, 1, MSG_PEEK | MSG_DONTWAIT);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-            if (now >= pending->deadline) {
-                wallet_wire_error(pending->fd, pending->origin, 1, "Desktop wallet approval timed out.");
-            } else if (approved(wallet->directory, pending->origin)) {
+            if (approved(wallet->directory, pending->origin)) {
                 const uint8_t ok[] = {0};
                 wallet_http_reply(pending->fd, 200, pending->origin, ok, sizeof ok);
             } else {
@@ -571,7 +569,8 @@ static bool defer_action(desktop_wallet *wallet, int fd, const wallet_request *r
         return false;
     }
     action->fd = fd;
-    action->deadline = wallet_now_ms() + AUTH_WAIT_MS;
+    /* BRC-219: no wall-clock permission review timeout while client remains connected. */
+    action->deadline = 0;
     action->request = *request;
     if (!wallet_review_copy(&action->review, review)) {
         action->fd = -1;
@@ -642,8 +641,8 @@ static bool check_action(desktop_wallet *wallet) {
     ssize_t connection = recv(action->fd, &spare, 1, MSG_DONTWAIT | MSG_PEEK);
     if (connection < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
         const char *origin = action->request.origin;
-        if (!approved(wallet->directory, origin) || decision == 'D' || wallet_now_ms() >= action->deadline) {
-            wallet_wire_error(action->fd, origin, 1, "Desktop review was declined, revoked, or timed out.");
+        if (!approved(wallet->directory, origin) || decision == 'D') {
+            wallet_wire_error(action->fd, origin, 1, "Desktop review was declined or revoked.");
         } else if (decision == 'A') {
             if (dispatch_wallet_action(wallet, action->fd, &action->request, true, &action->review)) {
                 action->fd = -1;
@@ -798,7 +797,7 @@ static bool op_deny_origin(void *context, const char *origin) {
 static bool op_dapp_decide(void *context, const char *ticket, bool confirm) {
     desktop_wallet *wallet = context;
     pending_action *action = &wallet->action;
-    if (action->fd < 0 || strcmp(action->ticket, ticket) || wallet_now_ms() >= action->deadline) return false;
+    if (action->fd < 0 || strcmp(action->ticket, ticket)) return false;
     return set_action_decision(wallet->path, ticket, confirm) == 0;
 }
 

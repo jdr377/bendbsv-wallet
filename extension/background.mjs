@@ -127,9 +127,8 @@ async function unlockRoot(root) {
 }
 
 async function pendingConnections() {
-  const pending = (await session.get(pendingKey))[pendingKey] ?? [];
-  const recent = Date.now() - 300000;
-  return pending.filter(({ requestedAt }) => requestedAt > recent);
+  // BRC-219: never silently drop pending permission prompts on wall-clock age.
+  return (await session.get(pendingKey))[pendingKey] ?? [];
 }
 
 function serializeManagement(operation) {
@@ -270,11 +269,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'bendbsv-payment-v1') return;
+  // BRC-219: keep pending permission prompts alive until granted, denied, or
+  // transport disconnect (port.onDisconnect); never impose a wall-clock timeout.
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 115000);
   let started = false;
   port.onDisconnect.addListener(() => {
-    clearTimeout(timeout);
     controller.abort();
   });
   port.onMessage.addListener((request) => {
@@ -296,7 +295,6 @@ chrome.runtime.onConnect.addListener((port) => {
         ? { code: error.code, kind: error.kind, message: error.message }
         : { code: 1, message: 'The wallet could not complete this action.' } }),
     ).then((reply) => {
-      clearTimeout(timeout);
       if (!controller.signal.aborted) port.postMessage(reply);
     }).catch(() => {});
   });

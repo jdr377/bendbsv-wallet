@@ -290,12 +290,12 @@ await assert.rejects(createWith(1, 4294967296), (err) => err.status === 'error' 
 assert.deepEqual(await createWith(1, 0), { txid: '00'.repeat(32) });
 assert.deepEqual(await createWith(2100000000000000, 4294967295), { txid: '00'.repeat(32) });
 
-// 3. VersionString7To30Characters bounds (6/7/30/31, empty vendor, space)
+// 3. VersionString base 7..30 + BRC-205 extended <=2048 bounds (leading zero, empty vendor, space, >30B base)
 assert.deepEqual(await call('getVersion', {}), { version: 'bendbsv-0.1.0' });
-for (const okVer of ['a-1.2.3', 'bendbsv-native-0.1.0', 'a'.repeat(24) + '-1.2.3']) {
+for (const okVer of ['a-1.2.3', 'bendbsv-native-0.1.0', 'a'.repeat(24) + '-1.2.3', 'a-1.2.3; brc212=P; account-label=Pocket%20Account;']) {
   assert.deepEqual(await handleBrc100({ method: 'getVersion', args: {} }, origin, { ...app, version: okVer }), { version: okVer });
 }
-for (const badVer of ['a-1.2.', '-10.2.3', 'a--1.2.3', 'BendBSV 0.1.0', 'a'.repeat(25) + '-1.2.3']) {
+for (const badVer of ['a-1.2.', '-10.2.3', 'a-01.2.3', 'BendBSV 0.1.0', 'a'.repeat(25) + '-1.2.3']) {
   await assert.rejects(
     handleBrc100({ method: 'getVersion', args: {} }, origin, { ...app, version: badVer }),
     (err) => err.status === 'error' && err.code === 1 && err.description.length >= 20,
