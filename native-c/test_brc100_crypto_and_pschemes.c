@@ -1091,9 +1091,105 @@ int main(int argc, char **argv) {
         assert(bendbsv_session_p_schemes(wallet.engine, 41, f41_ver, 2, resp, sizeof resp, &rlen) == BENDBSV_CRYPTO_INVALID);
     }
 
+    /* 17. Spine G Wave 1: BRC-105 (sub 42), BRC-68 (sub 43), BRC-33 (sub 44) */
+    {
+        uint8_t resp[4096];
+        size_t rlen = 0;
+        /* BRC-105 (sub 42): challenge validation, payment header roundtrip, auth & replay enforcement */
+        uint8_t a0 = 0, a1 = 1, a2 = 2, a4 = 4;
+        uint8_t max64[4] = {64, 0, 0, 0};
+        const char *srv_hex = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        const char *pref = "brc105-c-nonce-1";
+        bendbsv_auth_field f42_badv[7] = {
+            {&a0, 1}, {(const uint8_t*)"2.0", 3}, {(const uint8_t*)"100", 3},
+            {(const uint8_t*)pref, strlen(pref)}, {(const uint8_t*)srv_hex, strlen(srv_hex)},
+            {(const uint8_t*)"", 0}, {max64, 4},
+        };
+        assert(bendbsv_session_p_schemes(wallet.engine, 42, f42_badv, 7, resp, sizeof resp, &rlen) == BENDBSV_UNSUPPORTED);
+
+        bendbsv_auth_field f42_ok[7] = {
+            {&a0, 1}, {(const uint8_t*)"1.0", 3}, {(const uint8_t*)"100", 3},
+            {(const uint8_t*)pref, strlen(pref)}, {(const uint8_t*)srv_hex, strlen(srv_hex)},
+            {(const uint8_t*)"", 0}, {max64, 4},
+        };
+        assert(bendbsv_session_p_schemes(wallet.engine, 42, f42_ok, 7, resp, sizeof resp, &rlen) == BENDBSV_OK && rlen >= 8 && resp[0] == 100);
+
+        const uint8_t dummy_tx[4] = {1, 2, 3, 4};
+        bendbsv_auth_field f42_enc[4] = {
+            {&a1, 1}, {(const uint8_t*)pref, strlen(pref)}, {(const uint8_t*)"suf", 3}, {dummy_tx, 4},
+        };
+        assert(bendbsv_session_p_schemes(wallet.engine, 42, f42_enc, 4, resp, sizeof resp, &rlen) == BENDBSV_OK && rlen > 4);
+        uint8_t hdr_copy[256];
+        size_t hdr_len = (size_t)resp[0] | ((size_t)resp[1] << 8) | ((size_t)resp[2] << 16) | ((size_t)resp[3] << 24);
+        assert(4 + hdr_len == rlen && hdr_len < sizeof hdr_copy);
+        memcpy(hdr_copy, resp + 4, hdr_len);
+        bendbsv_auth_field f42_dec[2] = {{&a2, 1}, {hdr_copy, hdr_len}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 42, f42_dec, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+
+        uint8_t meta_unauth[9] = {0, 100, 0, 0, 0, 0, 0, 0, 0};
+        bendbsv_auth_field f42_v[8] = {
+            {&a4, 1}, {meta_unauth, 9}, {(const uint8_t*)pref, strlen(pref)},
+            {(const uint8_t*)"", 0}, {(const uint8_t*)"", 0}, {hdr_copy, hdr_len},
+            {(const uint8_t*)"", 0}, {(const uint8_t*)"", 0},
+        };
+        assert(bendbsv_session_p_schemes(wallet.engine, 42, f42_v, 8, resp, sizeof resp, &rlen) == BENDBSV_AUTH_FAILED);
+
+        uint8_t meta_rep[9] = {3, 100, 0, 0, 0, 0, 0, 0, 0};
+        f42_v[1].data = meta_rep;
+        assert(bendbsv_session_p_schemes(wallet.engine, 42, f42_v, 8, resp, sizeof resp, &rlen) == BENDBSV_DUPLICATE_REFERENCE);
+
+        /* BRC-68 (sub 43): URL HTTPS/FQDN gate + pinned SigniCert manifest */
+        const char *u68_ok = "https://signia.babbage.systems/manifest.json";
+        const char *u68_http = "http://signia.babbage.systems/manifest.json";
+        bendbsv_auth_field f43_uok[2] = {{&a0, 1}, {(const uint8_t*)u68_ok, strlen(u68_ok)}};
+        bendbsv_auth_field f43_uhttp[2] = {{&a0, 1}, {(const uint8_t*)u68_http, strlen(u68_http)}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 43, f43_uok, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(bendbsv_session_p_schemes(wallet.engine, 43, f43_uhttp, 2, resp, sizeof resp, &rlen) == BENDBSV_UNSUPPORTED);
+
+        const char *sc68 = "{\"metanet\":{\"trust\":{\"name\":\"SigniCert\",\"note\":\"Certifies legal first and last name, and photos\",\"icon\":\"https://signia.babbage.systems/images/signiaIcon.png\",\"publicKey\":\"0295bf1c7842d14babf60daf2c733956c331f9dcb2c79e41f85fd1dda6a3fa4549\"}}}";
+        uint8_t fl68 = 2;
+        bendbsv_auth_field f43_m[3] = {{&a1, 1}, {&fl68, 1}, {(const uint8_t*)sc68, strlen(sc68)}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 43, f43_m, 3, resp, sizeof resp, &rlen) == BENDBSV_OK && resp[0] == 0 && resp[1] == 1);
+
+        /* BRC-33 (sub 44): endpoint URL gate + send/list/ack isolation */
+        const char *u33 = "https://peerserv.example.com/sendMessage";
+        bendbsv_auth_field f44_u[2] = {{&a0, 1}, {(const uint8_t*)u33, strlen(u33)}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 44, f44_u, 2, resp, sizeof resp, &rlen) == BENDBSV_OK && rlen == 1 && resp[0] == 0);
+
+        const char *alice33 = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        const char *bob33 = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+        const char *s33_req = "{\"message\":{\"recipient\":\"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\",\"messageBox\":\"payment_inbox\",\"body\":\"hello\"}}";
+        uint8_t auth0 = 0, auth1 = 1, a5 = 5, a6 = 6;
+        bendbsv_auth_field f44_s0[5] = {
+            {&a4, 1}, {&auth0, 1}, {(const uint8_t*)bob33, strlen(bob33)}, {(const uint8_t*)s33_req, strlen(s33_req)}, {(const uint8_t*)"", 0},
+        };
+        assert(bendbsv_session_p_schemes(wallet.engine, 44, f44_s0, 5, resp, sizeof resp, &rlen) == BENDBSV_AUTH_FAILED);
+
+        f44_s0[1].data = &auth1;
+        assert(bendbsv_session_p_schemes(wallet.engine, 44, f44_s0, 5, resp, sizeof resp, &rlen) == BENDBSV_OK && rlen > 12 && resp[0] == 1);
+        size_t st33_len = (size_t)resp[8] | ((size_t)resp[9] << 8) | ((size_t)resp[10] << 16) | ((size_t)resp[11] << 24);
+        uint8_t st33[1024];
+        assert(st33_len < sizeof st33);
+        memcpy(st33, resp + 12, st33_len);
+
+        const char *l33_req = "{\"messageBox\":\"payment_inbox\"}";
+        bendbsv_auth_field f44_lb[5] = {
+            {&a5, 1}, {&auth1, 1}, {(const uint8_t*)bob33, strlen(bob33)}, {(const uint8_t*)l33_req, strlen(l33_req)}, {st33, st33_len},
+        };
+        assert(bendbsv_session_p_schemes(wallet.engine, 44, f44_lb, 5, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        size_t bjlen = (size_t)resp[0] | ((size_t)resp[1] << 8) | ((size_t)resp[2] << 16) | ((size_t)resp[3] << 24);
+        assert(resp[4 + bjlen] == 0); /* Bob sees 0 messages in Alice's inbox */
+
+        const char *k33_req = "{\"messageIds\":[1]}";
+        bendbsv_auth_field f44_ka[5] = {
+            {&a6, 1}, {&auth1, 1}, {(const uint8_t*)alice33, strlen(alice33)}, {(const uint8_t*)k33_req, strlen(k33_req)}, {st33, st33_len},
+        };
+        assert(bendbsv_session_p_schemes(wallet.engine, 44, f44_ka, 5, resp, sizeof resp, &rlen) == BENDBSV_OK && resp[0] == 1);
+    }
+
     wallet_review_clear(&rev);
     bendbsv_session_close(wallet.engine);
     close(dir);
-    printf("NATIVE_C_CRYPTO_AND_PSCHEMES_OK brc43=ok brc2=ok brc3=ok brc98=ok brc99=ok brc65=ok brc111=ok brc221=ok brc123=ok brc53=ok brc66=ok brc112=ok brc114=ok brc153=ok brc155=ok brc164=ok brc205=ok brc212=ok brc177=ok brc219=ok brc56=ok brc5=ok brc6=ok brc7=ok brc179=ok brc181=ok brc204=ok brc185=ok brc208=ok brc249=ok brc229=ok brc206=ok\n");
+    printf("NATIVE_C_CRYPTO_AND_PSCHEMES_OK brc43=ok brc2=ok brc3=ok brc98=ok brc99=ok brc65=ok brc111=ok brc221=ok brc123=ok brc53=ok brc66=ok brc112=ok brc114=ok brc153=ok brc155=ok brc164=ok brc205=ok brc212=ok brc177=ok brc219=ok brc56=ok brc5=ok brc6=ok brc7=ok brc179=ok brc181=ok brc204=ok brc185=ok brc208=ok brc249=ok brc229=ok brc206=ok brc105=ok brc68=ok brc33=ok\n");
     return 0;
 }

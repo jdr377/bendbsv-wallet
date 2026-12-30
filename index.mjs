@@ -253,6 +253,20 @@ export {
   createBrc206RabinModule,
   verifyRabinSignature,
 } from './src/adapters/rabin_brc206.mjs';
+export {
+  createBrc105PaymentServer,
+  createBrc105PaymentClient,
+} from './src/adapters/http_pay_brc105.mjs';
+export {
+  validateBrc68ManifestUrl,
+  parseBrc68Manifest,
+  createBrc68TrustResolver,
+} from './src/adapters/trust_anchor_brc68.mjs';
+export {
+  validateBrc33EndpointUrl,
+  createBrc33PeerServRelay,
+  createBrc33PeerServClient,
+} from './src/adapters/peerserv_brc33.mjs';
 
 export { createNodeDesktopWallet } from './src/recipes/node_desktop.mjs';
 export { createBrowserExtensionWallet } from './src/recipes/browser_extension.mjs';

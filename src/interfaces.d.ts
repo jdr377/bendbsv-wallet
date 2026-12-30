@@ -1881,3 +1881,13 @@ export declare function verifyRabinSignature(params: {
   keyResult: Uint8Array;
   signResult: Uint8Array;
 }): { status: string; valid?: boolean };
+
+// Spine G Wave 1: BRC-105 HTTP Service Monetization, BRC-68 Trust Anchors, BRC-33 PeerServ Relay
+export declare function createBrc105PaymentServer(options: Record<string, unknown>): Readonly<Record<string, unknown>>;
+export declare function createBrc105PaymentClient(options: Record<string, unknown>): Readonly<Record<string, unknown>>;
+export declare function validateBrc68ManifestUrl(url: string): { status: string };
+export declare function parseBrc68Manifest(json: string, opts?: { allowLegacyBabbage?: boolean; requireHttpsIcon?: boolean }): Record<string, unknown>;
+export declare function createBrc68TrustResolver(options?: Record<string, unknown>): Readonly<Record<string, unknown>>;
+export declare function validateBrc33EndpointUrl(url: string): { status: string; endpoint?: string };
+export declare function createBrc33PeerServRelay(options?: { initialState?: Uint8Array }): Readonly<Record<string, unknown>>;
+export declare function createBrc33PeerServClient(options: Record<string, unknown>): Readonly<Record<string, unknown>>;
