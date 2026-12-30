@@ -962,9 +962,138 @@ int main(int argc, char **argv) {
         assert(rlen == 4 + 148 * 5 && ((uint32_t)resp[0] | ((uint32_t)resp[1] << 8)) == 148);
     }
 
+    /* 16. Spine F Wave 5: BRC-208, BRC-249, BRC-229, BRC-206 (sub-ops 38..41, named BENDBSV_* parity) */
+    {
+        uint8_t resp[2048], buf[1536];
+        size_t rlen = 0;
+
+        /* BRC-208 (sub 38): profile n=1 from 7f..7f, self-child n=2, immutability & reserved refusals */
+        uint8_t ent[32], sc_root[32], exp_r[32], exp_id[33];
+        memset(ent, 0x7f, 32);
+        uint8_t a0 = 0, a2 = 2, a3 = 3, a4 = 4;
+        writer w38 = {.p = buf, .cap = sizeof buf};
+        le(&w38, 32, 4); put(&w38, slice(ent, 32)); le(&w38, 1, 4);
+        bendbsv_auth_field f38_p[2] = {{&a2, 1}, {buf, w38.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 38, f38_p, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        hex_parse("2f7c7332643e37919578e6dde41ac248cbeaf25729e61b5c03c877d19893be6b", exp_r, 32);
+        hex_parse("03c9e3d39da57af25878ddd2e434f7cbbaa14cbed08aa208ef5ae029a1c6a632d9", exp_id, 33);
+        assert(rlen == 4 + 32 + 4 + 33 && memcmp(resp + 4, exp_r, 32) == 0 && memcmp(resp + 40, exp_id, 33) == 0);
+
+        hex_parse("1ad0895dd317163f0e83499c30bc593dbcc54cad96a5f57b065ce9f700513250", sc_root, 32);
+        w38.n = 0; le(&w38, 32, 4); put(&w38, slice(sc_root, 32)); le(&w38, 2, 4);
+        bendbsv_auth_field f38_s[2] = {{&a3, 1}, {buf, w38.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 38, f38_s, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        hex_parse("3b4cd297156d6973c51cef7913da558d675936c2d5b5483072712dd7a3f7d55d", exp_r, 32);
+        assert(rlen == 4 + 32 + 4 + 33 && memcmp(resp + 4, exp_r, 32) == 0);
+
+        uint8_t imm[2] = {0, 1};
+        bendbsv_auth_field f38_im[2] = {{&a0, 1}, {imm, 2}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 38, f38_im, 2, resp, sizeof resp, &rlen) == BENDBSV_PERMISSION_DENIED);
+
+        w38.n = 0; put_u32_blob(&w38, "getPublicKey"); put_u32_blob(&w38, "  Account "); le(&w38, 0, 1); put_u32_blob(&w38, ""); put_u32_blob(&w38, "");
+        bendbsv_auth_field f38_res[2] = {{&a4, 1}, {buf, w38.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 38, f38_res, 2, resp, sizeof resp, &rlen) == BENDBSV_PERMISSION_DENIED);
+
+        w38.n = 0; put_u32_blob(&w38, "revealCounterpartyKeyLinkage"); put_u32_blob(&w38, "payments"); le(&w38, 1, 1); put_u32_blob(&w38, ""); put_u32_blob(&w38, "");
+        bendbsv_auth_field f38_lnk[2] = {{&a4, 1}, {buf, w38.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 38, f38_lnk, 2, resp, sizeof resp, &rlen) == BENDBSV_AUTH_FAILED);
+
+        /* BRC-249 (sub 39): sign + verify holder record, tampered sig -> CRYPTO_INVALID, seq=0 -> TOO_LONG */
+        uint8_t a1 = 1;
+        writer w39 = {.p = buf, .cap = sizeof buf};
+        le(&w39, 32, 4); put(&w39, slice(sc_root, 32));
+        put_u32_blob(&w39, "native-dev-1"); le(&w39, 0, 1); le(&w39, 7, 8); le(&w39, 1700000000000ull, 8);
+        bendbsv_auth_field f39_s[2] = {{&a0, 1}, {buf, w39.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 39, f39_s, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        uint32_t hl0 = (uint32_t)resp[0] | ((uint32_t)resp[1] << 8);
+        uint32_t hl1 = (uint32_t)resp[4 + hl0] | ((uint32_t)resp[5 + hl0] << 8);
+        uint8_t h_id[66], h_sig[64];
+        assert(hl0 == 66);
+        memcpy(h_id, resp + 4, 66);
+        memcpy(h_sig, resp + 12 + hl0 + hl1, 64);
+
+        w39.n = 0; le(&w39, 1, 8); le(&w39, 66, 4); put(&w39, slice(h_id, 66)); le(&w39, 66, 4); put(&w39, slice(h_id, 66));
+        put_u32_blob(&w39, "native-dev-1"); le(&w39, 0, 1); le(&w39, 7, 8); le(&w39, 1700000000000ull, 8);
+        le(&w39, 64, 4); put(&w39, slice(h_sig, 64));
+        bendbsv_auth_field f39_v[2] = {{&a1, 1}, {buf, w39.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 39, f39_v, 2, resp, sizeof resp, &rlen) == BENDBSV_OK && rlen == 1 && resp[0] == 1);
+
+        buf[w39.n - 64] ^= 0x80;
+        assert(bendbsv_session_p_schemes(wallet.engine, 39, f39_v, 2, resp, sizeof resp, &rlen) == BENDBSV_CRYPTO_INVALID);
+
+        w39.n = 0; le(&w39, 32, 4); put(&w39, slice(sc_root, 32));
+        put_u32_blob(&w39, "native-dev-1"); le(&w39, 0, 1); le(&w39, 0, 8); le(&w39, 1, 8);
+        bendbsv_auth_field f39_z[2] = {{&a0, 1}, {buf, w39.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 39, f39_z, 2, resp, sizeof resp, &rlen) == BENDBSV_TOO_LONG);
+
+        /* BRC-229 (sub 40): Vector 1 apply & Vector 2 remove roundtrip + Vector 5 x>=p -> CRYPTO_INVALID */
+        uint8_t rootA[32]; memset(rootA, 0, 32); rootA[31] = 2;
+        const char *p229_1 = "p ecpm apply 022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4 mental poker deal";
+        const char *p229_2 = "p ecpm remove 023414ffa833cb89ab8cdd631998921d6a7b05b77931d0c50c80740324df6ce4f2 mental poker deal";
+        writer w40 = {.p = buf, .cap = sizeof buf};
+        le(&w40, 2, 1); le(&w40, 0, 1); le(&w40, 16 | 64, 1); le(&w40, 1, 1);
+        put_u32_blob(&w40, "getPublicKey"); put_u32_blob(&w40, p229_1); put_u32_blob(&w40, "deck mask 1");
+        put_u32_blob(&w40, ""); put_u32_blob(&w40, ""); put_u32_blob(&w40, "app");
+        le(&w40, 32, 4); put(&w40, slice(rootA, 32));
+        bendbsv_auth_field f40_1[2] = {{&a3, 1}, {buf, w40.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 40, f40_1, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(memcmp(resp + 41, "023414ffa833cb89ab8cdd631998921d6a7b05b77931d0c50c80740324df6ce4f2", 66) == 0);
+
+        w40.n = 0; le(&w40, 2, 1); le(&w40, 0, 1); le(&w40, 16 | 64, 1); le(&w40, 1, 1);
+        put_u32_blob(&w40, "getPublicKey"); put_u32_blob(&w40, p229_2); put_u32_blob(&w40, "deck mask 1");
+        put_u32_blob(&w40, ""); put_u32_blob(&w40, ""); put_u32_blob(&w40, "app");
+        le(&w40, 32, 4); put(&w40, slice(rootA, 32));
+        bendbsv_auth_field f40_2[2] = {{&a3, 1}, {buf, w40.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 40, f40_2, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(memcmp(resp + 41, "022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4", 66) == 0);
+
+        const char *bad229 = "p ecpm apply 02ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff mental poker deal";
+        bendbsv_auth_field f40_b[2] = {{&a1, 1}, {(const uint8_t *)bad229, strlen(bad229)}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 40, f40_b, 2, resp, sizeof resp, &rlen) == BENDBSV_CRYPTO_INVALID);
+
+        /* BRC-206 (sub 41): K1 derive (exact seed & candP/Q), padding 65535 -> ffff00, S1 verify + tamper & decrypt refusals */
+        writer w41 = {.p = buf, .cap = sizeof buf};
+        le(&w41, 2, 1); le(&w41, 0, 1); le(&w41, 4 | 16, 1); le(&w41, 1, 1);
+        put_u32_blob(&w41, "encrypt"); put_u32_blob(&w41, "p rabin key 2048 example oracle");
+        put_u32_blob(&w41, ""); put_u32_blob(&w41, "feed 1");
+        put_u32_blob(&w41, ""); put_u32_blob(&w41, ""); put_u32_blob(&w41, "app");
+        le(&w41, 32, 4); put(&w41, slice(rootA, 32));
+        bendbsv_auth_field f41_k1[2] = {{&a2, 1}, {buf, w41.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 41, f41_k1, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        uint32_t cl0 = (uint32_t)resp[5] | ((uint32_t)resp[6] << 8);
+        uint8_t exp_seed[32];
+        hex_parse("fdac63d5e7c922049e7b231cf6ec4ead2c36e16cc80f64162995573c31c25f9a", exp_seed, 32);
+        assert(memcmp(resp + 13 + cl0, exp_seed, 32) == 0);
+
+        uint8_t pad65535[4] = {0xff, 0xff, 0, 0};
+        bendbsv_auth_field f41_pad[2] = {{&a4, 1}, {pad65535, 4}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 41, f41_pad, 2, resp, sizeof resp, &rlen) == BENDBSV_OK);
+        assert(rlen == 7 && resp[4] == 0xff && resp[5] == 0xff && resp[6] == 0x00);
+
+        w41.n = 0; le(&w41, 2, 1); le(&w41, 0, 1); le(&w41, 4 | 16, 1); le(&w41, 1, 1);
+        put_u32_blob(&w41, "decrypt"); put_u32_blob(&w41, "p rabin sign 2048 example oracle");
+        put_u32_blob(&w41, "abc"); put_u32_blob(&w41, "feed 1");
+        put_u32_blob(&w41, ""); put_u32_blob(&w41, ""); put_u32_blob(&w41, "app");
+        le(&w41, 32, 4); put(&w41, slice(rootA, 32));
+        bendbsv_auth_field f41_dec[2] = {{&a2, 1}, {buf, w41.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 41, f41_dec, 2, resp, sizeof resp, &rlen) == BENDBSV_PERMISSION_DENIED);
+
+        uint8_t a7 = 7, k1_res[259], s1_res[261];
+        hex_parse("01010136970c1cf1bc336f2ac0345f15346835553709a9bf57bc661d9a6e1fddc55650ee005b932867ba5eda10f5f8242ef28c99d0200ee2622a747c0470b7ce9e886f44fce9a6edd860c6ab755fcb9c1e1af938cc9af332015a0ccf98f03bf9cbfdb6ebbc6367b3bbf3c532cfad6d1541331551a9fe2cd2fe271bfccca535e835a62b8f774cf455c0dfe94dd20d58d25d48e5ab9bda7fa323874be85102b8d35cef577408d6426372dec9e37aba31f6204dee63e8f597b8fab5cbf1fcd4d57ed1d0a28a642c553cac99e717621e8c3d12abcaa1f6f815b296059496a07d667d2d3a7fb672245b61052e823ce05e8fe71d7a1b9f501556a7a9f1e902988b0c6ac2ce00", k1_res, 259);
+        hex_parse("0001aa7034f633b00a326dc55fc7cf1b45f5553f55d0ab0011c6fc7f60b58816b0f908002881156b2ebf573db5f9c129cdda4353a7661eb1312d2e067f259702498184bf715555609d45cf80a5d2b17c0112e3eeb302462f3674c055d97dee7fec42fea7cb04e400cbcbbea24e57dd1e52166f3430ea928e8e51badf81752d7150d6ed5591130a0be2a027296526be211fb4913f7d6c31468e7275efca9a46d7b5fa15857763fdeebc98011a231227483fbf42a8f141ff3a77969b6c97d2d511aaf45ae146eaf1dfbe3d28a74039298f9b0c296602d7d28f1a624405f9a6ae5d6a7640cee4dbd5efcbd803798596617f8f2abe21ec962233542dc870fb6e9ee2cf1d010002", s1_res, 261);
+        w41.n = 0; le(&w41, 2048, 4); put_u32_blob(&w41, "abc");
+        le(&w41, 259, 4); put(&w41, slice(k1_res, 259));
+        le(&w41, 261, 4); put(&w41, slice(s1_res, 261));
+        bendbsv_auth_field f41_ver[2] = {{&a7, 1}, {buf, w41.n}};
+        assert(bendbsv_session_p_schemes(wallet.engine, 41, f41_ver, 2, resp, sizeof resp, &rlen) == BENDBSV_OK && rlen == 1 && resp[0] == 1);
+
+        buf[w41.n - 200] ^= 0x01;
+        assert(bendbsv_session_p_schemes(wallet.engine, 41, f41_ver, 2, resp, sizeof resp, &rlen) == BENDBSV_CRYPTO_INVALID);
+    }
+
     wallet_review_clear(&rev);
     bendbsv_session_close(wallet.engine);
     close(dir);
-    printf("NATIVE_C_CRYPTO_AND_PSCHEMES_OK brc43=ok brc2=ok brc3=ok brc98=ok brc99=ok brc65=ok brc111=ok brc221=ok brc123=ok brc53=ok brc66=ok brc112=ok brc114=ok brc153=ok brc155=ok brc164=ok brc205=ok brc212=ok brc177=ok brc219=ok brc56=ok brc5=ok brc6=ok brc7=ok brc179=ok brc181=ok brc204=ok brc185=ok\n");
+    printf("NATIVE_C_CRYPTO_AND_PSCHEMES_OK brc43=ok brc2=ok brc3=ok brc98=ok brc99=ok brc65=ok brc111=ok brc221=ok brc123=ok brc53=ok brc66=ok brc112=ok brc114=ok brc153=ok brc155=ok brc164=ok brc205=ok brc212=ok brc177=ok brc219=ok brc56=ok brc5=ok brc6=ok brc7=ok brc179=ok brc181=ok brc204=ok brc185=ok brc208=ok brc249=ok brc229=ok brc206=ok\n");
     return 0;
 }

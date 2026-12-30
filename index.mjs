@@ -239,6 +239,20 @@ export {
   createBrc185LoopbackServer,
   createBrc185MobileSession,
 } from './src/adapters/discovery_brc185.mjs';
+export {
+  createBrc208VaultManager,
+  resolveBrc208Restore,
+} from './src/adapters/vault_brc208.mjs';
+export {
+  createBrc249HoldingManager,
+} from './src/adapters/holding_brc249.mjs';
+export {
+  createBrc229EcpmModule,
+} from './src/adapters/ecpm_brc229.mjs';
+export {
+  createBrc206RabinModule,
+  verifyRabinSignature,
+} from './src/adapters/rabin_brc206.mjs';
 
 export { createNodeDesktopWallet } from './src/recipes/node_desktop.mjs';
 export { createBrowserExtensionWallet } from './src/recipes/browser_extension.mjs';

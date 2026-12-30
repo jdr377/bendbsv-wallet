@@ -1860,3 +1860,24 @@ export declare function verifyBrc185DescriptorProof(params: {
 export declare function createBrc185DiscoveryController(): Readonly<Record<string, (...args: unknown[]) => unknown>>;
 export declare function createBrc185LoopbackServer(options: Record<string, unknown>): Readonly<Record<string, unknown>>;
 export declare function createBrc185MobileSession(options: Record<string, unknown>): Readonly<Record<string, unknown>>;
+
+// Spine F Wave 5: Vault Sub-Accounts (BRC-208), Vault Account Holding (BRC-249),
+// Wallet-Native ECPM (BRC-229), Wallet-Native Rabin Signatures (BRC-206)
+export declare function createBrc208VaultManager(options: {
+  derivation: 'profile' | 'self-child';
+  entropy?: Uint8Array | null;
+  seed?: Uint8Array | null;
+  rootKey?: Uint8Array | null;
+}): Readonly<Record<string, unknown>>;
+export declare function resolveBrc208Restore(
+  readings: Array<{ derivation: 'profile' | 'self-child'; hasLocalState?: boolean; isDefault?: boolean; probe: 'used' | 'unused' | 'source-error' }>,
+): { status: 'ok'; outcome: 'open'; derivation: 'profile' | 'self-child'; fromLocal: boolean } | { status: 'ok'; outcome: 'retry-required' };
+export declare function createBrc249HoldingManager(options: Record<string, unknown>): Readonly<Record<string, unknown>>;
+export declare function createBrc229EcpmModule(options: Record<string, unknown>): Readonly<Record<string, unknown>>;
+export declare function createBrc206RabinModule(options: Record<string, unknown>): Readonly<Record<string, unknown>>;
+export declare function verifyRabinSignature(params: {
+  bits: 2048 | 3072 | 4096;
+  message: Uint8Array | string;
+  keyResult: Uint8Array;
+  signResult: Uint8Array;
+}): { status: string; valid?: boolean };
